@@ -1,3 +1,19 @@
+## [1.25.1](https://github.com/adlerre/mod_repudiator/compare/v1.25.0...v1.25.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* correct log messages, ASN output and compiler warnings ([028d8f3](https://github.com/adlerre/mod_repudiator/commit/028d8f33194b16c155778e7cf5c97b6866b11608))
+* memory safety, signed POW tokens/cookies and stats consistency ([#21](https://github.com/adlerre/mod_repudiator/issues/21)) ([4319d3b](https://github.com/adlerre/mod_repudiator/commit/4319d3b369c3f396078a51a40408f2c35904a0f8))
+* unique POW challenges without NUL bytes ([0e53fd3](https://github.com/adlerre/mod_repudiator/commit/0e53fd3bbe710ef29400ace99c7263096cc6fc63))
+* use IPv4 prefix length for IPv4 lookups in IPv6 MaxMind databases ([e17a624](https://github.com/adlerre/mod_repudiator/commit/e17a624cb87d17723c875e8452d18faf86f6a1f3))
+
+
+### Performance Improvements
+
+* reduce per-request work and lock contention ([a854514](https://github.com/adlerre/mod_repudiator/commit/a8545141f1ae6582036bc69d10403cab82b24311))
+* use keyed hash index for request, network and ASN lookups ([ed90a96](https://github.com/adlerre/mod_repudiator/commit/ed90a96fca18ebc346147439fe9051a0b3b97c35))
+
 # [1.25.0](https://github.com/adlerre/mod_repudiator/compare/v1.24.2...v1.25.0) (2026-11-18)
 
 
