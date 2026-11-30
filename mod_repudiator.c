@@ -1187,7 +1187,13 @@ uint32_t lookupIPInfo(const MMDB_s *mmdb, ip_node_t *node) {
         MMDB_lookup_result_s lookup_result = MMDB_lookup_sockaddr(mmdb, toSockaddr(node, &ss), &mmdb_error);
         if (mmdb_error == MMDB_SUCCESS && lookup_result.found_entry) {
             if (node->family == AF_INET) {
-                node->mask.v4.s_addr = prefix2mask(lookup_result.netmask);
+                int prefix = lookup_result.netmask;
+                // IPv6 databases (e.g. GeoLite2) map IPv4 into ::/96 and return an IPv6 prefix length for IPv4
+                // addresses as well, see libmaxminddb(3). Without the correction every IPv4 network became a /32.
+                if (mmdb->metadata.ip_version == 6) {
+                    prefix = prefix >= 96 ? prefix - 96 : 32;
+                }
+                node->mask.v4.s_addr = prefix2mask(prefix);
             } else {
                 struct in6_addr m = node->ip.v6;
                 ipv6PrefixToMask(lookup_result.netmask, &m);
