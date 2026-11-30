@@ -2268,10 +2268,13 @@ static void powGenerateRandomChallenge(char *challenge, const size_t bytes) {
         return;
     }
 
-    srand((unsigned int) time(NULL));
+    // rand() is seeded once per child process in childInitHook(). Reseeding here with the current second gave every
+    // client within the same second the identical challenge (and thus the same solution).
 
+    // Values 1..255 only: the decoded challenge is handled as a C string on verification, so a NUL byte would cut it
+    // off there while the client hashes all bytes, and the (correct) solution would be rejected.
     for (size_t i = 0; i < bytes; i++) {
-        challenge[i] = (char) rand();
+        challenge[i] = (char) (1 + rand() % 255);
     }
 }
 
@@ -3679,9 +3682,17 @@ static const command_rec configCmds[] = {
     {NULL, {NULL}, NULL, 0, RAW_ARGS, NULL}
 };
 
+// Seeds rand() for the POW challenges once per child process. Time in microseconds and the process id make sure that
+// children started in the same second get different sequences.
+static void childInitHook(apr_pool_t *p, server_rec *s) {
+    const apr_time_t now = apr_time_now();
+    srand((unsigned int) (now ^ (now >> 32) ^ ((apr_time_t) getpid() << 16)));
+}
+
 static void registerHooks(apr_pool_t *p) {
     ap_hook_pre_config(preConfigHook, NULL, NULL, APR_HOOK_FIRST);
     ap_hook_post_config(postConfigHook,NULL,NULL,APR_HOOK_LAST);
+    ap_hook_child_init(childInitHook, NULL, NULL, APR_HOOK_MIDDLE);
 
     ap_register_output_filter(FIXUP_HEADERS_OUT_FILTER, headersOutputFilter,NULL, AP_FTYPE_CONTENT_SET);
     ap_register_output_filter(FIXUP_HEADERS_ERR_FILTER, headersErrorFilter,NULL, AP_FTYPE_CONTENT_SET);
