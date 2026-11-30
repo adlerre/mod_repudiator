@@ -37,7 +37,7 @@ Runtime (APR), libmaxminddb and, optionally, PCRE2.
 - configurable warning and blocking thresholds
 - configurable HTTP response codes
 - optional Proof-of-Work challenge
-- optional passphrase-based encoding of the POW cookie
+- HMAC-SHA256 signed POW challenge tokens and cookies
 - MaxMind database integration for ASN and country lookups
 - optional PCRE2 regex engine
 - case-insensitive regex matching (POSIX and PCRE2)
@@ -114,7 +114,7 @@ The default POW settings are:
 | Setting                         | Default              | Meaning                                     |
 |---------------------------------|----------------------|---------------------------------------------|
 | `RepudiatorPOWUri`              | `/rep-pow-challenge` | POW challenge URI                           |
-| `RepudiatorPOWCookiePassphrase` | `not set`            | Optional passphrase for POW cookie encoding |
+| `RepudiatorPOWCookiePassphrase` | `not set`            | Optional HMAC key for POW tokens/cookies    |
 | `RepudiatorPOWDifficulty`       | `16`                 | Required leading zero bits                  |
 | `RepudiatorPOWCookieMaxAge`     | `3600` seconds       | POW cookie lifetime                         |
 | `RepudiatorPOWAboveReputation`  | `-150.0`             | Upper POW reputation boundary               |
@@ -571,9 +571,15 @@ The placeholder receives a Base64 encoded JSON challenge token.
 
 #### `RepudiatorPOWCookiePassphrase`
 
-Sets an optional passphrase used to XOR-encode the POW cookie payload before
-Base64 encoding. If no passphrase is configured, the cookie payload is only
-Base64 encoded.
+Sets an optional passphrase used as HMAC-SHA256 key to sign the POW challenge
+token and the POW cookie. Tokens and cookies with a missing or invalid signature
+are rejected, so clients can neither forge a cookie nor create their own (easier)
+challenge. The difficulty is always verified against `RepudiatorPOWDifficulty`.
+
+If no passphrase is configured, a random key is generated when Apache starts.
+That key is shared by all child processes and kept across graceful restarts, but
+a full restart invalidates all issued cookies. Configure a passphrase if cookies
+must survive restarts or be accepted by several servers.
 
 Example:
 
@@ -582,9 +588,9 @@ RepudiatorPOWCookiePassphrase change-this-secret
 ```
 
 The passphrase is server-side configuration and is not sent to the client. The
-implementation uses XOR encoding for obfuscation; this setting should not be
-considered a replacement for authenticated encryption or a cryptographic
-signature.
+cookie payload itself (client IP and expiry) is signed, not encrypted.
+
+Issued challenge tokens are bound to the client IP and expire after 5 minutes.
 
 #### `RepudiatorPOWDifficulty`
 
