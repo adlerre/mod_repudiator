@@ -114,6 +114,10 @@ module AP_MODULE_DECLARE_DATA repudiator_module;
 // Initial/minimum capacity of the runtime vectors (requests, networks, ASNs)
 #define VEC_MIN_CAPACITY 64
 
+// Initial/minimum number of slots of a hash index. The index is rebuilt with a load factor of <= 0.25 and grown when
+// it exceeds 0.5.
+#define INDEX_MIN_CAPACITY 128
+
 // Upper bound for the backtracking steps of a single pcre2_match() call. Protects against catastrophic patterns
 // (ReDoS) on attacker controlled input such as the user agent or the URI. PCRE2's built-in default is 10,000,000.
 #define REGEX_MATCH_LIMIT 100000
@@ -136,6 +140,14 @@ enum {
     REP_SET_POW_ABOVE_REPUTATION = 1u << 13,
     REP_SET_POW_BELOW_REPUTATION = 1u << 14,
 };
+
+// Open addressing hash index (linear probing) over the entries of a runtime vector: maps a key to the position of its
+// entry, so lookups are O(1) instead of a linear search. A slot stores position + 1 (0 = empty). Entries are only
+// removed by compactVector(), after which the index is rebuilt, so no tombstones are needed.
+typedef struct {
+    size_t *slots;
+    size_t capacity; // power of two; 0 = no index, lookups fall back to a linear search
+} hash_index_t;
 
 typedef struct {
     union {
@@ -205,6 +217,7 @@ typedef struct {
     u_int32_t asn;
     size_t count;
     time_t lastSeen;
+    uint64_t hash;
 } asn_count_t;
 
 typedef struct {
@@ -212,6 +225,7 @@ typedef struct {
     asn_count_t *data;
     size_t size;
     size_t capacity;
+    hash_index_t index;
     time_t lastClean;
 } asn_count_vector_t;
 
@@ -219,6 +233,7 @@ typedef struct {
     ip_node_t addr;
     size_t count;
     time_t lastSeen;
+    uint64_t hash;
 } nw_count_t;
 
 typedef struct {
@@ -226,6 +241,7 @@ typedef struct {
     nw_count_t *data;
     size_t size;
     size_t capacity;
+    hash_index_t index;
     time_t lastClean;
 } nw_count_vector_t;
 
@@ -236,6 +252,7 @@ typedef struct {
 
     size_t count;
     time_t lastSeen;
+    uint64_t hash;
 
     double ipReputation;
     double uaReputation;
@@ -252,6 +269,7 @@ typedef struct {
     req_node_t *data;
     size_t size;
     size_t capacity;
+    hash_index_t index;
     time_t lastClean;
 } req_vector_t;
 
@@ -316,6 +334,11 @@ static _Thread_local pcre2_match_data *repudiator_match_data = NULL;
 
 // Random HMAC key, generated once in the parent process (post_config) and inherited by all children.
 static unsigned char *repudiator_pow_secret = NULL;
+
+// Random SipHash key for the hash indexes (keys are attacker controlled IP addresses, so the hash must be keyed to
+// prevent precomputed collisions). Generated once in the parent process (post_config).
+#define HASH_KEY_SIZE 16
+static unsigned char *repudiator_hash_key = NULL;
 
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -414,6 +437,21 @@ static int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, uint3
 static void storeRequestReputation(const ip_node_t *ip, double reputation, int powPassed);
 
 static int growVector(void **data, size_t size, size_t *capacity, size_t elemSize);
+
+typedef int (*index_match_fn)(const void *elem, const void *key);
+
+static uint64_t sipHash24(const unsigned char key[HASH_KEY_SIZE], const void *data, size_t len);
+
+static uint64_t hashKey(const void *data, size_t len);
+
+static long indexFind(const hash_index_t *index, const void *data, size_t count, size_t elemSize, size_t hashOffset,
+                      uint64_t hash, const void *key, index_match_fn match);
+
+static void indexFree(hash_index_t *index);
+
+static int indexRebuild(hash_index_t *index, const void *data, size_t count, size_t elemSize, size_t hashOffset);
+
+static int indexAdd(hash_index_t *index, const void *data, size_t count, size_t elemSize, size_t hashOffset);
 
 static size_t compactVector(void **data, size_t size, size_t *capacity, size_t elemSize, size_t lastSeenOffset,
                             time_t before);
@@ -525,6 +563,167 @@ static void *reallocArray(void *ptr, const size_t nmemb, const size_t size) {
     ptr = tmp;
 
     return ptr;
+}
+
+#define SIP_ROTL(x, b) (uint64_t) (((x) << (b)) | ((x) >> (64 - (b))))
+#define SIP_ROUND                                                       \
+    do {                                                                \
+        v0 += v1; v1 = SIP_ROTL(v1, 13); v1 ^= v0; v0 = SIP_ROTL(v0, 32); \
+        v2 += v3; v3 = SIP_ROTL(v3, 16); v3 ^= v2;                      \
+        v0 += v3; v3 = SIP_ROTL(v3, 21); v3 ^= v0;                      \
+        v2 += v1; v1 = SIP_ROTL(v1, 17); v1 ^= v2; v2 = SIP_ROTL(v2, 32); \
+    } while (0)
+
+static uint64_t sipLoad64(const unsigned char *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) {
+        v = (v << 8) | p[i];
+    }
+    return v;
+}
+
+// SipHash-2-4 (Aumasson/Bernstein): a keyed hash that is resistant against hash flooding.
+static uint64_t sipHash24(const unsigned char key[HASH_KEY_SIZE], const void *data, const size_t len) {
+    const unsigned char *in = data;
+    const uint64_t k0 = sipLoad64(key);
+    const uint64_t k1 = sipLoad64(key + 8);
+
+    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+    uint64_t v3 = 0x7465646279746573ULL ^ k1;
+
+    const unsigned char *end = in + len - (len % 8);
+    for (; in != end; in += 8) {
+        const uint64_t m = sipLoad64(in);
+        v3 ^= m;
+        SIP_ROUND;
+        SIP_ROUND;
+        v0 ^= m;
+    }
+
+    uint64_t b = (uint64_t) len << 56;
+    for (size_t i = 0; i < len % 8; ++i) {
+        b |= (uint64_t) in[i] << (8 * i);
+    }
+
+    v3 ^= b;
+    SIP_ROUND;
+    SIP_ROUND;
+    v0 ^= b;
+
+    v2 ^= 0xff;
+    SIP_ROUND;
+    SIP_ROUND;
+    SIP_ROUND;
+    SIP_ROUND;
+
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+#undef SIP_ROUND
+#undef SIP_ROTL
+
+static uint64_t hashKey(const void *data, const size_t len) {
+    static const unsigned char zeroKey[HASH_KEY_SIZE] = {0};
+    return sipHash24(repudiator_hash_key != NULL ? repudiator_hash_key : zeroKey, data, len);
+}
+
+// Returns the position of the entry matching key, or -1. Without an index (OOM) a linear search is done instead.
+static long indexFind(const hash_index_t *index, const void *data, const size_t count, const size_t elemSize,
+                      const size_t hashOffset, const uint64_t hash, const void *key, const index_match_fn match) {
+    const char *base = data;
+
+    if (index->capacity == 0) {
+        for (size_t i = 0; i < count; ++i) {
+            if (match(base + i * elemSize, key)) {
+                return (long) i;
+            }
+        }
+        return -1;
+    }
+
+    // terminates: the load factor is kept <= 0.5, so there is always an empty slot
+    const size_t mask = index->capacity - 1;
+    for (size_t i = (size_t) hash & mask;; i = (i + 1) & mask) {
+        const size_t slot = index->slots[i];
+        if (slot == 0) {
+            return -1;
+        }
+
+        const char *elem = base + (slot - 1) * elemSize;
+        uint64_t elemHash;
+        memcpy(&elemHash, elem + hashOffset, sizeof(elemHash));
+
+        if (elemHash == hash && match(elem, key)) {
+            return (long) (slot - 1);
+        }
+    }
+}
+
+static void indexInsert(hash_index_t *index, const size_t pos, const uint64_t hash) {
+    const size_t mask = index->capacity - 1;
+    size_t i = (size_t) hash & mask;
+    while (index->slots[i] != 0) {
+        i = (i + 1) & mask;
+    }
+    index->slots[i] = pos + 1;
+}
+
+static void indexFree(hash_index_t *index) {
+    free(index->slots);
+    index->slots = NULL;
+    index->capacity = 0;
+}
+
+// (Re)builds the index for all entries. On OOM the index is dropped and lookups fall back to a linear search, so the
+// result is always correct. Returns 0 on success, -1 on OOM.
+static int indexRebuild(hash_index_t *index, const void *data, const size_t count, const size_t elemSize,
+                        const size_t hashOffset) {
+    size_t capacity = INDEX_MIN_CAPACITY;
+    while (capacity / 4 < count) {
+        if (capacity > SIZE_MAX / 2 / sizeof(*index->slots)) {
+            indexFree(index);
+            return -1;
+        }
+        capacity *= 2;
+    }
+
+    if (capacity != index->capacity) {
+        size_t *slots = calloc(capacity, sizeof(*slots));
+        if (slots == NULL) {
+            indexFree(index);
+            return -1;
+        }
+        free(index->slots);
+        index->slots = slots;
+        index->capacity = capacity;
+    } else {
+        memset(index->slots, 0, capacity * sizeof(*index->slots));
+    }
+
+    const char *base = data;
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t hash;
+        memcpy(&hash, base + i * elemSize + hashOffset, sizeof(hash));
+        indexInsert(index, i, hash);
+    }
+
+    return 0;
+}
+
+// Adds the last entry (position count - 1) to the index, growing it if the load factor would exceed 0.5.
+static int indexAdd(hash_index_t *index, const void *data, const size_t count, const size_t elemSize,
+                    const size_t hashOffset) {
+    if (index->capacity == 0 || count > index->capacity / 2) {
+        return indexRebuild(index, data, count, elemSize, hashOffset);
+    }
+
+    uint64_t hash;
+    memcpy(&hash, (const char *) data + (count - 1) * elemSize + hashOffset, sizeof(hash));
+    indexInsert(index, count - 1, hash);
+
+    return 0;
 }
 
 // Only local absolute paths are allowed as redirect target. Rejects protocol relative URLs ("//host", "/\host")
@@ -1245,22 +1444,32 @@ char *lookupCountryInfo(apr_pool_t *p, const MMDB_s *mmdb, const ip_node_t *node
     return NULL;
 }
 
-long findRequest(const req_vector_t *requests, const ip_node_t *ip) {
-    long idx = -1;
+static uint64_t hashRequestKey(const ip_node_t *ip) {
+    return ip->family == AF_INET
+               ? hashKey(&ip->ip.v4, sizeof(ip->ip.v4))
+               : hashKey(&ip->ip.v6, sizeof(ip->ip.v6));
+}
 
-    for (size_t i = 0; i < requests->size; ++i) {
-        const req_node_t *node = &requests->data[i];
-        if (node->addr.family == ip->family) {
-            if ((node->addr.family == AF_INET && node->addr.ip.v4.s_addr == ip->ip.v4.s_addr) ||
-                (node->addr.family == AF_INET6 &&
-                 memcmp(&node->addr.ip.v6, &ip->ip.v6, sizeof(node->addr.ip.v6)) == 0)) {
-                idx = (long) i;
-                break;
-            }
-        }
+static int matchRequest(const void *elem, const void *key) {
+    const req_node_t *node = elem;
+    const ip_node_t *ip = key;
+
+    if (node->addr.family != ip->family) {
+        return 0;
     }
 
-    return idx;
+    return ip->family == AF_INET
+               ? node->addr.ip.v4.s_addr == ip->ip.v4.s_addr
+               : memcmp(&node->addr.ip.v6, &ip->ip.v6, sizeof(ip->ip.v6)) == 0;
+}
+
+static long findRequestHashed(const req_vector_t *requests, const ip_node_t *ip, const uint64_t hash) {
+    return indexFind(&requests->index, requests->data, requests->size, sizeof(*(requests->data)),
+                     offsetof(req_node_t, hash), hash, ip, matchRequest);
+}
+
+long findRequest(const req_vector_t *requests, const ip_node_t *ip) {
+    return findRequestHashed(requests, ip, hashRequestKey(ip));
 }
 
 // Adds/updates the request entry for ip and stores a snapshot of it in *out. A snapshot is returned instead of a
@@ -1284,7 +1493,8 @@ int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32
         return -1;
     }
 
-    const long idx = findRequest(repudiator_requests, ip);
+    const uint64_t hash = hashRequestKey(ip);
+    const long idx = findRequestHashed(repudiator_requests, ip, hash);
 
     if (idx == -1) {
         if (growVector((void **) &repudiator_requests->data, repudiator_requests->size,
@@ -1299,7 +1509,8 @@ int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32
             .countryCode = countryCode != NULL ? apr_pstrdup(repudiator_requests->pool, countryCode) : NULL,
             .addr = *ip,
             .count = 1,
-            .lastSeen = timestamp
+            .lastSeen = timestamp,
+            .hash = hash
         };
 
         node->ipReputation = ipRep;
@@ -1309,6 +1520,9 @@ int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32
         node->countryReputation = countryRep;
 
         *out = *node;
+
+        indexAdd(&repudiator_requests->index, repudiator_requests->data, repudiator_requests->size,
+                 sizeof(*(repudiator_requests->data)), offsetof(req_node_t, hash));
 
         APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
 
@@ -1453,25 +1667,56 @@ static void cleanRequests(req_vector_t *requests, const time_t now, const time_t
     // At most once per second (timestamps have second resolution); checked under the mutex
     if (requests->lastClean != now) {
         requests->lastClean = now;
+        const size_t oldSize = requests->size;
         requests->size = compactVector((void **) &requests->data, requests->size, &requests->capacity,
                                   sizeof(*(requests->data)), offsetof(req_node_t, lastSeen), before);
+        if (requests->size != oldSize) {
+            // positions have changed
+            indexRebuild(&requests->index, requests->data, requests->size, sizeof(*(requests->data)), offsetof(req_node_t, hash));
+        }
     }
 
     APR_ANYLOCK_UNLOCK(&(requests->mutex));
 }
 
-long findNetwork(const nw_count_vector_t *networks, const ip_node_t *addr) {
-    long idx = -1;
-
-    for (size_t i = 0; i < networks->size; ++i) {
-        const nw_count_t *node = &networks->data[i];
-        if (isInRange(&node->addr, addr)) {
-            idx = (long) i;
-            break;
-        }
+// A network is identified by its (masked) address and its mask, both as returned by the MaxMind lookup.
+static uint64_t hashNetworkKey(const ip_node_t *addr) {
+    if (addr->family == AF_INET) {
+        const uint32_t key[2] = {addr->ip.v4.s_addr & addr->mask.v4.s_addr, addr->mask.v4.s_addr};
+        return hashKey(key, sizeof(key));
     }
 
-    return idx;
+    unsigned char key[32];
+    for (size_t i = 0; i < 16; ++i) {
+        key[i] = addr->ip.v6.s6_addr[i] & addr->mask.v6.s6_addr[i];
+    }
+    memcpy(key + 16, addr->mask.v6.s6_addr, 16);
+
+    return hashKey(key, sizeof(key));
+}
+
+static int matchNetwork(const void *elem, const void *key) {
+    const nw_count_t *node = elem;
+    const ip_node_t *addr = key;
+
+    if (node->addr.family != addr->family) {
+        return 0;
+    }
+
+    const int sameMask = addr->family == AF_INET
+                             ? node->addr.mask.v4.s_addr == addr->mask.v4.s_addr
+                             : memcmp(&node->addr.mask.v6, &addr->mask.v6, sizeof(addr->mask.v6)) == 0;
+
+    return sameMask && isInRange(&node->addr, addr);
+}
+
+static long findNetworkHashed(const nw_count_vector_t *networks, const ip_node_t *addr, const uint64_t hash) {
+    return indexFind(&networks->index, networks->data, networks->size, sizeof(*(networks->data)),
+                     offsetof(nw_count_t, hash), hash, addr, matchNetwork);
+}
+
+long findNetwork(const nw_count_vector_t *networks, const ip_node_t *addr) {
+    return findNetworkHashed(networks, addr, hashNetworkKey(addr));
 }
 
 int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, const time_t update,
@@ -1481,7 +1726,8 @@ int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, const ti
         return -1;
     }
 
-    long idx = findNetwork(networks, addr);
+    const uint64_t hash = hashNetworkKey(addr);
+    const long idx = findNetworkHashed(networks, addr, hash);
     if (idx != -1) {
         nw_count_t *node = &networks->data[idx];
         if (node->lastSeen < update - scanTime)
@@ -1499,8 +1745,12 @@ int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, const ti
         networks->data[networks->size++] = (nw_count_t){
             .addr = *addr,
             .count = 1,
-            .lastSeen = update
+            .lastSeen = update,
+            .hash = hash
         };
+
+        indexAdd(&networks->index, networks->data, networks->size, sizeof(*(networks->data)),
+                 offsetof(nw_count_t, hash));
     }
 
     APR_ANYLOCK_UNLOCK(&(networks->mutex));
@@ -1517,25 +1767,33 @@ void cleanNetworks(nw_count_vector_t *networks, const time_t now, const time_t b
     // At most once per second (timestamps have second resolution); checked under the mutex
     if (networks->lastClean != now) {
         networks->lastClean = now;
+        const size_t oldSize = networks->size;
         networks->size = compactVector((void **) &networks->data, networks->size, &networks->capacity,
                                   sizeof(*(networks->data)), offsetof(nw_count_t, lastSeen), before);
+        if (networks->size != oldSize) {
+            // positions have changed
+            indexRebuild(&networks->index, networks->data, networks->size, sizeof(*(networks->data)), offsetof(nw_count_t, hash));
+        }
     }
 
     APR_ANYLOCK_UNLOCK(&(networks->mutex));
 }
 
+static uint64_t hashASNKey(const uint32_t asn) {
+    return hashKey(&asn, sizeof(asn));
+}
+
+static int matchASN(const void *elem, const void *key) {
+    return ((const asn_count_t *) elem)->asn == *(const uint32_t *) key;
+}
+
+static long findASNHashed(const asn_count_vector_t *asns, const uint32_t asn, const uint64_t hash) {
+    return indexFind(&asns->index, asns->data, asns->size, sizeof(*(asns->data)), offsetof(asn_count_t, hash), hash,
+                     &asn, matchASN);
+}
+
 long findASN(const asn_count_vector_t *asns, const u_int32_t asn) {
-    long idx = -1;
-
-    for (size_t i = 0; i < asns->size; ++i) {
-        const asn_count_t *node = &asns->data[i];
-        if (node->asn == asn) {
-            idx = (long) i;
-            break;
-        }
-    }
-
-    return idx;
+    return findASNHashed(asns, asn, hashASNKey(asn));
 }
 
 int incASNCount(asn_count_vector_t *asns, const u_int32_t asn, const time_t update, const time_t scanTime) {
@@ -1544,7 +1802,8 @@ int incASNCount(asn_count_vector_t *asns, const u_int32_t asn, const time_t upda
         return 0;
     }
 
-    const long idx = findASN(asns, asn);
+    const uint64_t hash = hashASNKey(asn);
+    const long idx = findASNHashed(asns, asn, hash);
 
     if (idx != -1) {
         asn_count_t *node = &asns->data[idx];
@@ -1562,8 +1821,11 @@ int incASNCount(asn_count_vector_t *asns, const u_int32_t asn, const time_t upda
         asns->data[asns->size++] = (asn_count_t){
             .asn = asn,
             .count = 1,
-            .lastSeen = update
+            .lastSeen = update,
+            .hash = hash
         };
+
+        indexAdd(&asns->index, asns->data, asns->size, sizeof(*(asns->data)), offsetof(asn_count_t, hash));
     }
 
     APR_ANYLOCK_UNLOCK(&(asns->mutex));
@@ -1580,8 +1842,13 @@ void cleanASNs(asn_count_vector_t *asns, const time_t now, const time_t before) 
     // At most once per second (timestamps have second resolution); checked under the mutex
     if (asns->lastClean != now) {
         asns->lastClean = now;
+        const size_t oldSize = asns->size;
         asns->size = compactVector((void **) &asns->data, asns->size, &asns->capacity,
                                   sizeof(*(asns->data)), offsetof(asn_count_t, lastSeen), before);
+        if (asns->size != oldSize) {
+            // positions have changed
+            indexRebuild(&asns->index, asns->data, asns->size, sizeof(*(asns->data)), offsetof(asn_count_t, hash));
+        }
     }
 
     APR_ANYLOCK_UNLOCK(&(asns->mutex));
@@ -2593,6 +2860,20 @@ static int postConfigHook(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp
         }
         repudiator_pow_secret = secret;
         apr_pool_userdata_set(repudiator_pow_secret, rs, apr_pool_cleanup_null, pproc);
+    }
+
+    // SipHash key for the hash indexes; like the vectors it lives in the process pool, so it stays stable.
+    const char *rh = "repudiator_hash_key";
+    apr_pool_userdata_get((void *) &repudiator_hash_key, rh, pproc);
+    if (!repudiator_hash_key) {
+        unsigned char *key = apr_palloc(pproc, HASH_KEY_SIZE);
+        apr_status_t rv = apr_generate_random_bytes(key, HASH_KEY_SIZE);
+        if (rv != APR_SUCCESS) {
+            ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, "Couldn't generate hash key");
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        repudiator_hash_key = key;
+        apr_pool_userdata_set(repudiator_hash_key, rh, apr_pool_cleanup_null, pproc);
     }
 
 #if APR_HAS_THREADS
