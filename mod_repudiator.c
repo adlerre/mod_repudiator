@@ -82,6 +82,9 @@ module AP_MODULE_DECLARE_DATA repudiator_module;
 
 #define X_HEADER_REPUTATION             "X-Reputation"
 
+#define STATE_TEMPLATE_PLACEHOLDER      "{JSON}"
+#define POW_TEMPLATE_PLACEHOLDER        "{TOKEN}"
+
 #define FIXUP_HEADERS_OUT_FILTER        "REP_FIXUP_HEADERS_OUT"
 #define FIXUP_HEADERS_ERR_FILTER        "REP_FIXUP_HEADERS_ERR"
 
@@ -107,6 +110,9 @@ module AP_MODULE_DECLARE_DATA repudiator_module;
 #define DEFAULT_BLOCK_HTTP_REPLY        HTTP_FORBIDDEN
 
 #define MAX_BUF_LEN 1000000
+
+// Initial/minimum capacity of the runtime vectors (requests, networks, ASNs)
+#define VEC_MIN_CAPACITY 64
 
 // Upper bound for the backtracking steps of a single pcre2_match() call. Protects against catastrophic patterns
 // (ReDoS) on attacker controlled input such as the user agent or the URI. PCRE2's built-in default is 10,000,000.
@@ -205,6 +211,8 @@ typedef struct {
     apr_anylock_t mutex;
     asn_count_t *data;
     size_t size;
+    size_t capacity;
+    time_t lastClean;
 } asn_count_vector_t;
 
 typedef struct {
@@ -217,6 +225,8 @@ typedef struct {
     apr_anylock_t mutex;
     nw_count_t *data;
     size_t size;
+    size_t capacity;
+    time_t lastClean;
 } nw_count_vector_t;
 
 typedef struct {
@@ -241,7 +251,21 @@ typedef struct {
     apr_anylock_t mutex;
     req_node_t *data;
     size_t size;
+    size_t capacity;
+    time_t lastClean;
 } req_vector_t;
+
+// A template, split at its placeholder at configuration time. The value is written between two parts, so no copy of
+// the whole template is needed per request.
+typedef struct {
+    const char *data;
+    apr_size_t len;
+} template_part_t;
+
+typedef struct {
+    template_part_t *parts;
+    int count;
+} template_t;
 
 typedef struct {
     apr_pool_t *pool;
@@ -268,9 +292,9 @@ typedef struct {
     MMDB_s *mmdbASN;
     MMDB_s *mmdbCountry;
 
-    char *stateTemplate;
+    template_t *stateTemplate;
 
-    char *powTemplate;
+    template_t *powTemplate;
     char *powURI;
     char *powCookiePassphrase;
     int powDifficulty;
@@ -282,6 +306,13 @@ typedef struct {
 static asn_count_vector_t *repudiator_asns = NULL;
 static nw_count_vector_t *repudiator_networks = NULL;
 static req_vector_t *repudiator_requests = NULL;
+
+#ifdef PCRE2
+// Shared match context (only read while matching, so it may be used by all threads). Created at configuration time.
+static pcre2_match_context *repudiator_match_context = NULL;
+// Match data is written by pcre2_match(), so every thread gets its own one, created on first use and reused after.
+static _Thread_local pcre2_match_data *repudiator_match_data = NULL;
+#endif
 
 // Random HMAC key, generated once in the parent process (post_config) and inherited by all children.
 static unsigned char *repudiator_pow_secret = NULL;
@@ -331,6 +362,10 @@ static char *strReplace(char *orig, const char *rep, const char *with);
 
 static const char *jsonEscape(apr_pool_t *p, const char *str);
 
+static template_t *compileTemplate(apr_pool_t *p, const char *src, const char *placeholder);
+
+static void writeTemplate(request_rec *r, const template_t *tpl, const char *value);
+
 static uint32_t prefix2mask(int prefix);
 
 static void ipv6ApplyMask(struct in6_addr *restrict addr, const struct in6_addr *restrict mask);
@@ -378,25 +413,24 @@ static int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, uint3
 
 static void storeRequestReputation(const ip_node_t *ip, double reputation, int powPassed);
 
-static int removeRequest(req_vector_t *requests, size_t idx);
+static int growVector(void **data, size_t size, size_t *capacity, size_t elemSize);
 
-static void cleanRequests(req_vector_t *requests, time_t before);
+static size_t compactVector(void **data, size_t size, size_t *capacity, size_t elemSize, size_t lastSeenOffset,
+                            time_t before);
+
+static void cleanRequests(req_vector_t *requests, time_t now, time_t before);
 
 static long findNetwork(const nw_count_vector_t *networks, const ip_node_t *addr);
 
-static int removeNetwork(nw_count_vector_t *networks, size_t idx);
-
 static int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, time_t update, time_t scanTime);
 
-static void cleanNetworks(nw_count_vector_t *networks, time_t before);
+static void cleanNetworks(nw_count_vector_t *networks, time_t now, time_t before);
 
 static long findASN(const asn_count_vector_t *asns, u_int32_t asn);
 
-static int removeASN(asn_count_vector_t *asns, size_t idx);
-
 static int incASNCount(asn_count_vector_t *asns, u_int32_t asn, time_t update, time_t scanTime);
 
-static void cleanASNs(asn_count_vector_t *asns, time_t before);
+static void cleanASNs(asn_count_vector_t *asns, time_t now, time_t before);
 
 static int reputationState(const repudiator_config_t *cfg, double reputation);
 
@@ -594,6 +628,45 @@ static const char *jsonEscape(apr_pool_t *p, const char *str) {
     *o = '\0';
 
     return out;
+}
+
+static template_t *compileTemplate(apr_pool_t *p, const char *src, const char *placeholder) {
+    if (src == NULL) {
+        return NULL;
+    }
+
+    const size_t plen = strlen(placeholder);
+
+    int count = 1;
+    for (const char *c = src; (c = strstr(c, placeholder)) != NULL; c += plen) {
+        ++count;
+    }
+
+    template_t *tpl = apr_palloc(p, sizeof(*tpl));
+    tpl->parts = apr_palloc(p, sizeof(*tpl->parts) * count);
+    tpl->count = count;
+
+    const char *start = src;
+    for (int i = 0; i < count; ++i) {
+        const char *end = i + 1 < count ? strstr(start, placeholder) : start + strlen(start);
+        tpl->parts[i].data = start;
+        tpl->parts[i].len = (apr_size_t) (end - start);
+        start = end + plen;
+    }
+
+    return tpl;
+}
+
+// Writes the template with value inserted at every placeholder.
+static void writeTemplate(request_rec *r, const template_t *tpl, const char *value) {
+    const apr_size_t vlen = strlen(value);
+
+    for (int i = 0; i < tpl->count; ++i) {
+        ap_rwrite(tpl->parts[i].data, (int) tpl->parts[i].len, r);
+        if (i + 1 < tpl->count) {
+            ap_rwrite(value, (int) vlen, r);
+        }
+    }
 }
 
 static void qsToTable(const char *input, apr_table_t *parms, apr_pool_t *p) {
@@ -848,6 +921,23 @@ static int parseRegexReputation(re_vector_t *reVector, const char *regex, const 
                          (const char *) errbuf);
             rc = -2;
         } else {
+            // JIT compiled patterns match considerably faster. If JIT isn't available, pcre2_match() transparently
+            // falls back to the interpreter, so a failure here is not an error.
+            const int jrc = pcre2_jit_compile(re, PCRE2_JIT_COMPLETE);
+            if (jrc != 0) {
+                ap_log_error(APLOG_MARK, APLOG_DEBUG, 0, ap_server_conf,
+                             "JIT compilation of '%s' not available (%d), using interpreter", regex, jrc);
+            }
+
+            if (repudiator_match_context == NULL) {
+                repudiator_match_context = pcre2_match_context_create(NULL);
+                if (repudiator_match_context == NULL) {
+                    pcre2_code_free(re);
+                    return -1;
+                }
+                pcre2_set_match_limit(repudiator_match_context, REGEX_MATCH_LIMIT);
+            }
+
             re_node_t *node = reallocArray(reVector->data, reVector->size + 1, sizeof(*(reVector->data)));
             if (!node) {
                 pcre2_code_free(re);
@@ -975,17 +1065,14 @@ double calcRegexReputation(const re_vector_t *reVector, const char *str) {
     }
 
 #ifdef PCRE2
-    // pcre2_match() writes into the match data, so it must not be shared between threads. The compiled patterns
-    // (pcre2_code) are immutable and may be shared. One small ovector is enough: only the match result is needed.
-    pcre2_match_data *match_data = pcre2_match_data_create(1, NULL);
-    pcre2_match_context *match_context = pcre2_match_context_create(NULL);
-    if (match_data == NULL || match_context == NULL) {
+    // One small ovector is enough: only the match result is needed. The match data is reused by this thread.
+    if (repudiator_match_data == NULL) {
+        repudiator_match_data = pcre2_match_data_create(1, NULL);
+    }
+    if (repudiator_match_data == NULL || repudiator_match_context == NULL) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Regex matching: OOM");
-        pcre2_match_data_free(match_data);
-        pcre2_match_context_free(match_context);
         return ret;
     }
-    pcre2_set_match_limit(match_context, REGEX_MATCH_LIMIT);
 
     const PCRE2_SPTR subject = (PCRE2_SPTR) str;
     const size_t subject_length = strlen(str);
@@ -993,14 +1080,21 @@ double calcRegexReputation(const re_vector_t *reVector, const char *str) {
     for (size_t i = 0; i < reVector->size; ++i) {
         const re_node_t *node = &reVector->data[i];
 
-        const int rc = pcre2_match(
+        int rc = pcre2_match(
             node->re, /* the compiled pattern */
             subject, /* the subject string */
             subject_length, /* the length of the subject */
             0, /* start at offset 0 in the subject */
             0, /* default options */
-            match_data, /* block for storing the result */
-            match_context); /* match limit */
+            repudiator_match_data, /* block for storing the result */
+            repudiator_match_context); /* match limit */
+
+        if (rc == PCRE2_ERROR_JIT_STACKLIMIT) {
+            // The default JIT stack (32 KiB) is too small for this pattern/subject: retry with the interpreter,
+            // which is still bounded by the match limit.
+            rc = pcre2_match(node->re, subject, subject_length, 0, PCRE2_NO_JIT, repudiator_match_data,
+                             repudiator_match_context);
+        }
 
         if (rc >= 0) {
             ret += node->reputation;
@@ -1014,9 +1108,6 @@ double calcRegexReputation(const re_vector_t *reVector, const char *str) {
             ret += node->reputation;
         }
     }
-
-    pcre2_match_data_free(match_data);
-    pcre2_match_context_free(match_context);
 #else
     for (size_t i = 0; i < reVector->size; ++i) {
         const re_node_t *node = &reVector->data[i];
@@ -1070,46 +1161,47 @@ double calcStatusReputation(const status_vector_t *statusVector, const u_int32_t
     return 0.0;
 }
 
+// Converts an address into a sockaddr for MMDB_lookup_sockaddr(). This avoids the round trip through inet_ntop() and
+// getaddrinfo() that MMDB_lookup_string() needs.
+static const struct sockaddr *toSockaddr(const ip_node_t *node, struct sockaddr_storage *ss) {
+    memset(ss, 0, sizeof(*ss));
+
+    if (node->family == AF_INET) {
+        struct sockaddr_in *sin = (struct sockaddr_in *) ss;
+        sin->sin_family = AF_INET;
+        sin->sin_addr = node->ip.v4;
+    } else {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) ss;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_addr = node->ip.v6;
+    }
+
+    return (const struct sockaddr *) ss;
+}
+
 uint32_t lookupIPInfo(const MMDB_s *mmdb, ip_node_t *node) {
-    uint32_t asn = 0;
-    int mmdb_error = 0;
-    int gai_error = 0;
-
     if (mmdb != NULL) {
-        char buf[128] = {0};
-        if (node->family == AF_INET) {
-            inet_ntop(AF_INET, &node->ip.v4, buf, sizeof(buf));
-        } else {
-            inet_ntop(AF_INET6, &node->ip.v6, buf, sizeof(buf));
-        }
+        struct sockaddr_storage ss;
+        int mmdb_error = MMDB_SUCCESS;
 
-        MMDB_lookup_result_s lookup_result = MMDB_lookup_string(mmdb, buf, &gai_error, &mmdb_error);
-        if (mmdb_error == MMDB_SUCCESS) {
-            if (lookup_result.found_entry) {
-                if (node->family == AF_INET) {
-                    node->mask.v4.s_addr = prefix2mask(lookup_result.netmask);
-                } else {
-                    struct in6_addr m = node->ip.v6;
-                    ipv6PrefixToMask(lookup_result.netmask, &m);
-                    node->mask.v6 = m;
-                }
-
-                MMDB_entry_data_s entry_data;
-
-                const char **lookup_path = calloc(1, sizeof(*lookup_path));
-                if (lookup_path == NULL) {
-                    return 0;
-                }
-                lookup_path[0] = LP_ASN;
-
-                mmdb_error = MMDB_aget_value(&lookup_result.entry, &entry_data, lookup_path);
-                if (mmdb_error == MMDB_SUCCESS) {
-                    asn = entry_data.uint32;
-                }
-                free(lookup_path);
-
-                return asn;
+        MMDB_lookup_result_s lookup_result = MMDB_lookup_sockaddr(mmdb, toSockaddr(node, &ss), &mmdb_error);
+        if (mmdb_error == MMDB_SUCCESS && lookup_result.found_entry) {
+            if (node->family == AF_INET) {
+                node->mask.v4.s_addr = prefix2mask(lookup_result.netmask);
+            } else {
+                struct in6_addr m = node->ip.v6;
+                ipv6PrefixToMask(lookup_result.netmask, &m);
+                node->mask.v6 = m;
             }
+
+            uint32_t asn = 0;
+            MMDB_entry_data_s entry_data;
+            if (MMDB_get_value(&lookup_result.entry, &entry_data, LP_ASN, NULL) == MMDB_SUCCESS
+                && entry_data.has_data && entry_data.type == MMDB_DATA_TYPE_UINT32) {
+                asn = entry_data.uint32;
+            }
+
+            return asn;
         }
     }
 
@@ -1121,47 +1213,30 @@ uint32_t lookupIPInfo(const MMDB_s *mmdb, ip_node_t *node) {
         node->mask.v6 = m;
     }
 
-    return asn;
+    return 0;
 }
 
 // The returned country code is allocated from pool p (no free() needed).
 char *lookupCountryInfo(apr_pool_t *p, const MMDB_s *mmdb, const ip_node_t *node) {
-    char *code = NULL;
-    int mmdb_error = 0;
-    int gai_error = 0;
-
-    if (mmdb != NULL) {
-        char buf[128] = {0};
-        if (node->family == AF_INET) {
-            inet_ntop(AF_INET, &node->ip.v4, buf, sizeof(buf));
-        } else {
-            inet_ntop(AF_INET6, &node->ip.v6, buf, sizeof(buf));
-        }
-
-        MMDB_lookup_result_s lookup_result = MMDB_lookup_string(mmdb, buf, &gai_error, &mmdb_error);
-        if (mmdb_error == MMDB_SUCCESS) {
-            if (lookup_result.found_entry) {
-                MMDB_entry_data_s entry_data;
-
-                const char **lookup_path = calloc(2, sizeof(*lookup_path));
-                if (lookup_path == NULL) {
-                    return NULL;
-                }
-                lookup_path[0] = "country";
-                lookup_path[1] = "iso_code";
-
-                mmdb_error = MMDB_aget_value(&lookup_result.entry, &entry_data, lookup_path);
-                if (mmdb_error == MMDB_SUCCESS && entry_data.has_data
-                    && entry_data.type == MMDB_DATA_TYPE_UTF8_STRING) {
-                    code = apr_pstrmemdup(p, entry_data.utf8_string, entry_data.data_size);
-                }
-                free(lookup_path);
-
-                return code;
-            }
-        }
+    if (mmdb == NULL) {
+        return NULL;
     }
-    return code;
+
+    struct sockaddr_storage ss;
+    int mmdb_error = MMDB_SUCCESS;
+
+    MMDB_lookup_result_s lookup_result = MMDB_lookup_sockaddr(mmdb, toSockaddr(node, &ss), &mmdb_error);
+    if (mmdb_error != MMDB_SUCCESS || !lookup_result.found_entry) {
+        return NULL;
+    }
+
+    MMDB_entry_data_s entry_data;
+    if (MMDB_get_value(&lookup_result.entry, &entry_data, "country", "iso_code", NULL) == MMDB_SUCCESS
+        && entry_data.has_data && entry_data.type == MMDB_DATA_TYPE_UTF8_STRING) {
+        return apr_pstrmemdup(p, entry_data.utf8_string, entry_data.data_size);
+    }
+
+    return NULL;
 }
 
 long findRequest(const req_vector_t *requests, const ip_node_t *ip) {
@@ -1206,15 +1281,14 @@ int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32
     const long idx = findRequest(repudiator_requests, ip);
 
     if (idx == -1) {
-        req_node_t *node = reallocArray(repudiator_requests->data, repudiator_requests->size + 1,
-                                        sizeof(*(repudiator_requests->data)));
-        if (node == NULL) {
+        if (growVector((void **) &repudiator_requests->data, repudiator_requests->size,
+                       &repudiator_requests->capacity, sizeof(*(repudiator_requests->data))) != 0) {
             APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
             return -1;
         }
 
-        repudiator_requests->data = node;
-        repudiator_requests->data[repudiator_requests->size++] = (req_node_t){
+        req_node_t *node = &repudiator_requests->data[repudiator_requests->size++];
+        *node = (req_node_t){
             .asn = asn,
             .countryCode = countryCode != NULL ? apr_pstrdup(repudiator_requests->pool, countryCode) : NULL,
             .addr = *ip,
@@ -1222,7 +1296,6 @@ int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32
             .lastSeen = timestamp
         };
 
-        node = &repudiator_requests->data[repudiator_requests->size - 1];
         node->ipReputation = ipRep;
         node->uaReputation = uaRep;
         node->uriReputation = uriRep;
@@ -1292,48 +1365,93 @@ static void storeRequestReputation(const ip_node_t *ip, const double reputation,
     APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
 }
 
-int removeRequest(req_vector_t *requests, const size_t idx) {
-    if (requests == NULL || idx >= requests->size || requests->data == NULL) {
-        return -1;
-    }
-
-    requests->data[idx].countryCode = NULL;
-    for (size_t i = idx; i + 1 < requests->size; ++i) {
-        requests->data[i] = requests->data[i + 1];
-    }
-    --requests->size;
-    if (requests->size == 0) {
-        free(requests->data);
-        requests->data = NULL;
+// Makes room for at least one more element. The capacity is doubled when full, so appending is amortized O(1)
+// instead of a realloc() per new entry. Returns 0 on success, -1 on OOM (the vector is left untouched).
+static int growVector(void **data, const size_t size, size_t *capacity, const size_t elemSize) {
+    if (*data != NULL && size < *capacity) {
         return 0;
     }
 
-    /* Shrinking is an optimization only; failure must not corrupt the live vector. */
-    void *tmp = reallocArray(requests->data, requests->size, sizeof(*(requests->data)));
-    if (tmp != NULL) {
-        requests->data = tmp;
+    const size_t newCapacity = *capacity >= VEC_MIN_CAPACITY ? *capacity * 2 : VEC_MIN_CAPACITY;
+    if (newCapacity < *capacity) {
+        return -1;
     }
+
+    void *tmp = reallocArray(*data, newCapacity, elemSize);
+    if (tmp == NULL) {
+        return -1;
+    }
+
+    *data = tmp;
+    *capacity = newCapacity;
+
     return 0;
 }
 
-static void cleanRequests(req_vector_t *requests, const time_t before) {
-    size_t idx = 0;
+// Removes all entries with lastSeen < before in a single pass (O(n)). The array is only shrunk if it is used to less
+// than a quarter, so a fluctuating number of entries doesn't cause a realloc() on every cleanup. Returns the new
+// number of entries; *data is set to NULL if none are left.
+static size_t compactVector(void **data, const size_t size, size_t *capacity, const size_t elemSize,
+                            const size_t lastSeenOffset, const time_t before) {
+    char *base = *data;
+    size_t keep = 0;
 
-    apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
+    if (base == NULL) {
+        *capacity = 0;
+        return 0;
+    }
+
+    for (size_t i = 0; i < size; ++i) {
+        char *elem = base + i * elemSize;
+        time_t lastSeen;
+        memcpy(&lastSeen, elem + lastSeenOffset, sizeof(lastSeen));
+
+        if (lastSeen >= before) {
+            if (keep != i) {
+                memcpy(base + keep * elemSize, elem, elemSize);
+            }
+            ++keep;
+        }
+    }
+
+    if (keep == 0) {
+        free(base);
+        *data = NULL;
+        *capacity = 0;
+        return 0;
+    }
+
+    if (*capacity > VEC_MIN_CAPACITY && keep < *capacity / 4) {
+        size_t newCapacity = keep * 2;
+        if (newCapacity < VEC_MIN_CAPACITY) {
+            newCapacity = VEC_MIN_CAPACITY;
+        }
+
+        /* Shrinking is an optimization only; failure must not corrupt the live vector. */
+        void *tmp = reallocArray(base, newCapacity, elemSize);
+        if (tmp != NULL) {
+            *data = tmp;
+            *capacity = newCapacity;
+        }
+    }
+
+    return keep;
+}
+
+static void cleanRequests(req_vector_t *requests, const time_t now, const time_t before) {
+    apr_status_t rv = APR_ANYLOCK_LOCK(&(requests->mutex));
     if (rv != APR_SUCCESS) {
         return;
     }
 
-    while (idx < requests->size) {
-        const req_node_t *node = &requests->data[idx];
-        if (node->lastSeen < before) {
-            removeRequest(requests, idx);
-        } else {
-            idx++;
-        }
+    // At most once per second (timestamps have second resolution); checked under the mutex
+    if (requests->lastClean != now) {
+        requests->lastClean = now;
+        requests->size = compactVector((void **) &requests->data, requests->size, &requests->capacity,
+                                  sizeof(*(requests->data)), offsetof(req_node_t, lastSeen), before);
     }
 
-    APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
+    APR_ANYLOCK_UNLOCK(&(requests->mutex));
 }
 
 long findNetwork(const nw_count_vector_t *networks, const ip_node_t *addr) {
@@ -1348,28 +1466,6 @@ long findNetwork(const nw_count_vector_t *networks, const ip_node_t *addr) {
     }
 
     return idx;
-}
-
-int removeNetwork(nw_count_vector_t *networks, const size_t idx) {
-    if (networks == NULL || idx >= networks->size || networks->data == NULL) {
-        return -1;
-    }
-    for (size_t i = idx; i + 1 < networks->size; ++i) {
-        networks->data[i] = networks->data[i + 1];
-    }
-    --networks->size;
-    if (networks->size == 0) {
-        free(networks->data);
-        networks->data = NULL;
-        return 0;
-    }
-
-    /* Shrinking is an optimization only; failure must not corrupt the live vector. */
-    void *tmp = reallocArray(networks->data, networks->size, sizeof(*(networks->data)));
-    if (tmp != NULL) {
-        networks->data = tmp;
-    }
-    return 0;
 }
 
 int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, const time_t update,
@@ -1388,13 +1484,12 @@ int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, const ti
             node->count++;
         node->lastSeen = update;
     } else {
-        nw_count_t *node = reallocArray(networks->data, networks->size + 1, sizeof(*(networks->data)));
-        if (node == NULL) {
+        if (growVector((void **) &networks->data, networks->size, &networks->capacity,
+                       sizeof(*(networks->data))) != 0) {
             APR_ANYLOCK_UNLOCK(&(networks->mutex));
             return -1;
         }
 
-        networks->data = node;
         networks->data[networks->size++] = (nw_count_t){
             .addr = *addr,
             .count = 1,
@@ -1407,21 +1502,17 @@ int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, const ti
     return 0;
 }
 
-void cleanNetworks(nw_count_vector_t *networks, const time_t before) {
-    size_t idx = 0;
-
+void cleanNetworks(nw_count_vector_t *networks, const time_t now, const time_t before) {
     apr_status_t rv = APR_ANYLOCK_LOCK(&(networks->mutex));
     if (rv != APR_SUCCESS) {
         return;
     }
 
-    while (idx < networks->size) {
-        const nw_count_t *node = &networks->data[idx];
-        if (node->lastSeen < before) {
-            removeNetwork(networks, idx);
-        } else {
-            idx++;
-        }
+    // At most once per second (timestamps have second resolution); checked under the mutex
+    if (networks->lastClean != now) {
+        networks->lastClean = now;
+        networks->size = compactVector((void **) &networks->data, networks->size, &networks->capacity,
+                                  sizeof(*(networks->data)), offsetof(nw_count_t, lastSeen), before);
     }
 
     APR_ANYLOCK_UNLOCK(&(networks->mutex));
@@ -1441,28 +1532,6 @@ long findASN(const asn_count_vector_t *asns, const u_int32_t asn) {
     return idx;
 }
 
-int removeASN(asn_count_vector_t *asns, const size_t idx) {
-    if (asns == NULL || idx >= asns->size || asns->data == NULL) {
-        return -1;
-    }
-    for (size_t i = idx; i + 1 < asns->size; ++i) {
-        asns->data[i] = asns->data[i + 1];
-    }
-    --asns->size;
-    if (asns->size == 0) {
-        free(asns->data);
-        asns->data = NULL;
-        return 0;
-    }
-
-    /* Shrinking is an optimization only; failure must not corrupt the live vector. */
-    void *tmp = reallocArray(asns->data, asns->size, sizeof(*(asns->data)));
-    if (tmp != NULL) {
-        asns->data = tmp;
-    }
-    return 0;
-}
-
 int incASNCount(asn_count_vector_t *asns, const u_int32_t asn, const time_t update, const time_t scanTime) {
     apr_status_t rv = APR_ANYLOCK_LOCK(&(asns->mutex));
     if (rv != APR_SUCCESS) {
@@ -1479,13 +1548,11 @@ int incASNCount(asn_count_vector_t *asns, const u_int32_t asn, const time_t upda
             node->count++;
         node->lastSeen = update;
     } else {
-        asn_count_t *node = reallocArray(asns->data, asns->size + 1, sizeof(*(asns->data)));
-        if (node == NULL) {
+        if (growVector((void **) &asns->data, asns->size, &asns->capacity, sizeof(*(asns->data))) != 0) {
             APR_ANYLOCK_UNLOCK(&(asns->mutex));
             return -1;
         }
 
-        asns->data = node;
         asns->data[asns->size++] = (asn_count_t){
             .asn = asn,
             .count = 1,
@@ -1498,21 +1565,17 @@ int incASNCount(asn_count_vector_t *asns, const u_int32_t asn, const time_t upda
     return 0;
 }
 
-void cleanASNs(asn_count_vector_t *asns, const time_t before) {
-    size_t idx = 0;
-
+void cleanASNs(asn_count_vector_t *asns, const time_t now, const time_t before) {
     apr_status_t rv = APR_ANYLOCK_LOCK(&(asns->mutex));
     if (rv != APR_SUCCESS) {
         return;
     }
 
-    while (idx < asns->size) {
-        const asn_count_t *node = &asns->data[idx];
-        if (node->lastSeen < before) {
-            removeASN(asns, idx);
-        } else {
-            idx++;
-        }
+    // At most once per second (timestamps have second resolution); checked under the mutex
+    if (asns->lastClean != now) {
+        asns->lastClean = now;
+        asns->size = compactVector((void **) &asns->data, asns->size, &asns->capacity,
+                                  sizeof(*(asns->data)), offsetof(asn_count_t, lastSeen), before);
     }
 
     APR_ANYLOCK_UNLOCK(&(asns->mutex));
@@ -1657,9 +1720,9 @@ static int accessChecker(request_rec *r) {
         const size_t asnCount = idx != -1 ? repudiator_asns->data[idx].count : 0;
 #endif
 
-        cleanASNs(repudiator_asns, t - cfg->scanTime * 2);
-        cleanNetworks(repudiator_networks, t - cfg->scanTime * 2);
-        cleanRequests(repudiator_requests, t - cfg->scanTime * 2);
+        cleanASNs(repudiator_asns, t, t - cfg->scanTime * 2);
+        cleanNetworks(repudiator_networks, t, t - cfg->scanTime * 2);
+        cleanRequests(repudiator_requests, t, t - cfg->scanTime * 2);
 
 #ifndef REP_DEBUG
         if (repState != REP_OK) {
@@ -1708,11 +1771,9 @@ static int accessChecker(request_rec *r) {
 #endif
 
             if (cfg->stateTemplate != NULL && !r->header_only) {
-                char json[MAX_BUF_LEN + 1] = {0};
-
-                snprintf(
-                    json,
-                    sizeof(json),
+                // Allocated from the request pool: no 1 MB stack buffer (and memset) per blocked/warned request
+                char *json = apr_psprintf(
+                    r->pool,
                     "{\"state\": \"%s\", \"warn\": %4.2f, \"block\": %4.2f, \"ip\": %4.2f, \"asn\": %4.2f, \"ua\": %4.2f, \"uri\": %4.2f, \"country\": %4.2f, \"status\": %4.2f, \"perIp\": %4.2f, \"perNet\": %4.2f, \"perASN\": %4.2f}",
                     repState == REP_WARN ? "warn" : "block",
                     cfg->warnReputation,
@@ -1729,9 +1790,7 @@ static int accessChecker(request_rec *r) {
                 );
 
                 ap_set_content_type(r, "text/html");
-                char *res = strReplace(cfg->stateTemplate, "{JSON}", json);
-                ap_rputs(res, r);
-                free(res);
+                writeTemplate(r, cfg->stateTemplate, json);
 
                 r->status = repState == REP_WARN ? cfg->warnHttpReply : cfg->blockHttpReply;
 
@@ -2091,9 +2150,7 @@ static int powChallenge(request_rec *r) {
             );
 
             ap_set_content_type(r, "text/html");
-            char *res = strReplace(cfg->powTemplate, "{TOKEN}", ap_pbase64encode(r->pool, json));
-            ap_rputs(res, r);
-            free(res);
+            writeTemplate(r, cfg->powTemplate, ap_pbase64encode(r->pool, json));
 
             incNumPOWRequests();
 
@@ -2318,12 +2375,19 @@ static apr_status_t updateStats() {
     }
     repudiator_counters->lastUpdate = now;
 
-    // Take the pending counts and reset them in the same critical section: increments made by other threads while
-    // the file is written are kept for the next update instead of being lost.
-    const counters_t delta = *repudiator_counters->counter;
-    *repudiator_counters->counter = (counters_t){0};
-
     APR_ANYLOCK_UNLOCK(&(repudiator_counters->mutex));
+
+    // Take the pending counts and reset them atomically: increments made by other threads in the meantime are kept
+    // for the next update instead of being lost.
+    counters_t *pending = repudiator_counters->counter;
+    const counters_t delta = {
+        .requests = __atomic_exchange_n(&pending->requests, 0, __ATOMIC_RELAXED),
+        .blocked = __atomic_exchange_n(&pending->blocked, 0, __ATOMIC_RELAXED),
+        .warned = __atomic_exchange_n(&pending->warned, 0, __ATOMIC_RELAXED),
+        .powRequests = __atomic_exchange_n(&pending->powRequests, 0, __ATOMIC_RELAXED),
+        .powCIFailed = __atomic_exchange_n(&pending->powCIFailed, 0, __ATOMIC_RELAXED),
+        .powCompleted = __atomic_exchange_n(&pending->powCompleted, 0, __ATOMIC_RELAXED)
+    };
 
     // Temporary top level pool: its parent (the global pool) has a mutex protected allocator, so it may be
     // created and destroyed concurrently by several threads, unlike a subpool of the shared process pool.
@@ -2335,27 +2399,21 @@ static apr_status_t updateStats() {
 
     if (rv != APR_SUCCESS) {
         // Writing failed: give the counts back so they are written with the next update (retried after 1s)
-        if (APR_ANYLOCK_LOCK(&(repudiator_counters->mutex)) == APR_SUCCESS) {
-            addCounters(repudiator_counters->counter, &delta);
-            APR_ANYLOCK_UNLOCK(&(repudiator_counters->mutex));
-        } else {
-            ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't restore pending stats counters");
-        }
+        __atomic_fetch_add(&pending->requests, delta.requests, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&pending->blocked, delta.blocked, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&pending->warned, delta.warned, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&pending->powRequests, delta.powRequests, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&pending->powCIFailed, delta.powCIFailed, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&pending->powCompleted, delta.powCompleted, __ATOMIC_RELAXED);
     }
 
     return rv;
 }
 
+// Lock-free: called on every request, so an atomic increment instead of a mutex round trip.
 static void incCounter(unsigned long *counter) {
     if (repudiator_counters->enabled == APR_SUCCESS) {
-        apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_counters->mutex));
-        if (rv != APR_SUCCESS) {
-            return;
-        }
-
-        *counter += 1;
-
-        APR_ANYLOCK_UNLOCK(&(repudiator_counters->mutex));
+        __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
     }
 }
 
@@ -2708,8 +2766,10 @@ static void *createSrvConf(apr_pool_t *p, __attribute__((unused)) server_rec *s)
         .scanTime = DEFAULT_SCAN_TIME,
         .warnHttpReply = DEFAULT_WARN_HTTP_REPLY,
         .blockHttpReply = DEFAULT_BLOCK_HTTP_REPLY,
-        .stateTemplate = apr_pstrdup(p, (const char *) state_html_file),
-        .powTemplate = apr_pstrdup(p, (const char *) pow_html_file),
+        .stateTemplate = compileTemplate(p, apr_pstrdup(p, (const char *) state_html_file),
+                                         STATE_TEMPLATE_PLACEHOLDER),
+        .powTemplate = compileTemplate(p, apr_pstrdup(p, (const char *) pow_html_file),
+                                       POW_TEMPLATE_PLACEHOLDER),
         .powURI = apr_pstrdup(p, DEFAULT_POW_URI),
         .powCookiePassphrase = NULL,
         .powDifficulty = DEFAULT_POW_DIFFICULTY,
@@ -3150,7 +3210,7 @@ static const char *setStateTemplateFile(cmd_parms *cmd, __attribute__((unused)) 
 
     char *tpl = NULL;
     if (readTemplateFile(cfg->pool, cmd->temp_pool, "RepudiatorStateTemplateFile", value, &tpl) == APR_SUCCESS) {
-        cfg->stateTemplate = tpl;
+        cfg->stateTemplate = compileTemplate(cfg->pool, tpl, STATE_TEMPLATE_PLACEHOLDER);
         cfg->set |= REP_SET_STATE_TEMPLATE;
     }
 
@@ -3178,7 +3238,7 @@ static const char *setPOWTemplateFile(cmd_parms *cmd, __attribute__((unused)) vo
 
     char *tpl = NULL;
     if (readTemplateFile(cfg->pool, cmd->temp_pool, "RepudiatorPOWTemplateFile", value, &tpl) == APR_SUCCESS) {
-        cfg->powTemplate = tpl;
+        cfg->powTemplate = compileTemplate(cfg->pool, tpl, POW_TEMPLATE_PLACEHOLDER);
         cfg->set |= REP_SET_POW_TEMPLATE;
     }
 
