@@ -91,6 +91,11 @@ module AP_MODULE_DECLARE_DATA repudiator_module;
 #define DEFAULT_POW_ABOVE_REPUTATION    (-150.0)
 #define DEFAULT_POW_BELOW_REPUTATION    (-1000.0)
 
+// Lifetime of an issued (signed) POW challenge token in seconds
+#define POW_CHALLENGE_TTL               300
+// Size of the random HMAC key used when no RepudiatorPOWCookiePassphrase is configured
+#define POW_SECRET_SIZE                 32
+
 #define DEFAULT_EVIL_DELAY              (-1)
 #define DEFAULT_WARN_REPUTATION         (-200.0)
 #define DEFAULT_BLOCK_REPUTATION        (-400.0)
@@ -278,6 +283,9 @@ static asn_count_vector_t *repudiator_asns = NULL;
 static nw_count_vector_t *repudiator_networks = NULL;
 static req_vector_t *repudiator_requests = NULL;
 
+// Random HMAC key, generated once in the parent process (post_config) and inherited by all children.
+static unsigned char *repudiator_pow_secret = NULL;
+
 
 // --------------------------------------------------------------------------------------------------------------------
 // Counters
@@ -316,8 +324,12 @@ static void *reallocArray(void *ptr, size_t nmemb, size_t size);
 
 static int startsWith(const char *str, const char *prefix);
 
+static int isLocalRedirect(const char *loc);
+
 // https://stackoverflow.com/questions/779875/what-function-is-to-replace-a-substring-from-a-string-in-c
 static char *strReplace(char *orig, const char *rep, const char *with);
+
+static const char *jsonEscape(apr_pool_t *p, const char *str);
 
 static uint32_t prefix2mask(int prefix);
 
@@ -357,12 +369,14 @@ static double calcStatusReputation(const status_vector_t *statusVector, u_int32_
 
 static uint32_t lookupIPInfo(const MMDB_s *mmdb, ip_node_t *node);
 
-static char *lookupCountryInfo(const MMDB_s *mmdb, const ip_node_t *node);
+static char *lookupCountryInfo(apr_pool_t *p, const MMDB_s *mmdb, const ip_node_t *node);
 
 static long findRequest(const req_vector_t *requests, const ip_node_t *ip);
 
-static req_node_t *addRequest(repudiator_config_t *cfg, const ip_node_t *ip, uint32_t asn, const char *countryCode,
-                              const char *userAgent, const char *uri, time_t timestamp);
+static int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, uint32_t asn, const char *countryCode,
+                      const char *userAgent, const char *uri, time_t timestamp, req_node_t *out);
+
+static void storeRequestReputation(const ip_node_t *ip, double reputation, int powPassed);
 
 static int removeRequest(req_vector_t *requests, size_t idx);
 
@@ -404,11 +418,18 @@ static apr_status_t headersErrorFilter(ap_filter_t *f, apr_bucket_brigade *in);
 
 static int countLeadingZeroBits(const uint8_t *hash, size_t nbytes);
 
-static void xorCrypt(unsigned char *data, size_t length, const unsigned char *key, size_t key_length);
+static void hmacSha256(const unsigned char *key, size_t keyLen, const unsigned char *msg, size_t msgLen,
+                       uint8_t out[SHA256_BYTES_SIZE]);
+
+static int powHmacHex(const repudiator_config_t *cfg, const char *msg, char out[SHA256_HEX_SIZE]);
+
+static int constTimeEquals(const char *a, const char *b, size_t n);
 
 static void powGenerateRandomChallenge(char *challenge, size_t bytes);
 
 static int powValidateClientInfo(const char *ci);
+
+static int powCheckClientInfo(JsonValue *cijson);
 
 static int powCookieHandler(request_rec *r);
 
@@ -424,7 +445,7 @@ static apr_status_t statsEnabled(apr_pool_t *pool);
 
 static apr_status_t readStats(apr_pool_t *pool, counters_t *counters);
 
-static apr_status_t writeStats(apr_pool_t *pool, const counters_t *counters);
+static apr_status_t addStats(apr_pool_t *pool, const counters_t *delta);
 
 static apr_status_t updateStats();
 
@@ -470,6 +491,22 @@ static void *reallocArray(void *ptr, const size_t nmemb, const size_t size) {
     ptr = tmp;
 
     return ptr;
+}
+
+// Only local absolute paths are allowed as redirect target. Rejects protocol relative URLs ("//host", "/\host")
+// and control characters, which browsers strip before parsing (e.g. "/\t/host" becomes "//host").
+static int isLocalRedirect(const char *loc) {
+    if (loc == NULL || loc[0] != '/' || loc[1] == '/' || loc[1] == '\\') {
+        return 0;
+    }
+
+    for (const unsigned char *c = (const unsigned char *) loc; *c != '\0'; ++c) {
+        if (*c < 0x20 || *c == 0x7f) {
+            return 0;
+        }
+    }
+
+    return 1;
 }
 
 static int startsWith(const char *str, const char *prefix) {
@@ -521,6 +558,42 @@ static char *strReplace(char *orig, const char *rep, const char *with) {
     }
     strcpy(tmp, orig);
     return result;
+}
+
+// Escapes a string for use inside a JSON string literal (quotes, backslash and control characters).
+static const char *jsonEscape(apr_pool_t *p, const char *str) {
+    static const char hex[] = "0123456789abcdef";
+
+    if (str == NULL) {
+        return "";
+    }
+
+    // worst case: every character becomes \u00XX
+    char *out = apr_palloc(p, strlen(str) * 6 + 1);
+    char *o = out;
+
+    for (const unsigned char *c = (const unsigned char *) str; *c != '\0'; ++c) {
+        switch (*c) {
+            case '"': *o++ = '\\'; *o++ = '"'; break;
+            case '\\': *o++ = '\\'; *o++ = '\\'; break;
+            case '\b': *o++ = '\\'; *o++ = 'b'; break;
+            case '\f': *o++ = '\\'; *o++ = 'f'; break;
+            case '\n': *o++ = '\\'; *o++ = 'n'; break;
+            case '\r': *o++ = '\\'; *o++ = 'r'; break;
+            case '\t': *o++ = '\\'; *o++ = 't'; break;
+            default:
+                if (*c < 0x20) {
+                    *o++ = '\\'; *o++ = 'u'; *o++ = '0'; *o++ = '0';
+                    *o++ = hex[*c >> 4];
+                    *o++ = hex[*c & 0x0f];
+                } else {
+                    *o++ = (char) *c;
+                }
+        }
+    }
+    *o = '\0';
+
+    return out;
 }
 
 static void qsToTable(const char *input, apr_table_t *parms, apr_pool_t *p) {
@@ -637,13 +710,16 @@ static int isInRange(const ip_node_t *range, const ip_node_t *ipNode) {
     return memcmp(&ip, &network, sizeof(network)) == 0;
 }
 
+// Returns 0 on success, -1 if the address is missing or invalid.
 static int convertAddress(const char *addr, ip_node_t *ipNode) {
     if (addr == NULL) {
         return -1;
     }
 
-    int rc = 0;
-    if (strstr(addr, ":") != NULL) {
+    memset(ipNode, 0, sizeof(*ipNode));
+
+    int rc;
+    if (strchr(addr, ':') != NULL) {
         ipNode->family = AF_INET6;
         rc = inet_pton(AF_INET6, addr, &ipNode->ip.v6);
     } else {
@@ -651,7 +727,8 @@ static int convertAddress(const char *addr, ip_node_t *ipNode) {
         rc = inet_pton(AF_INET, addr, &ipNode->ip.v4);
     }
 
-    return rc;
+    // inet_pton() returns 1 on success, 0 for an unparsable address and -1 for an unsupported family
+    return rc == 1 ? 0 : -1;
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -1047,7 +1124,8 @@ uint32_t lookupIPInfo(const MMDB_s *mmdb, ip_node_t *node) {
     return asn;
 }
 
-char *lookupCountryInfo(const MMDB_s *mmdb, const ip_node_t *node) {
+// The returned country code is allocated from pool p (no free() needed).
+char *lookupCountryInfo(apr_pool_t *p, const MMDB_s *mmdb, const ip_node_t *node) {
     char *code = NULL;
     int mmdb_error = 0;
     int gai_error = 0;
@@ -1073,8 +1151,9 @@ char *lookupCountryInfo(const MMDB_s *mmdb, const ip_node_t *node) {
                 lookup_path[1] = "iso_code";
 
                 mmdb_error = MMDB_aget_value(&lookup_result.entry, &entry_data, lookup_path);
-                if (mmdb_error == MMDB_SUCCESS) {
-                    code = strndup(entry_data.utf8_string, entry_data.data_size);
+                if (mmdb_error == MMDB_SUCCESS && entry_data.has_data
+                    && entry_data.type == MMDB_DATA_TYPE_UTF8_STRING) {
+                    code = apr_pstrmemdup(p, entry_data.utf8_string, entry_data.data_size);
                 }
                 free(lookup_path);
 
@@ -1103,11 +1182,14 @@ long findRequest(const req_vector_t *requests, const ip_node_t *ip) {
     return idx;
 }
 
-req_node_t *addRequest(repudiator_config_t *cfg, const ip_node_t *ip, const uint32_t asn,
-                       const char *countryCode, const char *userAgent,
-                       const char *uri, const time_t timestamp) {
-    if (cfg == NULL || ip == NULL) {
-        return NULL;
+// Adds/updates the request entry for ip and stores a snapshot of it in *out. A snapshot is returned instead of a
+// pointer because the vector may be reallocated or compacted by other threads (or cleanRequests()) once the mutex
+// is released. Returns 0 on success, -1 on error.
+int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32_t asn,
+               const char *countryCode, const char *userAgent,
+               const char *uri, const time_t timestamp, req_node_t *out) {
+    if (cfg == NULL || ip == NULL || out == NULL) {
+        return -1;
     }
 
     const double ipRep = calcIPReputation(&cfg->ipReputation, ip);
@@ -1118,7 +1200,7 @@ req_node_t *addRequest(repudiator_config_t *cfg, const ip_node_t *ip, const uint
 
     apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
     if (rv != APR_SUCCESS) {
-        return NULL;
+        return -1;
     }
 
     const long idx = findRequest(repudiator_requests, ip);
@@ -1128,7 +1210,7 @@ req_node_t *addRequest(repudiator_config_t *cfg, const ip_node_t *ip, const uint
                                         sizeof(*(repudiator_requests->data)));
         if (node == NULL) {
             APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
-            return NULL;
+            return -1;
         }
 
         repudiator_requests->data = node;
@@ -1147,9 +1229,11 @@ req_node_t *addRequest(repudiator_config_t *cfg, const ip_node_t *ip, const uint
         node->asnReputation = asnRep;
         node->countryReputation = countryRep;
 
+        *out = *node;
+
         APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
 
-        return node;
+        return 0;
     }
 
     req_node_t *node = &repudiator_requests->data[idx];
@@ -1157,7 +1241,7 @@ req_node_t *addRequest(repudiator_config_t *cfg, const ip_node_t *ip, const uint
     if (node->lastSeen > timestamp - cfg->scanTime) {
         if (node->count == SIZE_MAX) {
             APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
-            return NULL;
+            return -1;
         }
         node->count++;
         node->ipReputation += ipRep;
@@ -1166,18 +1250,46 @@ req_node_t *addRequest(repudiator_config_t *cfg, const ip_node_t *ip, const uint
         node->asnReputation += asnRep;
         node->countryReputation += countryRep;
     } else {
+        // scan window expired: start over, including the status code based reputation
         node->count = 1;
         node->ipReputation = ipRep;
         node->uaReputation = uaRep;
         node->uriReputation = uriRep;
         node->asnReputation = asnRep;
         node->countryReputation = countryRep;
+        node->statusReputation = 0;
     }
     node->lastSeen = timestamp;
 
+    *out = *node;
+
     APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
 
-    return node;
+    return 0;
+}
+
+// Writes the computed reputation back into the shared request entry. If powPassed is set, the content based
+// reputation parts are reset as well (the client solved the POW challenge).
+static void storeRequestReputation(const ip_node_t *ip, const double reputation, const int powPassed) {
+    apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
+    if (rv != APR_SUCCESS) {
+        return;
+    }
+
+    const long idx = findRequest(repudiator_requests, ip);
+    if (idx != -1) {
+        req_node_t *node = &repudiator_requests->data[idx];
+        if (powPassed) {
+            node->uaReputation = 0;
+            node->uriReputation = 0;
+            node->statusReputation = 0;
+            node->countryReputation = 0;
+            node->asnReputation = 0;
+        }
+        node->reputation = reputation;
+    }
+
+    APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
 }
 
 int removeRequest(req_vector_t *requests, const size_t idx) {
@@ -1477,20 +1589,22 @@ static int accessChecker(request_rec *r) {
         apr_time_t t = r->request_time / 1000 / 1000;
 
         ip_node_t addr;
-        if (convertAddress(getClientIp(r), &addr) == -1) {
+        if (convertAddress(getClientIp(r), &addr) != 0) {
             ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't parse ip address");
             return OK;
         }
 
         const uint32_t asn = lookupIPInfo(cfg->mmdbASN, &addr);
-        const char *countryCode = lookupCountryInfo(cfg->mmdbCountry, &addr);
+        const char *countryCode = lookupCountryInfo(r->pool, cfg->mmdbCountry, &addr);
         const char *userAgent = apr_table_get(r->headers_in, "user-agent");
 
         incASNCount(repudiator_asns, asn, t, cfg->scanTime);
         incNetworkCount(repudiator_networks, &addr, t, cfg->scanTime);
 
-        req_node_t *req = addRequest(cfg, &addr, asn, countryCode, userAgent, r->unparsed_uri, t);
-        if (req == NULL) {
+        // Local snapshot of the shared entry; never keep a pointer into repudiator_requests outside its mutex.
+        req_node_t reqSnapshot;
+        req_node_t *req = &reqSnapshot;
+        if (addRequest(cfg, &addr, asn, countryCode, userAgent, r->unparsed_uri, t, req) != 0) {
             ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't add request: OOM");
             return OK;
         }
@@ -1501,6 +1615,7 @@ static int accessChecker(request_rec *r) {
         double perASNRep = calcReputation(cfg, req, 3);
 
         req->reputation = basicRep + perIPRep + perNetRep + perASNRep + req->statusReputation;
+        storeRequestReputation(&addr, req->reputation, 0);
 
         int repState = reputationState(cfg, req->reputation);
 
@@ -1508,10 +1623,10 @@ static int accessChecker(request_rec *r) {
             if (powCookieHandler(r) != OK) {
                 ap_cookie_remove(r, POW_PASSED_COOKIE, NULL, r->headers_out, r->err_headers_out, NULL);
 
-                char location[HUGE_STRING_LEN] = {0};
-                snprintf(location, sizeof(location), "%s?%s=%s", cfg->powURI, POW_REDIRECT_URI,
-                         apr_pescape_urlencoded(r->pool, r->unparsed_uri));
-                apr_table_setn(r->headers_out, "Location", location);
+                // apr_table_set() copies the value; the header must not reference a stack buffer
+                apr_table_set(r->headers_out, "Location",
+                              apr_psprintf(r->pool, "%s?%s=%s", cfg->powURI, POW_REDIRECT_URI,
+                                           apr_pescape_urlencoded(r->pool, r->unparsed_uri)));
                 return r->method_number == M_POST || r->method_number == M_PUT
                            ? HTTP_SEE_OTHER
                            : HTTP_MOVED_TEMPORARILY;
@@ -1529,6 +1644,7 @@ static int accessChecker(request_rec *r) {
             perASNRep = calcReputation(cfg, req, 3);
 
             req->reputation = basicRep + perIPRep + perNetRep + perASNRep + req->statusReputation;
+            storeRequestReputation(&addr, req->reputation, 1);
 
             repState = reputationState(cfg, req->reputation);
         }
@@ -1638,7 +1754,7 @@ static int accessChecker(request_rec *r) {
 int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *headers) {
     if (cfg->enabled > 0) {
         ip_node_t addr;
-        if (convertAddress(getClientIp(r), &addr) == -1) {
+        if (convertAddress(getClientIp(r), &addr) != 0) {
             ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't parse ip address");
             return DECLINED;
         }
@@ -1674,7 +1790,7 @@ int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *heade
 int handleStatusCode(const repudiator_config_t *cfg, request_rec *r) {
     if (cfg->enabled > 0) {
         ip_node_t addr;
-        if (convertAddress(getClientIp(r), &addr) == -1) {
+        if (convertAddress(getClientIp(r), &addr) != 0) {
             ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't parse ip address");
             return DECLINED;
         }
@@ -1745,16 +1861,76 @@ int countLeadingZeroBits(const uint8_t *hash, size_t nbytes) {
     return zeroBits;
 }
 
-static void xorCrypt(unsigned char *data, const size_t length, const unsigned char *key, const size_t key_length) {
-    size_t i;
+// HMAC-SHA256 (RFC 2104)
+static void hmacSha256(const unsigned char *key, size_t keyLen, const unsigned char *msg, const size_t msgLen,
+                       uint8_t out[SHA256_BYTES_SIZE]) {
+    uint8_t k[64] = {0};
+    uint8_t pad[64];
+    uint8_t inner[SHA256_BYTES_SIZE];
+    sha256 sha;
 
-    if (data == NULL || key == NULL || key_length == 0) {
-        return;
+    if (keyLen > sizeof(k)) {
+        sha256_bytes(key, keyLen, k);
+    } else if (keyLen > 0) {
+        memcpy(k, key, keyLen);
     }
 
-    for (i = 0; i < length; ++i) {
-        data[i] ^= key[i % key_length];
+    for (size_t i = 0; i < sizeof(pad); i++) pad[i] = k[i] ^ 0x36;
+    sha256_init(&sha);
+    sha256_append(&sha, pad, sizeof(pad));
+    sha256_append(&sha, msg, msgLen);
+    sha256_finalize_bytes(&sha, inner);
+
+    for (size_t i = 0; i < sizeof(pad); i++) pad[i] = k[i] ^ 0x5c;
+    sha256_init(&sha);
+    sha256_append(&sha, pad, sizeof(pad));
+    sha256_append(&sha, inner, sizeof(inner));
+    sha256_finalize_bytes(&sha, out);
+}
+
+// Hex encoded HMAC of msg. The key is the configured passphrase, otherwise the random per-start secret.
+// Returns 0 on success, -1 if no key is available.
+static int powHmacHex(const repudiator_config_t *cfg, const char *msg, char out[SHA256_HEX_SIZE]) {
+    static const char hex[] = "0123456789abcdef";
+    const unsigned char *key;
+    size_t keyLen;
+
+    if (cfg->powCookiePassphrase != NULL) {
+        key = (const unsigned char *) cfg->powCookiePassphrase;
+        keyLen = strlen(cfg->powCookiePassphrase);
+    } else if (repudiator_pow_secret != NULL) {
+        key = repudiator_pow_secret;
+        keyLen = POW_SECRET_SIZE;
+    } else {
+        return -1;
     }
+
+    uint8_t mac[SHA256_BYTES_SIZE];
+    hmacSha256(key, keyLen, (const unsigned char *) msg, strlen(msg), mac);
+
+    for (size_t i = 0; i < SHA256_BYTES_SIZE; i++) {
+        out[i * 2] = hex[mac[i] >> 4];
+        out[i * 2 + 1] = hex[mac[i] & 0x0f];
+    }
+    out[SHA256_HEX_SIZE - 1] = '\0';
+
+    return 0;
+}
+
+static int constTimeEquals(const char *a, const char *b, const size_t n) {
+    unsigned char diff = 0;
+    for (size_t i = 0; i < n; i++) {
+        diff |= (unsigned char) a[i] ^ (unsigned char) b[i];
+    }
+    return diff == 0;
+}
+
+// Signature over all security relevant parts of a challenge token. The difficulty is not part of it because the
+// server always verifies against the configured difficulty.
+static int powSignChallenge(const repudiator_config_t *cfg, request_rec *r, const char *challenge,
+                            const unsigned long expire, char out[SHA256_HEX_SIZE]) {
+    const char *msg = apr_psprintf(r->pool, "challenge|%s|%lu|%s", challenge, expire, getClientIp(r));
+    return powHmacHex(cfg, msg, out);
 }
 
 static void powGenerateRandomChallenge(char *challenge, const size_t bytes) {
@@ -1773,6 +1949,13 @@ static int powValidateClientInfo(const char *ci) {
     if (ci == NULL) return DECLINED;
 
     JsonValue *cijson = readValue(&ci);
+    const int ret = powCheckClientInfo(cijson);
+    freeJsonValue(cijson);
+
+    return ret;
+}
+
+static int powCheckClientInfo(JsonValue *cijson) {
     if (cijson != NULL) {
         const JsonValue *webdriver = getValue(cijson, "webdriver");
         if (webdriver != NULL &&
@@ -1820,39 +2003,50 @@ static int powValidateClientInfo(const char *ci) {
     return OK;
 }
 
+// Cookie format: base64(json) "." hex(HMAC-SHA256("cookie|" base64(json)))
 static int powCookieHandler(request_rec *r) {
-    int ret = DECLINED;
     const char *cookie_value = NULL;
 
     const repudiator_config_t *cfg = (repudiator_config_t *)
             ap_get_module_config(r->server->module_config, &repudiator_module);
 
-    apr_status_t status = ap_cookie_read(r, POW_PASSED_COOKIE, &cookie_value, 0);
-    if (status == APR_SUCCESS && cookie_value != NULL) {
-        char *token = apr_palloc(r->pool, strlen(cookie_value) + 1);
-        const int len = apr_base64_decode_binary((unsigned char *) token, cookie_value);
+    if (ap_cookie_read(r, POW_PASSED_COOKIE, &cookie_value, 0) != APR_SUCCESS || cookie_value == NULL) {
+        return DECLINED;
+    }
 
-        if (len != 0 && token != NULL) {
-            if (cfg->powCookiePassphrase) {
-                xorCrypt((unsigned char *) token, len, (unsigned char *) cfg->powCookiePassphrase,
-                         strlen(cfg->powCookiePassphrase));
-            }
+    const char *dot = strrchr(cookie_value, '.');
+    if (dot == NULL || dot == cookie_value || strlen(dot + 1) != SHA256_HEX_SIZE - 1) {
+        return DECLINED;
+    }
 
-            token[len] = '\0';
+    const char *payload = apr_pstrmemdup(r->pool, cookie_value, (apr_size_t) (dot - cookie_value));
 
-            JsonValue *tjson = readValue((const char **) &token);
-            if (tjson != NULL) {
-                const JsonValue *ip = getValue(tjson, "ip");
-                const JsonValue *expire = getValue(tjson, "expire");
-                if (ip != NULL && ip->type == TYPE_STRING && expire != NULL && expire->type == TYPE_NUMBER) {
-                    if (strcmp(ip->stringValue, getClientIp(r)) == 0 &&
-                        (unsigned long) expire->numberValue > time(NULL)) {
-                        ret = OK;
-                    }
-                }
+    char sig[SHA256_HEX_SIZE];
+    if (powHmacHex(cfg, apr_pstrcat(r->pool, "cookie|", payload, NULL), sig) != 0
+        || !constTimeEquals(sig, dot + 1, SHA256_HEX_SIZE - 1)) {
+        return DECLINED;
+    }
+
+    char *json = apr_palloc(r->pool, apr_base64_decode_len(payload) + 1);
+    const int len = apr_base64_decode_binary((unsigned char *) json, payload);
+    if (len <= 0) {
+        return DECLINED;
+    }
+    json[len] = '\0';
+
+    int ret = DECLINED;
+    const char *cursor = json;
+    JsonValue *tjson = readValue(&cursor);
+    if (tjson != NULL) {
+        const JsonValue *ip = getValue(tjson, "ip");
+        const JsonValue *expire = getValue(tjson, "expire");
+        if (ip != NULL && ip->type == TYPE_STRING && expire != NULL && expire->type == TYPE_NUMBER) {
+            if (strcmp(ip->stringValue, getClientIp(r)) == 0 && expire->numberValue > (double) time(NULL)) {
+                ret = OK;
             }
         }
     }
+    freeJsonValue(tjson);
 
     return ret;
 }
@@ -1865,7 +2059,7 @@ static int powChallenge(request_rec *r) {
 
     if (r->method_number == M_GET) {
         if (cfg->powTemplate != NULL) {
-            char challenge[16] = {};
+            char challenge[16] = {0};
             powGenerateRandomChallenge(challenge, sizeof(challenge));
 
             apr_table_t *tbl = apr_table_make(r->pool, 10);
@@ -1875,16 +2069,25 @@ static int powChallenge(request_rec *r) {
             char cEncoded[sizeof(challenge) * 2] = {'\0'};
             apr_base64_encode_binary(cEncoded, (const unsigned char *) challenge, sizeof(challenge));
 
-            char json[HUGE_STRING_LEN] = {0};
+            // The token is signed so the client can neither forge its own challenge nor reuse it forever
+            const unsigned long expire = (unsigned long) time(NULL) + POW_CHALLENGE_TTL;
+            char sig[SHA256_HEX_SIZE];
+            if (powSignChallenge(cfg, r, cEncoded, expire, sig) != 0) {
+                ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "POW challenge: no signing key available");
+                return HTTP_INTERNAL_SERVER_ERROR;
+            }
 
-            snprintf(
-                json,
-                sizeof(json),
-                "{\"challenge\": \"%s\", \"difficulty\": %d, \"powURI\": \"%s\", \"uri\": \"%s\"}",
+            // All string values are JSON escaped: "uri" comes straight from the query string. apr_psprintf() also
+            // avoids truncating (and thereby breaking) the JSON for long URIs.
+            char *json = apr_psprintf(
+                r->pool,
+                "{\"challenge\": \"%s\", \"difficulty\": %d, \"expire\": %lu, \"sig\": \"%s\", \"powURI\": \"%s\", \"uri\": \"%s\"}",
                 cEncoded,
                 cfg->powDifficulty,
-                cfg->powURI,
-                uri == NULL ? "/" : uri
+                expire,
+                sig,
+                jsonEscape(r->pool, cfg->powURI),
+                jsonEscape(r->pool, uri == NULL ? "/" : uri)
             );
 
             ap_set_content_type(r, "text/html");
@@ -1910,71 +2113,83 @@ static int powChallenge(request_rec *r) {
                     return (DECLINED);
                 }
 
+                int ret = DECLINED;
                 const char *token = ap_pbase64decode(r->pool, et);
                 JsonValue *tjson = readValue(&token);
                 if (tjson != NULL) {
-                    char location[HUGE_STRING_LEN] = {0};
                     const JsonValue *challenge = getValue(tjson, "challenge");
-                    const JsonValue *difficulty = getValue(tjson, "difficulty");
+                    const JsonValue *expire = getValue(tjson, "expire");
+                    const JsonValue *sig = getValue(tjson, "sig");
                     const JsonValue *uri = getValue(tjson, "uri");
+                    const char *uriStr = uri != NULL && uri->type == TYPE_STRING ? uri->stringValue : NULL;
 
-                    if (challenge != NULL && difficulty != NULL
-                        && challenge->type == TYPE_STRING && difficulty->type == TYPE_NUMBER) {
-                        const char *decodedChallenge = ap_pbase64decode(r->pool, challenge->stringValue);
-                        const size_t ilen = strlen(decodedChallenge) + strlen(ps) + 1;
-                        char *input = apr_palloc(r->pool, ilen);
-                        snprintf(input, ilen, "%s%d", decodedChallenge, (int) strtol(ps, NULL, 10));
+                    if (challenge != NULL && challenge->type == TYPE_STRING) {
+                        int solved = 0;
 
-                        uint8_t hex[SHA256_BYTES_SIZE];
-                        sha256_bytes(input, strlen(input), hex);
+                        // Only accept challenges issued by this server, for this client and not yet expired
+                        if (expire != NULL && expire->type == TYPE_NUMBER && expire->numberValue > 0
+                            && expire->numberValue >= (double) time(NULL)
+                            && sig != NULL && sig->type == TYPE_STRING
+                            && strlen(sig->stringValue) == SHA256_HEX_SIZE - 1) {
+                            char expected[SHA256_HEX_SIZE];
+                            if (powSignChallenge(cfg, r, challenge->stringValue,
+                                                 (unsigned long) expire->numberValue, expected) == 0
+                                && constTimeEquals(expected, sig->stringValue, SHA256_HEX_SIZE - 1)) {
+                                const char *decodedChallenge = ap_pbase64decode(r->pool, challenge->stringValue);
+                                const char *input = apr_psprintf(r->pool, "%s%d", decodedChallenge,
+                                                                 (int) strtol(ps, NULL, 10));
 
-                        const int zeroBits = countLeadingZeroBits(hex, SHA256_BYTES_SIZE);
-                        if (zeroBits >= difficulty->numberValue) {
-                            char cookie_val[HUGE_STRING_LEN] = {0};
+                                uint8_t hash[SHA256_BYTES_SIZE];
+                                sha256_bytes(input, strlen(input), hash);
 
-                            snprintf(
-                                cookie_val,
-                                sizeof(cookie_val),
-                                "{\"ip\": \"%s\", \"expire\": %lu}",
-                                getClientIp(r),
-                                time(NULL) + cfg->powCookieMaxAge
-                            );
-
-                            const size_t len = strlen(cookie_val);
-                            char cEncoded[HUGE_STRING_LEN] = {'\0'};
-
-                            if (cfg->powCookiePassphrase != NULL) {
-                                xorCrypt((unsigned char *) cookie_val, len, (unsigned char *) cfg->powCookiePassphrase,
-                                         strlen(cfg->powCookiePassphrase));
+                                // The difficulty is always taken from the server configuration, never from the token
+                                solved = countLeadingZeroBits(hash, SHA256_BYTES_SIZE) >= cfg->powDifficulty;
                             }
-
-                            apr_base64_encode_binary(cEncoded, (const unsigned char *) cookie_val, (int) len);
-
-                            ap_cookie_write(r, POW_PASSED_COOKIE,
-                                            cEncoded,
-                                            "Path=/; HttpOnly; SameSite=lax;",
-                                            cfg->powCookieMaxAge, r->headers_out, r->err_headers_out,
-                                            NULL);
-
-                            const char *loc;
-                            if (uri != NULL && uri->type == TYPE_STRING
-                                && ((loc = apr_punescape_url(r->pool, uri->stringValue, NULL, NULL, 0)))
-                                && startsWith(loc, cfg->powURI) == 0 && startsWith(loc, "/") == 1) {
-                                snprintf(location, sizeof(location), "%s", uri->stringValue);
-                            } else {
-                                snprintf(location, sizeof(location), "%s", "/");
-                            }
-
-                            incNumPOWCompleted();
-                        } else {
-                            snprintf(location, sizeof(location), "%s?%s=%s", cfg->powURI, POW_REDIRECT_URI,
-                                     uri->stringValue);
                         }
 
-                        apr_table_setn(r->headers_out, "Location", location);
-                        return HTTP_MOVED_TEMPORARILY;
+                        const char *location = NULL;
+
+                        if (solved) {
+                            const char *cookieJson = apr_psprintf(r->pool, "{\"ip\": \"%s\", \"expire\": %lu}",
+                                                                  getClientIp(r),
+                                                                  (unsigned long) (time(NULL) + cfg->powCookieMaxAge));
+                            const char *payload = ap_pbase64encode(r->pool, (char *) cookieJson);
+
+                            char csig[SHA256_HEX_SIZE];
+                            if (powHmacHex(cfg, apr_pstrcat(r->pool, "cookie|", payload, NULL), csig) == 0) {
+                                ap_cookie_write(r, POW_PASSED_COOKIE,
+                                                apr_pstrcat(r->pool, payload, ".", csig, NULL),
+                                                "Path=/; HttpOnly; SameSite=lax;",
+                                                cfg->powCookieMaxAge, r->headers_out, r->err_headers_out,
+                                                NULL);
+
+                                const char *loc;
+                                // Check both the raw value (sent as Location) and its decoded form
+                                if (isLocalRedirect(uriStr)
+                                    && ((loc = apr_punescape_url(r->pool, uriStr, NULL, NULL, 0)))
+                                    && isLocalRedirect(loc) && startsWith(loc, cfg->powURI) == 0) {
+                                    location = uriStr;
+                                } else {
+                                    location = "/";
+                                }
+
+                                incNumPOWCompleted();
+                            }
+                        }
+
+                        if (location == NULL) {
+                            location = apr_psprintf(r->pool, "%s?%s=%s", cfg->powURI, POW_REDIRECT_URI,
+                                                    apr_pescape_urlencoded(r->pool, uriStr != NULL ? uriStr : "/"));
+                        }
+
+                        // apr_table_set() copies the value; the header must not reference a stack buffer
+                        apr_table_set(r->headers_out, "Location", location);
+                        ret = HTTP_MOVED_TEMPORARILY;
                     }
                 }
+                freeJsonValue(tjson);
+
+                return ret;
             }
         }
     }
@@ -2034,89 +2249,98 @@ static apr_status_t readStats(apr_pool_t *pool, counters_t *counters) {
     return rv;
 }
 
-static apr_status_t writeStats(apr_pool_t *pool, const counters_t *counters) {
+static void addCounters(counters_t *dst, const counters_t *src) {
+    dst->requests += src->requests;
+    dst->blocked += src->blocked;
+    dst->warned += src->warned;
+    dst->powRequests += src->powRequests;
+    dst->powCIFailed += src->powCIFailed;
+    dst->powCompleted += src->powCompleted;
+}
+
+// Adds delta to the stats file. Read, modify and write happen under one exclusive file lock, so concurrent updates
+// from several child processes can't overwrite each other.
+static apr_status_t addStats(apr_pool_t *pool, const counters_t *delta) {
     apr_file_t *f;
-    apr_status_t rv = APR_SUCCESS;
+    apr_status_t rv;
 
-    if (repudiator_counters->enabled == APR_SUCCESS) {
-        const apr_int32_t flags = APR_FOPEN_CREATE | APR_FOPEN_WRITE | APR_FOPEN_BINARY | APR_FOPEN_XTHREAD;
-        if ((rv = apr_file_open(&f, statsFilename(pool), flags, APR_FPROT_OS_DEFAULT, pool)) != APR_SUCCESS) {
-            return rv;
-        }
-
-        rv = apr_file_lock(f, APR_FLOCK_EXCLUSIVE);
-        if (rv != APR_SUCCESS) {
-            apr_file_close(f);
-            return rv;
-        }
-
-        apr_size_t size = sizeof(counters_t);
-        apr_file_write(f, counters, &size);
-
-        apr_file_unlock(f);
-
-        apr_file_close(f);
+    const apr_int32_t flags = APR_FOPEN_CREATE | APR_FOPEN_READ | APR_FOPEN_WRITE | APR_FOPEN_BINARY |
+                              APR_FOPEN_XTHREAD;
+    if ((rv = apr_file_open(&f, statsFilename(pool), flags, APR_FPROT_OS_DEFAULT, pool)) != APR_SUCCESS) {
+        return rv;
     }
+
+    if ((rv = apr_file_lock(f, APR_FLOCK_EXCLUSIVE)) != APR_SUCCESS) {
+        apr_file_close(f);
+        return rv;
+    }
+
+    counters_t stats = {0};
+    apr_size_t size = sizeof(stats);
+    rv = apr_file_read(f, &stats, &size);
+    if (rv == APR_EOF || (rv == APR_SUCCESS && size != sizeof(stats))) {
+        // new (empty) or foreign sized file: start from zero
+        stats = (counters_t){0};
+        rv = APR_SUCCESS;
+    }
+
+    if (rv == APR_SUCCESS) {
+        addCounters(&stats, delta);
+        stats.updated = time(NULL);
+
+        apr_off_t offset = 0;
+        if ((rv = apr_file_seek(f, APR_SET, &offset)) == APR_SUCCESS) {
+            rv = apr_file_write_full(f, &stats, sizeof(stats), NULL);
+        }
+    }
+
+    apr_file_unlock(f);
+    apr_file_close(f);
 
     return rv;
 }
 
 static apr_status_t updateStats() {
-    apr_status_t rv = APR_SUCCESS;
+    if (repudiator_counters->enabled != APR_SUCCESS) {
+        return APR_SUCCESS;
+    }
 
-    if (repudiator_counters->enabled == APR_SUCCESS
-        && (repudiator_counters->lastUpdate == 0 || apr_time_now() - repudiator_counters->lastUpdate > 1000 * 1000)) {
-        apr_pool_t *pool;
-        apr_pool_create(&pool, repudiator_counters->pool);
+    apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_counters->mutex));
+    if (rv != APR_SUCCESS) {
+        return rv;
+    }
 
-        counters_t *counters = apr_palloc(pool, sizeof(counters_t));
-        if (counters == NULL) {
-            return APR_ENOMEM;
-        }
-
-        *counters = (counters_t){
-            .requests = 0,
-            .blocked = 0,
-            .warned = 0,
-            .powRequests = 0,
-            .powCIFailed = 0,
-            .powCompleted = 0
-        };
-
-        if ((rv = readStats(pool, counters)) != APR_SUCCESS) {
-            apr_pool_destroy(pool);
-            return rv;
-        }
-
-        rv = APR_ANYLOCK_LOCK(&(repudiator_counters->mutex));
-        if (rv != APR_SUCCESS) {
-            return rv;
-        }
-
-        counters->requests += repudiator_counters->counter->requests;
-        counters->blocked += repudiator_counters->counter->blocked;
-        counters->warned += repudiator_counters->counter->warned;
-        counters->powRequests += repudiator_counters->counter->powRequests;
-        counters->powCIFailed += repudiator_counters->counter->powCIFailed;
-        counters->powCompleted += repudiator_counters->counter->powCompleted;
-        counters->updated = time(NULL);
-
+    // At most one update per second. The check and the claim happen under the mutex, so only one thread writes.
+    const apr_time_t now = apr_time_now();
+    if (repudiator_counters->lastUpdate != 0 && now - repudiator_counters->lastUpdate <= apr_time_from_sec(1)) {
         APR_ANYLOCK_UNLOCK(&(repudiator_counters->mutex));
+        return APR_SUCCESS;
+    }
+    repudiator_counters->lastUpdate = now;
 
-        if ((rv = writeStats(pool, counters)) == APR_SUCCESS) {
-            *repudiator_counters->counter = (counters_t){
-                .requests = 0,
-                .blocked = 0,
-                .warned = 0,
-                .powRequests = 0,
-                .powCIFailed = 0,
-                .powCompleted = 0
-            };
+    // Take the pending counts and reset them in the same critical section: increments made by other threads while
+    // the file is written are kept for the next update instead of being lost.
+    const counters_t delta = *repudiator_counters->counter;
+    *repudiator_counters->counter = (counters_t){0};
 
-            repudiator_counters->lastUpdate = apr_time_now();
-        }
+    APR_ANYLOCK_UNLOCK(&(repudiator_counters->mutex));
 
+    // Temporary top level pool: its parent (the global pool) has a mutex protected allocator, so it may be
+    // created and destroyed concurrently by several threads, unlike a subpool of the shared process pool.
+    apr_pool_t *pool = NULL;
+    if ((rv = apr_pool_create(&pool, NULL)) == APR_SUCCESS) {
+        rv = addStats(pool, &delta);
         apr_pool_destroy(pool);
+    }
+
+    if (rv != APR_SUCCESS) {
+        // Writing failed: give the counts back so they are written with the next update (retried after 1s)
+        if (APR_ANYLOCK_LOCK(&(repudiator_counters->mutex)) == APR_SUCCESS) {
+            addCounters(repudiator_counters->counter, &delta);
+            APR_ANYLOCK_UNLOCK(&(repudiator_counters->mutex));
+        } else {
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't restore pending stats counters");
+        }
     }
 
     return rv;
@@ -2174,16 +2398,19 @@ static int counterStats(request_rec *r) {
 
     ap_set_content_type(r, "application/json");
 
-    counters_t *counters = apr_palloc(repudiator_counters->pool, sizeof(counters_t));
-    readStats(repudiator_counters->pool, counters);
+    // Request pool instead of the long-lived (and not thread-safe) counter pool; zeroed in case reading fails
+    counters_t *counters = apr_pcalloc(r->pool, sizeof(counters_t));
+    readStats(r->pool, counters);
 
     char *version = strReplace(STR(REP_VERSION), "\"", "");
 
     ap_rprintf(r,
                "{\"version\": \"%s\", \"requests\": %lu, \"blocked\": %lu, \"warned\": %lu, \"powRequests\": %lu, \"powCIFailed\": %lu, \"powCompleted\": %lu, \"updated\": %lu}\n",
-               version, counters->requests, counters->blocked, counters->warned, counters->powRequests,
-               counters->powCIFailed, counters->powCompleted, counters->updated
+               version != NULL ? version : "", counters->requests, counters->blocked, counters->warned,
+               counters->powRequests, counters->powCIFailed, counters->powCompleted, (unsigned long) counters->updated
     );
+
+    free(version);
 
     return DONE;
 }
@@ -2211,6 +2438,20 @@ static int preConfigHook(apr_pool_t *mp, apr_pool_t *mp_log, apr_pool_t *mp_temp
 
     return OK;
 }
+
+#if APR_HAS_THREADS
+static apr_status_t createThreadMutex(apr_anylock_t *lock, const char *name, apr_pool_t *p, server_rec *s) {
+    const apr_status_t rv = apr_thread_mutex_create(&lock->lock.tm, APR_THREAD_MUTEX_DEFAULT, p);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, "Couldn't initialize %s mutex", name);
+        lock->type = apr_anylock_none;
+        return rv;
+    }
+
+    lock->type = apr_anylock_threadmutex;
+    return APR_SUCCESS;
+}
+#endif
 
 static int postConfigHook(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp, server_rec *s) {
     int mpm_threads;
@@ -2275,36 +2516,30 @@ static int postConfigHook(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp
     }
     repudiator_counters->s = s;
 
+    // HMAC key for POW tokens/cookies if no RepudiatorPOWCookiePassphrase is configured. Kept in the process pool so
+    // it survives graceful restarts; generated in the parent so all children share the same key.
+    const char *rs = "repudiator_pow_secret";
+    apr_pool_userdata_get((void *) &repudiator_pow_secret, rs, pproc);
+    if (!repudiator_pow_secret) {
+        unsigned char *secret = apr_palloc(pproc, POW_SECRET_SIZE);
+        apr_status_t rv = apr_generate_random_bytes(secret, POW_SECRET_SIZE);
+        if (rv != APR_SUCCESS) {
+            ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, "Couldn't generate POW secret");
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        repudiator_pow_secret = secret;
+        apr_pool_userdata_set(repudiator_pow_secret, rs, apr_pool_cleanup_null, pproc);
+    }
+
 #if APR_HAS_THREADS
     if (mpm_threads > 1) {
-        apr_status_t rv;
-
-        repudiator_asns->mutex.type = apr_anylock_threadmutex;
-        rv = apr_thread_mutex_create(&repudiator_asns->mutex.lock.tm,APR_THREAD_MUTEX_DEFAULT, pproc);
-        if (rv != APR_SUCCESS) {
-            ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, APLOGNO(00647) "could not initialize ASNs mutex");
-            repudiator_asns->mutex.type = apr_anylock_none;
-        }
-
-        repudiator_networks->mutex.type = apr_anylock_threadmutex;
-        rv = apr_thread_mutex_create(&repudiator_networks->mutex.lock.tm,APR_THREAD_MUTEX_DEFAULT, pproc);
-        if (rv != APR_SUCCESS) {
-            ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, APLOGNO(00647) "could not initialize networks mutex");
-            repudiator_networks->mutex.type = apr_anylock_none;
-        }
-
-        repudiator_requests->mutex.type = apr_anylock_threadmutex;
-        rv = apr_thread_mutex_create(&repudiator_requests->mutex.lock.tm,APR_THREAD_MUTEX_DEFAULT, pproc);
-        if (rv != APR_SUCCESS) {
-            ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, APLOGNO(00647) "could not initialize requests mutex");
-            repudiator_requests->mutex.type = apr_anylock_none;
-        }
-
-        repudiator_counters->mutex.type = apr_anylock_threadmutex;
-        rv = apr_thread_mutex_create(&repudiator_counters->mutex.lock.tm,APR_THREAD_MUTEX_DEFAULT, pproc);
-        if (rv != APR_SUCCESS) {
-            ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, APLOGNO(00647) "could not initialize counter mutex");
-            repudiator_counters->mutex.type = apr_anylock_none;
+        // Without these mutexes the shared vectors would be modified concurrently, so a failure aborts the startup
+        // instead of silently running unprotected.
+        if (createThreadMutex(&repudiator_asns->mutex, "ASNs", pproc, s) != APR_SUCCESS
+            || createThreadMutex(&repudiator_networks->mutex, "networks", pproc, s) != APR_SUCCESS
+            || createThreadMutex(&repudiator_requests->mutex, "requests", pproc, s) != APR_SUCCESS
+            || createThreadMutex(&repudiator_counters->mutex, "counters", pproc, s) != APR_SUCCESS) {
+            return HTTP_INTERNAL_SERVER_ERROR;
         }
     } else
 #endif
@@ -2862,27 +3097,61 @@ static const char *setBlocHttpReply(cmd_parms *cmd, __attribute__((unused)) void
     return NULL;
 }
 
+// Loads a template file completely into pool p. On any error a warning is logged, APR_SUCCESS is not returned and
+// the caller keeps the previous (built-in) template.
+static apr_status_t readTemplateFile(apr_pool_t *p, apr_pool_t *ptemp, const char *directive, const char *path,
+                                     char **out) {
+    apr_file_t *f;
+    apr_finfo_t finfo;
+
+    apr_status_t rv = apr_file_open(&f, path, APR_FOPEN_READ | APR_FOPEN_BINARY, APR_FPROT_OS_DEFAULT, ptemp);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, rv, ap_server_conf, "%s: Couldn't open '%s', using built-in template",
+                     directive, path);
+        return rv;
+    }
+
+    if ((rv = apr_file_info_get(&finfo, APR_FINFO_SIZE, f)) != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, rv, ap_server_conf, "%s: Couldn't stat '%s', using built-in template",
+                     directive, path);
+        apr_file_close(f);
+        return rv;
+    }
+
+    if (finfo.size <= 0 || finfo.size > MAX_BUF_LEN) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                     "%s: '%s' is empty or larger than %d bytes, using built-in template", directive, path,
+                     MAX_BUF_LEN);
+        apr_file_close(f);
+        return APR_EINVAL;
+    }
+
+    const apr_size_t size = (apr_size_t) finfo.size;
+    char *buf = apr_palloc(p, size + 1);
+    apr_size_t read = 0;
+
+    rv = apr_file_read_full(f, buf, size, &read);
+    apr_file_close(f);
+
+    if (rv != APR_SUCCESS || read != size) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, rv, ap_server_conf, "%s: Couldn't read '%s', using built-in template",
+                     directive, path);
+        return rv != APR_SUCCESS ? rv : APR_EGENERAL;
+    }
+
+    buf[size] = '\0';
+    *out = buf;
+
+    return APR_SUCCESS;
+}
+
 static const char *setStateTemplateFile(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
 
-    FILE *fp = fopen(value, "r");
-
-    if (fp != NULL) {
-        char source[MAX_BUF_LEN + 1];
-        size_t newLen = fread(source, sizeof(char), MAX_BUF_LEN, fp);
-        if (ferror(fp) != 0) {
-            fputs("Error reading file", stderr);
-        } else {
-            source[newLen++] = '\0';
-        }
-        fclose(fp);
-
-        cfg->stateTemplate = apr_pstrdup(cfg->pool, source);
+    char *tpl = NULL;
+    if (readTemplateFile(cfg->pool, cmd->temp_pool, "RepudiatorStateTemplateFile", value, &tpl) == APR_SUCCESS) {
+        cfg->stateTemplate = tpl;
         cfg->set |= REP_SET_STATE_TEMPLATE;
-    } else {
-        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
-                     "Couldn't open RepudiatorStateTemplateFile for value '%s'",
-                     value);
     }
 
     return NULL;
@@ -2892,7 +3161,7 @@ static const char *setPOWUri(cmd_parms *cmd, __attribute__((unused)) void *dconf
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
     cfg->set |= REP_SET_POW_URI;
 
-    if (value != NULL && *value != '\0' && value[0] != '/') {
+    if (value != NULL && value[0] == '/') {
         cfg->powURI = apr_pstrdup(cfg->pool, value);
     } else {
         ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
@@ -2907,24 +3176,10 @@ static const char *setPOWUri(cmd_parms *cmd, __attribute__((unused)) void *dconf
 static const char *setPOWTemplateFile(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
 
-    FILE *fp = fopen(value, "r");
-
-    if (fp != NULL) {
-        char source[MAX_BUF_LEN + 1];
-        size_t newLen = fread(source, sizeof(char), MAX_BUF_LEN, fp);
-        if (ferror(fp) != 0) {
-            fputs("Error reading file", stderr);
-        } else {
-            source[newLen++] = '\0';
-        }
-        fclose(fp);
-
-        cfg->powTemplate = apr_pstrdup(cfg->pool, source);
+    char *tpl = NULL;
+    if (readTemplateFile(cfg->pool, cmd->temp_pool, "RepudiatorPOWTemplateFile", value, &tpl) == APR_SUCCESS) {
+        cfg->powTemplate = tpl;
         cfg->set |= REP_SET_POW_TEMPLATE;
-    } else {
-        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
-                     "Couldn't open RepudiatorPOWTemplateFile for value '%s'",
-                     value);
     }
 
     return NULL;
