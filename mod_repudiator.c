@@ -22,7 +22,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
-#include <sys/errno.h>
+#include <errno.h>
 #include <unistd.h>
 
 #ifdef PCRE2
@@ -184,7 +184,7 @@ typedef struct {
 } re_vector_t;
 
 typedef struct {
-    u_int32_t asn;
+    uint32_t asn;
     double reputation;
 } asn_node_t;
 
@@ -214,7 +214,7 @@ typedef struct {
 } status_vector_t;
 
 typedef struct {
-    u_int32_t asn;
+    uint32_t asn;
     size_t count;
     time_t lastSeen;
     uint64_t hash;
@@ -246,7 +246,7 @@ typedef struct {
 } nw_count_vector_t;
 
 typedef struct {
-    u_int32_t asn;
+    uint32_t asn;
     char *countryCode;
     ip_node_t addr;
 
@@ -419,11 +419,11 @@ static double calcIPReputation(const ip_vector_t *ipReputation, const ip_node_t 
 
 static double calcRegexReputation(const re_vector_t *reVector, const char *str);
 
-static double calcASNReputation(const asn_vector_t *asnVector, u_int32_t asn);
+static double calcASNReputation(const asn_vector_t *asnVector, uint32_t asn);
 
 static double calcCountryReputation(const country_vector_t *countryVector, const char *code);
 
-static double calcStatusReputation(const status_vector_t *statusVector, u_int32_t status);
+static double calcStatusReputation(const status_vector_t *statusVector, uint32_t status);
 
 static uint32_t lookupIPInfo(const MMDB_s *mmdb, ip_node_t *node);
 
@@ -464,9 +464,9 @@ static int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, t
 
 static void cleanNetworks(nw_count_vector_t *networks, time_t now, time_t before);
 
-static long findASN(const asn_count_vector_t *asns, u_int32_t asn);
+static long findASN(const asn_count_vector_t *asns, uint32_t asn);
 
-static int incASNCount(asn_count_vector_t *asns, u_int32_t asn, time_t update, time_t scanTime);
+static int incASNCount(asn_count_vector_t *asns, uint32_t asn, time_t update, time_t scanTime);
 
 static void cleanASNs(asn_count_vector_t *asns, time_t now, time_t before);
 
@@ -1011,7 +1011,6 @@ static int parseIPReputation(ip_vector_t *ipReputation, const char *ipm, const c
     int rc = 0;
     int pos = 0;
     int m = 0;
-    int n = 0;
     char family = AF_INET;
     char addr[128] = {0};
     char mask[128] = {0};
@@ -1039,7 +1038,6 @@ static int parseIPReputation(ip_vector_t *ipReputation, const char *ipm, const c
                     ++pos;
                 }
             }
-            ++n;
         } else {
             break;
         }
@@ -1320,7 +1318,7 @@ double calcRegexReputation(const re_vector_t *reVector, const char *str) {
     return ret;
 }
 
-double calcASNReputation(const asn_vector_t *asnVector, const u_int32_t asn) {
+double calcASNReputation(const asn_vector_t *asnVector, const uint32_t asn) {
     const asn_node_t *wnode = NULL;
     for (size_t i = 0; i < asnVector->size; ++i) {
         const asn_node_t *node = &asnVector->data[i];
@@ -1350,7 +1348,7 @@ double calcCountryReputation(const country_vector_t *countryVector, const char *
     return 0.0;
 }
 
-double calcStatusReputation(const status_vector_t *statusVector, const u_int32_t status) {
+double calcStatusReputation(const status_vector_t *statusVector, const uint32_t status) {
     for (size_t i = 0; i < statusVector->size; ++i) {
         const status_node_t *node = &statusVector->data[i];
         if (node->status == status) {
@@ -1792,11 +1790,11 @@ static long findASNHashed(const asn_count_vector_t *asns, const uint32_t asn, co
                      &asn, matchASN);
 }
 
-long findASN(const asn_count_vector_t *asns, const u_int32_t asn) {
+long findASN(const asn_count_vector_t *asns, const uint32_t asn) {
     return findASNHashed(asns, asn, hashASNKey(asn));
 }
 
-int incASNCount(asn_count_vector_t *asns, const u_int32_t asn, const time_t update, const time_t scanTime) {
+int incASNCount(asn_count_vector_t *asns, const uint32_t asn, const time_t update, const time_t scanTime) {
     apr_status_t rv = APR_ANYLOCK_LOCK(&(asns->mutex));
     if (rv != APR_SUCCESS) {
         return 0;
@@ -2013,7 +2011,7 @@ static int accessChecker(request_rec *r) {
                 inet_ntop(AF_INET6, &req->addr.mask.v6, mask, sizeof(mask));
             }
 
-            snprintf(asnStr, sizeof(asnStr), "AS%d", (int) asn);
+            snprintf(asnStr, sizeof(asnStr), "AS%u", (unsigned int) asn);
             snprintf(countryStr, sizeof(countryStr), "|%s", countryCode != NULL ? countryCode : "private");
 
 #ifdef REP_DEBUG
@@ -2795,7 +2793,7 @@ static int postConfigHook(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp
 
     const char *ra = "repudiator_asns";
     const char *rn = "repudiator_networks";
-    const char *rr = "quests";
+    const char *rr = "repudiator_requests";
     const char *rc = "repudiator_counters";
 
     apr_pool_t *pproc = s->process->pool;
@@ -3197,7 +3195,7 @@ static const char *setIPReputation(cmd_parms *cmd, __attribute__((unused)) void 
     if (rc == -1) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "IPReputation: OOM");
     } else if (rc != 0) {
-        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorIPReputation value '%s' '%s",
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorIPReputation value '%s' '%s'",
                      value, value2);
     }
 
@@ -3213,7 +3211,7 @@ static const char *setUAReputation(cmd_parms *cmd, __attribute__((unused)) void 
     if (rc == -1) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "UAReputation: OOM");
     } else if (rc != 0) {
-        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorUAReputation value '%s' '%s",
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorUAReputation value '%s' '%s'",
                      value, value2);
     }
 
@@ -3229,7 +3227,7 @@ static const char *setURIReputation(cmd_parms *cmd, __attribute__((unused)) void
     if (rc == -1) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "URIReputation: OOM");
     } else if (rc != 0) {
-        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorURIReputation value '%s' '%s",
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorURIReputation value '%s' '%s'",
                      value, value2);
     }
 
@@ -3245,7 +3243,7 @@ static const char *setASNReputation(cmd_parms *cmd, __attribute__((unused)) void
     if (rc == -1) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "ASNReputation: OOM");
     } else if (rc != 0) {
-        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorASNReputation value '%s' '%s",
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorASNReputation value '%s' '%s'",
                      value, value2);
     }
 
@@ -3261,7 +3259,7 @@ static const char *setCountryReputation(cmd_parms *cmd, __attribute__((unused)) 
     if (rc == -1) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "CountryReputation: OOM");
     } else if (rc != 0) {
-        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorCountyReputation value '%s' '%s",
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorCountryReputation value '%s' '%s'",
                      value, value2);
     }
 
@@ -3424,7 +3422,7 @@ static const char *setWarnHttpReply(cmd_parms *cmd, __attribute__((unused)) void
     return NULL;
 }
 
-static const char *setBlocHttpReply(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+static const char *setBlockHttpReply(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
     cfg->set |= REP_SET_BLOCK_HTTP_REPLY;
     char *endptr;
@@ -3434,7 +3432,7 @@ static const char *setBlocHttpReply(cmd_parms *cmd, __attribute__((unused)) void
     n = strtol(value, &endptr, 0);
     if (errno || *endptr != '\0' || ((n < 99 || n > 599) && n != OK && n != DECLINED)) {
         ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
-                     "Invalid RepudiatorWarnHttpReply value '%s', using default %d.",
+                     "Invalid RepudiatorBlockHttpReply value '%s', using default %d.",
                      value, DEFAULT_BLOCK_HTTP_REPLY);
         cfg->blockHttpReply = DEFAULT_BLOCK_HTTP_REPLY;
     } else {
@@ -3658,7 +3656,7 @@ static const command_rec configCmds[] = {
 
     AP_INIT_TAKE1("RepudiatorWarnHttpReply", setWarnHttpReply, NULL, RSRC_CONF, "Warning HTTP error code"),
 
-    AP_INIT_TAKE1("RepudiatorBlockHttpReply", setBlocHttpReply, NULL, RSRC_CONF, "Blocking HTTP error code"),
+    AP_INIT_TAKE1("RepudiatorBlockHttpReply", setBlockHttpReply, NULL, RSRC_CONF, "Blocking HTTP error code"),
 
     AP_INIT_TAKE1("RepudiatorStateTemplateFile", setStateTemplateFile, NULL, RSRC_CONF, "State template file"),
 
@@ -3678,7 +3676,7 @@ static const command_rec configCmds[] = {
     AP_INIT_TAKE1("RepudiatorPOWBelowReputation", setPOWBelowReputation, NULL, RSRC_CONF,
                   "POW challenge below reputation"),
 
-    {NULL}
+    {NULL, {NULL}, NULL, 0, RAW_ARGS, NULL}
 };
 
 static void registerHooks(apr_pool_t *p) {
