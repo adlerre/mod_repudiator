@@ -1,7 +1,10 @@
 # mod_repudiator
 
-<img src="templates/src/assets/simple-logo.svg" alt="Logo" style="width: 200px; height: 200px">
-
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="templates/src/assets/logo-dark.svg">
+  <img src="templates/src/assets/logo-light.svg" alt="mod_repudiator logo" width="200" height="200">
+</picture>
+  
 **mod_repudiator** is an Apache HTTP Server module for reputation-based
 limiting and blocking of potentially malicious clients.
 
