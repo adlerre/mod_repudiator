@@ -50,7 +50,6 @@
 #include "http_request.h"
 #include "http_protocol.h"
 #include "util_cookies.h"
-#include "ap_slotmem.h"
 #include "ap_mpm.h"
 
 #include "json.c"
@@ -245,9 +244,14 @@ typedef struct {
     time_t lastClean;
 } nw_count_vector_t;
 
+// ISO 3166-1 alpha-2 country code plus terminating NUL
+#define COUNTRY_CODE_SIZE 3
+
+// A request entry holds no pointers, so it can be copied as a whole (snapshots) and later be moved into shared memory.
+// addr also carries the network mask of the MaxMind lookup, i.e. the key of the network entry.
 typedef struct {
     uint32_t asn;
-    char *countryCode;
+    char countryCode[COUNTRY_CODE_SIZE];
     ip_node_t addr;
 
     size_t count;
@@ -264,7 +268,6 @@ typedef struct {
 } req_node_t;
 
 typedef struct {
-    apr_pool_t *pool;
     apr_anylock_t mutex;
     req_node_t *data;
     size_t size;
@@ -429,12 +432,31 @@ static uint32_t lookupIPInfo(const MMDB_s *mmdb, ip_node_t *node);
 
 static char *lookupCountryInfo(apr_pool_t *p, const MMDB_s *mmdb, const ip_node_t *node);
 
-static long findRequest(const req_vector_t *requests, const ip_node_t *ip);
+// State store: all access to the runtime tables (requests, networks, ASNs) goes through these functions. They lock
+// internally and only hand out snapshots, never pointers into the tables.
 
 static int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, uint32_t asn, const char *countryCode,
                       const char *userAgent, const char *uri, time_t timestamp, req_node_t *out);
 
+static int getRequest(const ip_node_t *ip, req_node_t *out);
+
 static void storeRequestReputation(const ip_node_t *ip, double reputation, int powPassed);
+
+static void addRequestStatusReputation(const ip_node_t *ip, double reputation);
+
+static int incNetworkCount(const ip_node_t *addr, time_t update, time_t scanTime);
+
+static size_t getNetworkCount(const ip_node_t *addr);
+
+static int incASNCount(uint32_t asn, time_t update, time_t scanTime);
+
+static size_t getASNCount(uint32_t asn);
+
+static void cleanState(time_t now, time_t before);
+
+// Table internals, only called by the state store functions above
+
+static long findRequest(const req_vector_t *requests, const ip_node_t *ip);
 
 static int growVector(void **data, size_t size, size_t *capacity, size_t elemSize);
 
@@ -460,13 +482,9 @@ static void cleanRequests(req_vector_t *requests, time_t now, time_t before);
 
 static long findNetwork(const nw_count_vector_t *networks, const ip_node_t *addr);
 
-static int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, time_t update, time_t scanTime);
-
 static void cleanNetworks(nw_count_vector_t *networks, time_t now, time_t before);
 
 static long findASN(const asn_count_vector_t *asns, uint32_t asn);
-
-static int incASNCount(asn_count_vector_t *asns, uint32_t asn, time_t update, time_t scanTime);
 
 static void cleanASNs(asn_count_vector_t *asns, time_t now, time_t before);
 
@@ -1504,12 +1522,15 @@ int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32
         req_node_t *node = &repudiator_requests->data[repudiator_requests->size++];
         *node = (req_node_t){
             .asn = asn,
-            .countryCode = countryCode != NULL ? apr_pstrdup(repudiator_requests->pool, countryCode) : NULL,
             .addr = *ip,
             .count = 1,
             .lastSeen = timestamp,
             .hash = hash
         };
+
+        if (countryCode != NULL) {
+            apr_cpystrn(node->countryCode, countryCode, sizeof(node->countryCode));
+        }
 
         node->ipReputation = ipRep;
         node->uaReputation = uaRep;
@@ -1578,6 +1599,38 @@ static void storeRequestReputation(const ip_node_t *ip, const double reputation,
             node->asnReputation = 0;
         }
         node->reputation = reputation;
+    }
+
+    APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
+}
+
+// Stores a snapshot of the request entry for ip in *out. Returns 0 if found, -1 otherwise.
+static int getRequest(const ip_node_t *ip, req_node_t *out) {
+    apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
+    if (rv != APR_SUCCESS) {
+        return -1;
+    }
+
+    const long idx = findRequest(repudiator_requests, ip);
+    if (idx != -1) {
+        *out = repudiator_requests->data[idx];
+    }
+
+    APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
+
+    return idx != -1 ? 0 : -1;
+}
+
+// Adds the HTTP status code based reputation to the request entry for ip (if any).
+static void addRequestStatusReputation(const ip_node_t *ip, const double reputation) {
+    apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
+    if (rv != APR_SUCCESS) {
+        return;
+    }
+
+    const long idx = findRequest(repudiator_requests, ip);
+    if (idx != -1) {
+        repudiator_requests->data[idx].statusReputation += reputation;
     }
 
     APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
@@ -1717,8 +1770,8 @@ long findNetwork(const nw_count_vector_t *networks, const ip_node_t *addr) {
     return findNetworkHashed(networks, addr, hashNetworkKey(addr));
 }
 
-int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, const time_t update,
-                    const time_t scanTime) {
+int incNetworkCount(const ip_node_t *addr, const time_t update, const time_t scanTime) {
+    nw_count_vector_t *networks = repudiator_networks;
     apr_status_t rv = APR_ANYLOCK_LOCK(&(networks->mutex));
     if (rv != APR_SUCCESS) {
         return -1;
@@ -1794,10 +1847,11 @@ long findASN(const asn_count_vector_t *asns, const uint32_t asn) {
     return findASNHashed(asns, asn, hashASNKey(asn));
 }
 
-int incASNCount(asn_count_vector_t *asns, const uint32_t asn, const time_t update, const time_t scanTime) {
+int incASNCount(const uint32_t asn, const time_t update, const time_t scanTime) {
+    asn_count_vector_t *asns = repudiator_asns;
     apr_status_t rv = APR_ANYLOCK_LOCK(&(asns->mutex));
     if (rv != APR_SUCCESS) {
-        return 0;
+        return -1;
     }
 
     const uint64_t hash = hashASNKey(asn);
@@ -1852,6 +1906,43 @@ void cleanASNs(asn_count_vector_t *asns, const time_t now, const time_t before) 
     APR_ANYLOCK_UNLOCK(&(asns->mutex));
 }
 
+// Current request count of the network addr belongs to (addr must carry the mask of the MaxMind lookup).
+static size_t getNetworkCount(const ip_node_t *addr) {
+    apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_networks->mutex));
+    if (rv != APR_SUCCESS) {
+        return 0;
+    }
+
+    const long idx = findNetwork(repudiator_networks, addr);
+    const size_t count = idx != -1 ? repudiator_networks->data[idx].count : 0;
+
+    APR_ANYLOCK_UNLOCK(&(repudiator_networks->mutex));
+
+    return count;
+}
+
+// Current request count of the ASN.
+static size_t getASNCount(const uint32_t asn) {
+    apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_asns->mutex));
+    if (rv != APR_SUCCESS) {
+        return 0;
+    }
+
+    const long idx = findASN(repudiator_asns, asn);
+    const size_t count = idx != -1 ? repudiator_asns->data[idx].count : 0;
+
+    APR_ANYLOCK_UNLOCK(&(repudiator_asns->mutex));
+
+    return count;
+}
+
+// Removes all entries last seen before the given time from all runtime tables.
+static void cleanState(const time_t now, const time_t before) {
+    cleanASNs(repudiator_asns, now, before);
+    cleanNetworks(repudiator_networks, now, before);
+    cleanRequests(repudiator_requests, now, before);
+}
+
 int reputationState(const repudiator_config_t *cfg, const double reputation) {
     if (cfg->blockReputation < cfg->warnReputation) {
         if (reputation <= cfg->warnReputation && reputation >= cfg->blockReputation) {
@@ -1873,38 +1964,13 @@ int reputationState(const repudiator_config_t *cfg, const double reputation) {
 }
 
 double calcReputation(const repudiator_config_t *cfg, const req_node_t *reqNode, const int type) {
-    apr_status_t rv;
-    long idx;
-    double res;
-
     switch (type) {
         case 1:
             return cfg->perIPReputation * (double) reqNode->count;
         case 2:
-            rv = APR_ANYLOCK_LOCK(&(repudiator_networks->mutex));
-            if (rv != APR_SUCCESS) {
-                return 0.0;
-            }
-            idx = findNetwork(repudiator_networks, &reqNode->addr);
-            res = idx != -1
-                      ? cfg->perNetworkReputation * (double) repudiator_networks->data[idx].count
-                      : 0;
-
-            APR_ANYLOCK_UNLOCK(&(repudiator_networks->mutex));
-            return res;
+            return cfg->perNetworkReputation * (double) getNetworkCount(&reqNode->addr);
         case 3:
-            rv = APR_ANYLOCK_LOCK(&(repudiator_asns->mutex));
-            if (rv != APR_SUCCESS) {
-                return 0.0;
-            }
-
-            idx = findASN(repudiator_asns, reqNode->asn);
-            res = reqNode->asn != 0 && idx != -1
-                      ? cfg->perASNReputation * (double) repudiator_asns->data[idx].count
-                      : 0.0;
-
-            APR_ANYLOCK_UNLOCK(&(repudiator_asns->mutex));
-            return res;
+            return reqNode->asn != 0 ? cfg->perASNReputation * (double) getASNCount(reqNode->asn) : 0.0;
         default:
             return (reqNode->ipReputation + reqNode->uaReputation + reqNode->uriReputation + reqNode->asnReputation +
                     reqNode->countryReputation) / (double) reqNode->count;
@@ -1932,10 +1998,10 @@ static int accessChecker(request_rec *r) {
         const char *countryCode = lookupCountryInfo(r->pool, cfg->mmdbCountry, &addr);
         const char *userAgent = apr_table_get(r->headers_in, "user-agent");
 
-        incASNCount(repudiator_asns, asn, t, cfg->scanTime);
-        incNetworkCount(repudiator_networks, &addr, t, cfg->scanTime);
+        incASNCount(asn, t, cfg->scanTime);
+        incNetworkCount(&addr, t, cfg->scanTime);
 
-        // Local snapshot of the shared entry; never keep a pointer into repudiator_requests outside its mutex.
+        // Local snapshot of the shared entry; the state store never hands out pointers into its tables.
         req_node_t reqSnapshot;
         req_node_t *req = &reqSnapshot;
         if (addRequest(cfg, &addr, asn, countryCode, userAgent, r->unparsed_uri, t, req) != 0) {
@@ -1984,16 +2050,11 @@ static int accessChecker(request_rec *r) {
         }
 
 #ifdef REP_DEBUG
-        long idx = findNetwork(repudiator_networks, &addr);
-        const size_t nwCount = idx != -1 ? repudiator_networks->data[idx].count : 0;
-
-        idx = findASN(repudiator_asns, req->asn);
-        const size_t asnCount = idx != -1 ? repudiator_asns->data[idx].count : 0;
+        const size_t nwCount = getNetworkCount(&addr);
+        const size_t asnCount = getASNCount(req->asn);
 #endif
 
-        cleanASNs(repudiator_asns, t, t - cfg->scanTime * 2);
-        cleanNetworks(repudiator_networks, t, t - cfg->scanTime * 2);
-        cleanRequests(repudiator_requests, t, t - cfg->scanTime * 2);
+        cleanState(t, t - cfg->scanTime * 2);
 
 #ifndef REP_DEBUG
         if (repState != REP_OK) {
@@ -2089,14 +2150,9 @@ int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *heade
             return DECLINED;
         }
 
-        apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
-        if (rv != APR_SUCCESS) {
-            return DECLINED;
-        }
-
-        const long idx = findRequest(repudiator_requests, &addr);
-        if (idx != -1) {
-            const req_node_t *req = &repudiator_requests->data[idx];
+        req_node_t reqSnapshot;
+        if (getRequest(&addr, &reqSnapshot) == 0) {
+            const req_node_t *req = &reqSnapshot;
 
             const int repState = reputationState(cfg, req->reputation);
 
@@ -2110,8 +2166,6 @@ int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *heade
 
             apr_table_add(headers, X_HEADER_REPUTATION, apr_pstrdup(r->pool, repStr));
         }
-
-        APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
     }
 
     return OK;
@@ -2125,18 +2179,7 @@ int handleStatusCode(const repudiator_config_t *cfg, request_rec *r) {
             return DECLINED;
         }
 
-        apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
-        if (rv != APR_SUCCESS) {
-            return DECLINED;
-        }
-
-        const long idx = findRequest(repudiator_requests, &addr);
-        if (idx != -1) {
-            req_node_t *req = &repudiator_requests->data[idx];
-            req->statusReputation += calcStatusReputation(&cfg->statusReputation, r->status);
-        }
-
-        APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
+        addRequestStatusReputation(&addr, calcStatusReputation(&cfg->statusReputation, r->status));
     }
 
     return OK;
@@ -2821,8 +2864,6 @@ static int postConfigHook(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp
     if (!repudiator_requests) {
         if (!((repudiator_requests = apr_pcalloc(pproc, sizeof(req_vector_t)))))
             return APR_ENOMEM;
-
-        apr_pool_create(&repudiator_requests->pool, pproc);
 
         apr_pool_userdata_set(repudiator_requests, rr, apr_pool_cleanup_null, pproc);
     }
