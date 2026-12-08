@@ -36,7 +36,8 @@ Runtime (APR), libmaxminddb and, optionally, PCRE2.
 - ASN-based reputation
 - country-based reputation
 - HTTP status-based reputation
-- request counters per IP, network and ASN
+- request counters per IP, network and ASN, shared by all child processes
+  (shared memory)
 - configurable warning and blocking thresholds
 - configurable HTTP response codes
 - optional Proof-of-Work challenge
@@ -146,6 +147,7 @@ The source also includes the following implementation files directly:
 ```text
 json.c
 sha256.c
+shm_table.c
 pow_template.c
 state_template.c
 ...
@@ -353,7 +355,36 @@ Default:
 RepudiatorScanTime 60
 ```
 
-ASN and network counters older than twice the scan interval are cleaned up.
+Request, network and ASN entries not seen for twice the scan interval expire;
+their slots in shared memory are reused.
+
+#### `RepudiatorMaxEntries`
+
+Defines how many client IPs are kept in shared memory. Networks get a quarter
+and ASNs a sixteenth of it. The values are rounded up to the next power of two.
+Global only: the directive is rejected inside a `<VirtualHost>`.
+
+Allowed range: `1024` to `16777216`.
+
+Default:
+
+```apache
+RepudiatorMaxEntries 65536
+```
+
+The default needs about 11 MB of shared memory (roughly 170 bytes per entry).
+When the table is full, the entry seen least recently is replaced, so memory
+use stays bounded even under a flood of new client addresses. Size it above the
+number of distinct client IPs expected within twice `RepudiatorScanTime`.
+
+All child processes and threads share the tables. Access is serialized by
+global mutexes of the type `repudiator-shm`, which can be configured with the
+core `Mutex` directive. An in-memory mechanism is recommended over file locks:
+
+```apache
+Mutex pthread repudiator-shm
+# or: Mutex sysvsem repudiator-shm
+```
 
 ### IP reputation
 
@@ -672,6 +703,7 @@ override it. The effective configuration of a virtual host is built as follows:
 | `RepudiatorStateTemplateFile`, `RepudiatorPOWTemplateFile` | Inherited unless a template was loaded successfully in the virtual host. |
 | `RepudiatorPOWCookiePassphrase` | The virtual-host value if set, otherwise the global value. |
 | `RepudiatorASNDatabase`, `RepudiatorCountryDatabase` | Global only. Always taken from the global configuration; settings in a virtual host are ignored. |
+| `RepudiatorMaxEntries` | Global only. Rejected inside a virtual host (configuration error). |
 
 A value counts as set as soon as the directive appears in the virtual host, even
 if the value is identical to the built-in default. This makes it possible to
@@ -950,6 +982,7 @@ The module directly includes several source files:
 ```text
 json.c
 sha256.c
+shm_table.c
 pow_template.c
 state_template.c
 ...
@@ -962,6 +995,7 @@ A typical repository layout is:
 ├── mod_repudiator.c
 ├── json.c
 ├── sha256.c
+├── shm_table.c
 ├── pow_template.c
 ├── state_template.c
 ├── templates/
@@ -973,12 +1007,16 @@ A typical repository layout is:
 
 ## Memory and lifetime considerations
 
-The module maintains request, network and ASN counters in dynamically allocated
-vectors. Network and ASN counters are periodically removed when they have not
-been seen for twice the configured scan interval.
+The module maintains request, network and ASN counters in fixed-size hash
+tables in one shared memory segment (see `RepudiatorMaxEntries`), so all child
+processes see the same counters. Entries expire when they have not been seen for
+twice the configured scan interval; when a table is full, the least recently
+seen entry is replaced. The segment and its mutexes are created by the parent
+process for every configuration generation, so the counters start empty after a
+restart or graceful restart.
 
 Configuration cleanup releases the dynamically allocated reputation vectors,
-regular expressions, request/network/ASN vectors and configured strings.
+regular expressions and configured strings.
 MaxMind databases are registered with APR pool cleanup handlers.
 
 The merged configuration of a virtual host is allocated from the Apache
@@ -1072,6 +1110,12 @@ When changing reputation rules, test at least:
   must be set (globally or per virtual host) for the module to be active.
 - **MaxMind databases are global only.** Database directives inside a
   `<VirtualHost>` have no effect.
+- **Counters are shared by all child processes.** Request, network and ASN
+  counters used to be kept per child process, so with several children a client
+  was counted only partially. They now live in shared memory, which can make
+  frequency penalties apply sooner. The module allocates about 11 MB of shared
+  memory by default (`RepudiatorMaxEntries`) and uses global mutexes
+  (`Mutex ... repudiator-shm`).
 
 ## License
 
