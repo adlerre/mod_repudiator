@@ -38,6 +38,7 @@ Runtime (APR), libmaxminddb and, optionally, PCRE2.
 - HTTP status-based reputation
 - optional error ratio penalty per IP (scanners, brute force)
 - optional backend outage detection that suspends 5xx penalties
+- optional penalty for the backend time used by an IP (expensive requests)
 - request counters per IP, network and ASN, shared by all child processes
   (shared memory)
 - configurable warning and blocking thresholds
@@ -581,6 +582,41 @@ RepudiatorBackendOutageRatio 0.5 20
 The counters are not kept per backend: with several backends, the failure of
 one of them only counts with its share of the proxied requests.
 
+### Backend time
+
+Clients that keep the backends busy, for example by repeatedly requesting slow
+endpoints (expensive searches, reports, uncached pages), are penalized for the
+time the backends take to answer them.
+
+For each proxied request (`ProxyPass`, `RewriteRule [P]`,
+`SetHandler "proxy:..."`), the time from the start of the handler until the
+first response data is measured; the transfer of the response to the client is
+not included. The seconds are summed up per IP within the scan window and
+multiplied by the configured value, like the per-IP request penalty. During a
+backend outage, the time of failed (`502`, `503`, `504`) responses is not
+counted.
+
+The check is **disabled by default**.
+
+#### `RepudiatorPerBackendSecondReputation`
+
+Reputation per second the backends took to answer the proxied requests of an IP
+within the scan window. The value is applied as configured: it has to point in
+the direction of the thresholds, i.e. negative if `RepudiatorBlockReputation` is
+lower than `RepudiatorWarnReputation` and positive with the inverse ordering.
+`0` disables the check.
+
+Default:
+
+```apache
+RepudiatorPerBackendSecondReputation 0
+```
+
+Only requests to virtual hosts in which the value is not `0` are measured.
+Requests that wait for the backend by design, such as long polling or
+server-sent events, count with their full waiting time: set the value to `0` in
+virtual hosts that serve them.
+
 ### HTTP response codes
 
 #### `RepudiatorWarnHttpReply`
@@ -637,9 +673,11 @@ The generated data includes:
   "uri": 0.00,
   "country": 0.00,
   "status": 0.00,
+  "abuse": 0.00,
   "perIp": 0.00,
   "perNet": 0.00,
-  "perASN": 0.00
+  "perASN": 0.00,
+  "perBackend": 0.00
 }
 ```
 
@@ -936,7 +974,7 @@ override it. The effective configuration of a virtual host is built as follows:
 | `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio` | Global only. Rejected inside a virtual host (configuration error). |
 | `RepudiatorEarlyReject`, `RepudiatorMaxConnsPerIP`, `RepudiatorConnLimitReputation`, `RepudiatorSlowReputation` | Inherited unless set in the virtual host. Only effective in the server that accepts the connection (global or first virtual host of an address), see [Connection level protection](#connection-level-protection). |
 | `RepudiatorConnExempt` | Additive: global and virtual-host entries all apply. |
-| `RepudiatorErrorRatio`, `RepudiatorErrorReputation` | Inherited unless set in the virtual host. The counters are kept per IP across all virtual hosts. |
+| `RepudiatorErrorRatio`, `RepudiatorErrorReputation`, `RepudiatorPerBackendSecondReputation` | Inherited unless set in the virtual host. The counters are kept per IP across all virtual hosts. |
 
 A value counts as set as soon as the directive appears in the virtual host, even
 if the value is identical to the built-in default. This makes it possible to
@@ -1370,9 +1408,9 @@ When changing reputation rules, test at least:
   frequency penalties apply sooner. The module allocates about 13 MB of shared
   memory by default (`RepudiatorMaxEntries`) and uses global mutexes
   (`Mutex ... repudiator-shm`).
-- **State template JSON has a new field `abuse`** with the penalties of the
-  connection level checks and of the error ratio. It is `0` unless these checks
-  are enabled.
+- **State template JSON has new fields `abuse` and `perBackend`**: the
+  penalties of the connection level checks and of the error ratio, and the
+  backend time penalty. They are `0` unless these checks are enabled.
 - **The status reputation is evaluated once the request is complete.** It uses
   the final status after internal redirects and error documents, and is counted
   exactly once per request.
