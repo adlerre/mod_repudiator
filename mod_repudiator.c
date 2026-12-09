@@ -58,6 +58,7 @@
 
 #include "json.c"
 #include "shm_table.c"
+#include "shm_ring.c"
 #include "sha256.c"
 
 #include "pow_template.c"
@@ -133,6 +134,11 @@ module AP_MODULE_DECLARE_DATA repudiator_module;
 #define NETWORK_ENTRIES_DIVISOR         4
 #define ASN_ENTRIES_DIVISOR             16
 #define CONN_ENTRIES_DIVISOR            4
+#define OUTBOX_ENTRIES_DIVISOR          4
+#define PEER_ENTRIES_DIVISOR            4
+
+// Peers per node (RepudiatorPeer), also the report slots per peer table entry
+#define PEER_MAX                        8
 
 // Open connections per IP are counted only while a connection holds a slot. The expiry of a counter is set when its
 // first connection opens and not extended afterwards: a counter left too high by a killed child (no cleanup) heals
@@ -311,6 +317,10 @@ typedef struct {
     // by a solved POW challenge.
     double abuseReputation;
     double reputation;
+    // Reputation without the reports of the peers: the value shared with them (no echo)
+    double ownReputation;
+    // The reputation was sent to the peers; set and cleared by repudiatord
+    int peerShared;
 } req_node_t;
 
 // Process local handles of the runtime tables. The shared memory segment and the mutexes are created per
@@ -322,6 +332,10 @@ typedef struct {
     shm_table_t asns;
     shm_table_t conns;
     backend_state_t *backend;
+    // Peer exchange (repudiatord.c); only set up if peers are configured
+    struct daemon_hdr_s *daemon;
+    shm_ring_t outbox;
+    shm_table_t peers;
 } repudiator_state_t;
 
 // A template, split at its placeholder at configuration time. The value is written between two parts, so no copy of
@@ -539,7 +553,28 @@ static int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, uint3
 
 static int getRequest(const ip_node_t *ip, req_node_t *out);
 
-static void storeRequestReputation(const ip_node_t *ip, double reputation, int powPassed);
+static void storeRequestReputation(const ip_node_t *ip, double reputation, double ownReputation, int powPassed);
+
+// Peer exchange (repudiatord.c)
+static void resetPeerConfig(void);
+
+static int peersEnabled(void);
+
+static apr_size_t peerStateBytes(void);
+
+static void peerStateInit(char *base);
+
+static void markDirty(const ip_node_t *ip);
+
+static int shareworthy(const repudiator_config_t *cfg, const req_node_t *req);
+
+static double peerReputation(const repudiator_config_t *cfg, const ip_node_t *ip, double own, int powPassed);
+
+static int initPeers(apr_pool_t *pconf, server_rec *s);
+
+static void childInitPeers(void);
+
+static const char *peerStatsJson(apr_pool_t *p);
 
 static int addRequestResult(const repudiator_config_t *cfg, const ip_node_t *ip, double statusReputation, int status,
                             int countError, double backendSeconds, req_node_t *out);
@@ -1571,9 +1606,11 @@ static int getRequest(const ip_node_t *ip, req_node_t *out) {
     return node != NULL ? 0 : -1;
 }
 
-// Writes the computed reputation back into the shared request entry. If powPassed is set, the content based
-// reputation parts are reset as well (the client solved the POW challenge).
-static void storeRequestReputation(const ip_node_t *ip, const double reputation, const int powPassed) {
+// Writes the computed reputation (with the reports of the peers) and the own reputation (without them) back into the
+// shared request entry. If powPassed is set, the content based reputation parts are reset as well (the client solved
+// the POW challenge).
+static void storeRequestReputation(const ip_node_t *ip, const double reputation, const double ownReputation,
+                                   const int powPassed) {
     const shm_table_t *t = &repudiator_state.requests;
     if (shmTableLock(t) != APR_SUCCESS) {
         return;
@@ -1589,6 +1626,7 @@ static void storeRequestReputation(const ip_node_t *ip, const double reputation,
             node->asnReputation = 0;
         }
         node->reputation = reputation;
+        node->ownReputation = ownReputation;
     }
 
     shmTableUnlock(t);
@@ -1628,6 +1666,7 @@ static int addRequestResult(const repudiator_config_t *cfg, const ip_node_t *ip,
                 && errors > cfg->errorRatio * (double) node->count) {
                 node->abuseReputation += cfg->errorReputation;
                 node->reputation += cfg->errorReputation;
+                node->ownReputation += cfg->errorReputation;
                 node->errPenalties += node->errPenalties < UINT32_MAX;
                 *out = *node;
                 penalized = 1;
@@ -1779,6 +1818,7 @@ static void addAbuseReputation(const ip_node_t *ip, const double penalty, const 
     }
     node->abuseReputation += penalty;
     node->reputation += penalty;
+    node->ownReputation += penalty;
     node->e.lastSeen = now;
     node->e.expires = now + scanTime * 2;
 
@@ -1878,7 +1918,13 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
     }
 
     const apr_size_t backendBytes = APR_ALIGN(sizeof(backend_state_t), SHM_TABLE_ALIGN);
-    const apr_size_t size = reqBytes + nwBytes + asnBytes + connBytes + backendBytes;
+    const apr_size_t peerBytes = peerStateBytes();
+    if (peersEnabled() && peerBytes == 0) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s, "RepudiatorMaxEntries %lu is too large",
+                     (unsigned long) repudiator_max_entries);
+        return APR_ENOMEM;
+    }
+    const apr_size_t size = reqBytes + nwBytes + asnBytes + connBytes + backendBytes + peerBytes;
 
     memset(&repudiator_state, 0, sizeof(repudiator_state));
 
@@ -1901,11 +1947,16 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
     shmTableInit(&repudiator_state.conns, base + reqBytes + nwBytes + asnBytes, connCapacity, sizeof(conn_count_t));
     repudiator_state.backend = (backend_state_t *) (base + reqBytes + nwBytes + asnBytes + connBytes);
     memset(repudiator_state.backend, 0, sizeof(backend_state_t));
+    if (peerBytes > 0) {
+        peerStateInit(base + reqBytes + nwBytes + asnBytes + connBytes + backendBytes);
+    }
 
     if ((rv = createStateMutex(&repudiator_state.requests, "requests", pconf, s)) != APR_SUCCESS
         || (rv = createStateMutex(&repudiator_state.networks, "networks", pconf, s)) != APR_SUCCESS
         || (rv = createStateMutex(&repudiator_state.asns, "asns", pconf, s)) != APR_SUCCESS
-        || (rv = createStateMutex(&repudiator_state.conns, "conns", pconf, s)) != APR_SUCCESS) {
+        || (rv = createStateMutex(&repudiator_state.conns, "conns", pconf, s)) != APR_SUCCESS
+        || (peerBytes > 0
+            && (rv = createStateMutex(&repudiator_state.peers, "peers", pconf, s)) != APR_SUCCESS)) {
         return rv;
     }
 
@@ -1935,6 +1986,7 @@ static void childInitState(apr_pool_t *p, server_rec *s) {
     childInitStateMutex(&repudiator_state.networks, "networks", p, s);
     childInitStateMutex(&repudiator_state.asns, "asns", p, s);
     childInitStateMutex(&repudiator_state.conns, "conns", p, s);
+    childInitStateMutex(&repudiator_state.peers, "peers", p, s);
 }
 
 int reputationState(const repudiator_config_t *cfg, const double reputation) {
@@ -2028,9 +2080,10 @@ static int accessChecker(request_rec *r) {
         double perASNRep = calcReputation(cfg, req, 3);
         double perBackendRep = calcReputation(cfg, req, 4);
 
-        req->reputation = basicRep + perIPRep + perNetRep + perASNRep + perBackendRep + req->statusReputation +
-                          req->abuseReputation;
-        storeRequestReputation(&addr, req->reputation, 0);
+        req->ownReputation = basicRep + perIPRep + perNetRep + perASNRep + perBackendRep + req->statusReputation +
+                             req->abuseReputation;
+        req->reputation = peerReputation(cfg, &addr, req->ownReputation, 0);
+        storeRequestReputation(&addr, req->reputation, req->ownReputation, 0);
 
         int repState = reputationState(cfg, req->reputation);
 
@@ -2059,11 +2112,17 @@ static int accessChecker(request_rec *r) {
             perASNRep = calcReputation(cfg, req, 3);
             perBackendRep = calcReputation(cfg, req, 4);
 
-            req->reputation = basicRep + perIPRep + perNetRep + perASNRep + perBackendRep + req->statusReputation +
-                              req->abuseReputation;
-            storeRequestReputation(&addr, req->reputation, 1);
+            req->ownReputation = basicRep + perIPRep + perNetRep + perASNRep + perBackendRep +
+                                 req->statusReputation + req->abuseReputation;
+            req->reputation = peerReputation(cfg, &addr, req->ownReputation, 1);
+            storeRequestReputation(&addr, req->reputation, req->ownReputation, 1);
 
             repState = reputationState(cfg, req->reputation);
+        }
+
+        // Queue the client for the peers if its own reputation is worth sharing, or to clear it at the peers
+        if (req->peerShared || shareworthy(cfg, req)) {
+            markDirty(&addr);
         }
 
 #ifdef REP_DEBUG
@@ -2353,7 +2412,11 @@ static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *
     }
 
     req_node_t req;
-    if (addRequestResult(cfg, &addr, reputation, status, countError, seconds, &req) && req.errPenalties == 1) {
+    const int penalized = addRequestResult(cfg, &addr, reputation, status, countError, seconds, &req);
+    if (penalized) {
+        markDirty(&addr);
+    }
+    if (penalized && req.errPenalties == 1) {
         // Logged once per scan window; the following penalties show up in the reputation
         ap_log_rerror(APLOG_MARK, APLOG_NOTICE, 0, r, "%s - error ratio %lu/%lu exceeded (%4.2f)", getClientIp(r),
                       (unsigned long) req.err4xx + req.err5xx, (unsigned long) req.count, cfg->errorReputation);
@@ -2383,6 +2446,8 @@ static apr_status_t headersErrorFilter(ap_filter_t *f, apr_bucket_brigade *in) {
 
     return ap_pass_brigade(f->next, in);
 }
+
+#include "repudiatord.c"
 
 // --------------------------------------------------------------------------------------------------------------------
 // POW Challenge
@@ -2951,11 +3016,13 @@ static int counterStats(request_rec *r) {
     readStats(r->pool, counters);
 
     char *version = strReplace(STR(REP_VERSION), "\"", "");
+    const char *peers = peerStatsJson(r->pool);
 
     ap_rprintf(r,
-               "{\"version\": \"%s\", \"requests\": %lu, \"blocked\": %lu, \"warned\": %lu, \"powRequests\": %lu, \"powCIFailed\": %lu, \"powCompleted\": %lu, \"updated\": %lu}\n",
+               "{\"version\": \"%s\", \"requests\": %lu, \"blocked\": %lu, \"warned\": %lu, \"powRequests\": %lu, \"powCIFailed\": %lu, \"powCompleted\": %lu, \"updated\": %lu%s%s}\n",
                version != NULL ? version : "", counters->requests, counters->blocked, counters->warned,
-               counters->powRequests, counters->powCIFailed, counters->powCompleted, (unsigned long) counters->updated
+               counters->powRequests, counters->powCIFailed, counters->powCompleted, (unsigned long) counters->updated,
+               peers != NULL ? ", \"peers\": " : "", peers != NULL ? peers : ""
     );
 
     free(version);
@@ -2971,6 +3038,7 @@ static int preConfigHook(apr_pool_t *mp, apr_pool_t *mp_log, apr_pool_t *mp_temp
     repudiator_max_entries = DEFAULT_MAX_ENTRIES;
     repudiator_outage_ratio = 0.0;
     repudiator_outage_min_responses = DEFAULT_OUTAGE_MIN_RESPONSES;
+    resetPeerConfig();
 
     // Must be registered in pre_config, so the "Mutex" directive accepts the type
     const apr_status_t rv = ap_mutex_register(mp, REP_SHM_MUTEX, NULL, APR_LOCK_DEFAULT, 0);
@@ -3093,7 +3161,8 @@ static int postConfigHook(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp
         return HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    return OK;
+    // Peer exchange: binds the socket and starts repudiatord, if peers are configured
+    return initPeers(pconf, s);
 }
 
 static void headersInsertOutputFilter(request_rec *r) {
@@ -4126,6 +4195,27 @@ static const command_rec configCmds[] = {
                    "Share of failed (502/503/504) proxied responses of all clients above which 5xx penalties are "
                    "suspended, and the minimum number of responses"),
 
+    AP_INIT_TAKE1("RepudiatorPeerListen", setPeerListen, NULL, RSRC_CONF,
+                  "Local UDP address (host:port) to receive the reputation of the peers on"),
+
+    AP_INIT_ITERATE("RepudiatorPeer", setPeer, NULL, RSRC_CONF,
+                    "UDP address (host:port) of a peer to exchange the reputation with"),
+
+    AP_INIT_TAKE1("RepudiatorPeerSecret", setPeerSecret, NULL, RSRC_CONF,
+                  "Shared secret (at least 32 characters) to sign the packets of the peer exchange with"),
+
+    AP_INIT_TAKE1("RepudiatorPeerInterval", setPeerInterval, NULL, RSRC_CONF,
+                  "Milliseconds between two sends to the peers (default 500)"),
+
+    AP_INIT_TAKE1("RepudiatorPeerWeight", setPeerWeight, NULL, RSRC_CONF,
+                  "Factor for the reputation reported by the peers (default 1.0)"),
+
+    AP_INIT_TAKE1("RepudiatorPeerMinCount", setPeerMinCount, NULL, RSRC_CONF,
+                  "Minimum requests of a client before its reputation is shared (default 5)"),
+
+    AP_INIT_TAKE1("RepudiatorPeerMaxPackets", setPeerMaxPackets, NULL, RSRC_CONF,
+                  "Maximum packets per send to each peer (default 64)"),
+
     {NULL, {NULL}, NULL, 0, RAW_ARGS, NULL}
 };
 
@@ -4136,6 +4226,7 @@ static void childInitHook(apr_pool_t *p, server_rec *s) {
     srand((unsigned int) (now ^ (now >> 32) ^ ((apr_time_t) getpid() << 16)));
 
     childInitState(p, s);
+    childInitPeers();
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -4212,6 +4303,7 @@ static int preConnectionHook(conn_rec *c, void *csd) {
                           c->client_ip, (unsigned long) conns, cfg->maxConnsPerIP);
             if (cfg->connLimitReputation != 0.0) {
                 addAbuseReputation(&addr, cfg->connLimitReputation, now, cfg->scanTime);
+                markDirty(&addr);
             }
             return rejectConnection(c, csd);
         }
@@ -4256,6 +4348,7 @@ static apr_status_t connInputFilter(ap_filter_t *f, apr_bucket_brigade *bb, cons
     } else if (APR_STATUS_IS_TIMEUP(rv) && (ctx->phase == CONN_PHASE_BODY || ctx->dataSeen)) {
         ctx->penalized = 1;
         addAbuseReputation(&ctx->addr, ctx->cfg->slowReputation, stateNow(), ctx->cfg->scanTime);
+        markDirty(&ctx->addr);
         ap_log_cerror(APLOG_MARK, APLOG_NOTICE, 0, f->c, "%s - slow request %s (%4.2f)", f->c->client_ip,
                       ctx->phase == CONN_PHASE_HEADER ? "header" : "body", ctx->cfg->slowReputation);
     }

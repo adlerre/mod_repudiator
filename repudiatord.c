@@ -1,0 +1,1004 @@
+/*
+* This program is free software; you can use it, redistribute it
+ * and / or modify it under the terms of the GNU General Public License
+ * (GPL) as published by the Free Software Foundation; either version 3
+ * of the License or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program, in a file called gpl.txt or license.txt.
+ * If not, write to the Free Software Foundation Inc.,
+ * 59 Temple Place - Suite 330, Boston, MA  02111-1307 USA
+ */
+
+// Reputation exchange between proxy servers (peers) and the daemon process repudiatord that carries it out.
+//
+// The request path never does network I/O: the children put the addresses of clients worth sharing into a lock-free
+// ring in shared memory (the outbox) and read what the peers reported from the peer table. One daemon process per host,
+// forked by the httpd parent, drains the outbox, reads the current values of those clients, sends them to the peers in
+// HMAC signed UDP packets and stores the packets of the peers in the peer table.
+//
+// Verdict mode: every node sends its own reputation of a client (never data it received, so there is no echo). The
+// receiving node uses the worse of its own reputation and the weighted worst reputation reported by the peers.
+//
+// Included by mod_repudiator.c after the state store; uses its types and functions.
+
+#include <signal.h>
+#include <sys/wait.h>
+
+#include "apr_hash.h"
+#include "apr_poll.h"
+#include "apr_signal.h"
+#include "ap_mpm.h"
+#include "mpm_common.h"
+
+// PEER_MAX (peers per node, also the slots per peer table entry) is defined in mod_repudiator.c
+#define PEER_PACKET_MAX             1200   // bytes, stays below common path MTUs
+#define PEER_HEADER_SIZE            32
+#define PEER_ENTRY_SIZE             40
+#define PEER_MAC_SIZE               32
+#define PEER_ENTRIES_PER_PACKET     ((PEER_PACKET_MAX - PEER_HEADER_SIZE - PEER_MAC_SIZE) / PEER_ENTRY_SIZE)
+#define PEER_VERSION                1
+#define PEER_TYPE_VERDICT           1
+#define PEER_KIND_IP                1
+#define PEER_FLAG_POW_PASSED        0x04   // bits 0-1: verdict (REP_OK, REP_WARN, REP_BLOCK)
+#define PEER_MAX_CLOCK_SKEW         30     // seconds a packet may be older or newer than the local clock
+#define PEER_SCALE                  1000.0 // reputation values are sent as integers of a thousandth
+#define PEER_MIN_SECRET             32
+#define PEER_RECV_PER_LOOP          256    // packets received per loop iteration before the next flush check
+
+#define DEFAULT_PEER_INTERVAL       500    // milliseconds
+#define DEFAULT_PEER_WEIGHT         1.0
+#define DEFAULT_PEER_MIN_COUNT      5
+#define DEFAULT_PEER_MAX_PACKETS    64
+
+// The children stop filling the outbox when the daemon has not updated its heartbeat for this many seconds
+#define DAEMON_HEARTBEAT_TIMEOUT    5
+// Seconds the daemon waits for a producer that claimed an outbox slot without publishing it before skipping the slot
+#define OUTBOX_STUCK_TIMEOUT        2
+// Seconds the parent waits for the daemon to exit on SIGTERM before it is killed
+#define DAEMON_STOP_TIMEOUT         3
+
+// --------------------------------------------------------------------------------------------------------------------
+// Configuration (global only, reset in pre_config)
+// --------------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    apr_sockaddr_t *listen;
+    apr_sockaddr_t *peers[PEER_MAX];
+    int numPeers;
+    const char *secret;
+    long interval; // milliseconds
+    double weight;
+    long minCount;
+    long maxPackets;
+} peer_config_t;
+
+static peer_config_t repudiator_peer;
+
+static void resetPeerConfig(void) {
+    memset(&repudiator_peer, 0, sizeof(repudiator_peer));
+    repudiator_peer.interval = DEFAULT_PEER_INTERVAL;
+    repudiator_peer.weight = DEFAULT_PEER_WEIGHT;
+    repudiator_peer.minCount = DEFAULT_PEER_MIN_COUNT;
+    repudiator_peer.maxPackets = DEFAULT_PEER_MAX_PACKETS;
+}
+
+static int peersEnabled(void) {
+    return repudiator_peer.numPeers > 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// Shared state: daemon header, outbox and peer table
+// --------------------------------------------------------------------------------------------------------------------
+
+// Written by the daemon, read by the children and the statistics handler (declared in mod_repudiator.c)
+typedef struct daemon_hdr_s {
+    time_t heartbeat; // last loop iteration of the daemon, 0 = not running
+    uint64_t packetsSent;
+    uint64_t packetsReceived;
+    uint64_t packetsRejected;
+    uint64_t sendErrors;
+    uint64_t entriesSent;
+    uint64_t entriesReceived;
+} daemon_hdr_t;
+
+// Report of one peer about a client
+typedef struct {
+    time_t expires; // 0 = empty
+    int32_t reputation; // the peer's own reputation of the client, in thousandths
+    int32_t abuse; // the peer's abuse reputation of the client, in thousandths
+    uint8_t flags; // verdict and PEER_FLAG_POW_PASSED
+} peer_slot_t;
+
+// Reports of all peers about one client
+typedef struct {
+    shm_entry_t e;
+    ip_node_t addr;
+    peer_slot_t slots[PEER_MAX];
+} peer_node_t;
+
+static apr_size_t daemonHdrBytes(void) {
+    return APR_ALIGN(sizeof(daemon_hdr_t), SHM_TABLE_ALIGN);
+}
+
+static size_t outboxCapacity(void) {
+    return shmRingCapacity(repudiator_max_entries / OUTBOX_ENTRIES_DIVISOR);
+}
+
+static size_t peerTableCapacity(void) {
+    return shmTableCapacity(repudiator_max_entries / PEER_ENTRIES_DIVISOR);
+}
+
+// Bytes of the shared memory needed for the peer exchange, 0 if it is disabled or on overflow
+static apr_size_t peerStateBytes(void) {
+    if (!peersEnabled()) {
+        return 0;
+    }
+
+    const apr_size_t outbox = shmRingBytes(outboxCapacity(), sizeof(ip_node_t));
+    const apr_size_t table = shmTableBytes(peerTableCapacity(), sizeof(peer_node_t));
+    if (outbox == 0 || table == 0) {
+        return 0;
+    }
+    return daemonHdrBytes() + outbox + table;
+}
+
+// Lays out the daemon header, the outbox and the peer table at base (peerStateBytes() bytes)
+static void peerStateInit(char *base) {
+    repudiator_state.daemon = (daemon_hdr_t *) base;
+    memset(repudiator_state.daemon, 0, sizeof(daemon_hdr_t));
+    base += daemonHdrBytes();
+
+    shmRingInit(&repudiator_state.outbox, base, outboxCapacity(), sizeof(ip_node_t));
+    base += shmRingBytes(outboxCapacity(), sizeof(ip_node_t));
+
+    shmTableInit(&repudiator_state.peers, base, peerTableCapacity(), sizeof(peer_node_t));
+}
+
+static int daemonAlive(const time_t now) {
+    const daemon_hdr_t *d = repudiator_state.daemon;
+    return d != NULL && now - __atomic_load_n(&d->heartbeat, __ATOMIC_RELAXED) <= DAEMON_HEARTBEAT_TIMEOUT;
+}
+
+// Process local: has this child already logged that the daemon is not running?
+static int repudiator_daemon_down_logged = 0;
+
+// Queues ip for the next flush of the daemon. Lock-free; drops (and counts) when the outbox is full or the daemon is not
+// running, so the request path never waits.
+static void markDirty(const ip_node_t *ip) {
+    if (!peersEnabled() || repudiator_state.daemon == NULL) {
+        return;
+    }
+
+    if (!daemonAlive(stateNow())) {
+        // Still starting up: drop silently
+        if (__atomic_load_n(&repudiator_state.daemon->heartbeat, __ATOMIC_RELAXED) == 0) {
+            return;
+        }
+        if (!repudiator_daemon_down_logged) {
+            repudiator_daemon_down_logged = 1;
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                         "repudiatord not running, reputation is not shared with the peers");
+        }
+        return;
+    }
+    repudiator_daemon_down_logged = 0;
+
+    shmRingPush(&repudiator_state.outbox, ip, sizeof(*ip));
+}
+
+// Is the reputation worth sharing (or, if it was shared before, worth clearing at the peers)?
+static int shareworthy(const repudiator_config_t *cfg, const req_node_t *req) {
+    return req->count >= (size_t) repudiator_peer.minCount
+           && (reputationState(cfg, req->ownReputation) != REP_OK || inPOWRange(cfg, req->ownReputation)
+               || req->abuseReputation != 0.0);
+}
+
+// Is a worse than b in the direction of the thresholds of cfg?
+static int worseReputation(const repudiator_config_t *cfg, const double a, const double b) {
+    return cfg->blockReputation < cfg->warnReputation ? a < b : a > b;
+}
+
+static uint64_t hashPeerKey(const ip_node_t *ip) {
+    return hashRequestKey(ip);
+}
+
+static int matchPeer(const void *elem, const void *key) {
+    return sameIP(&((const peer_node_t *) elem)->addr, key);
+}
+
+// Combines the own reputation of ip with the reports of the peers: the worse of the own value and the weighted worst
+// value of the peers. If the client passed the POW challenge on this node, only the abuse reputation of the peers
+// counts (like the local content based parts, the POW resets their content based reputation).
+static double peerReputation(const repudiator_config_t *cfg, const ip_node_t *ip, const double own,
+                             const int powPassed) {
+    if (!peersEnabled() || repudiator_state.daemon == NULL) {
+        return own;
+    }
+
+    const shm_table_t *t = &repudiator_state.peers;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return own;
+    }
+
+    const time_t now = stateNow();
+    int found = 0;
+    double worst = 0.0;
+
+    const peer_node_t *node = shmTableFind(t, hashPeerKey(ip), ip, matchPeer, now);
+    if (node != NULL) {
+        for (int i = 0; i < PEER_MAX; ++i) {
+            const peer_slot_t *slot = &node->slots[i];
+            if (slot->expires < now) {
+                continue;
+            }
+            const double value = (double) (powPassed ? slot->abuse : slot->reputation) / PEER_SCALE;
+            if (!found || worseReputation(cfg, value, worst)) {
+                worst = value;
+                found = 1;
+            }
+        }
+    }
+
+    shmTableUnlock(t);
+
+    if (!found) {
+        return own;
+    }
+
+    const double weighted = repudiator_peer.weight * worst;
+    return worseReputation(cfg, weighted, own) ? weighted : own;
+}
+
+// Stores the report of peer about one client
+static void storePeerReport(const int peer, const ip_node_t *ip, const int32_t reputation, const int32_t abuse,
+                            const uint8_t flags, const time_t now, const time_t ttl) {
+    const shm_table_t *t = &repudiator_state.peers;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return;
+    }
+
+    int created;
+    peer_node_t *node = shmTableUpsert(t, hashPeerKey(ip), ip, matchPeer, now, &created);
+    if (created) {
+        node->addr = *ip;
+    }
+
+    peer_slot_t *slot = &node->slots[peer];
+    slot->expires = now + ttl;
+    slot->reputation = reputation;
+    slot->abuse = abuse;
+    slot->flags = flags;
+
+    // The entry lives as long as its longest report
+    time_t expires = 0;
+    for (int i = 0; i < PEER_MAX; ++i) {
+        if (node->slots[i].expires > expires) {
+            expires = node->slots[i].expires;
+        }
+    }
+    node->e.lastSeen = now;
+    node->e.expires = expires;
+
+    shmTableUnlock(t);
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// Packet format v1 (network byte order, at most PEER_PACKET_MAX bytes)
+//
+// header (32): magic "REPU" | version u8 | type u8 | count u16 | nodeId u64 | seq u64 | sentAt u64
+// entry (40):  kind u8 | family u8 | prefix u8 | flags u8 | key[16] | count u32 | reputation i32 | status i32
+//              | abuse i32 | ttl u16 | pad u16
+// trailer (32): HMAC-SHA256(RepudiatorPeerSecret, header + entries)
+// --------------------------------------------------------------------------------------------------------------------
+
+static void putU16(unsigned char *p, const uint16_t v) {
+    p[0] = (unsigned char) (v >> 8);
+    p[1] = (unsigned char) v;
+}
+
+static void putU32(unsigned char *p, const uint32_t v) {
+    p[0] = (unsigned char) (v >> 24);
+    p[1] = (unsigned char) (v >> 16);
+    p[2] = (unsigned char) (v >> 8);
+    p[3] = (unsigned char) v;
+}
+
+static void putU64(unsigned char *p, const uint64_t v) {
+    putU32(p, (uint32_t) (v >> 32));
+    putU32(p + 4, (uint32_t) v);
+}
+
+static uint16_t getU16(const unsigned char *p) {
+    return (uint16_t) (p[0] << 8 | p[1]);
+}
+
+static uint32_t getU32(const unsigned char *p) {
+    return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | (uint32_t) p[3];
+}
+
+static uint64_t getU64(const unsigned char *p) {
+    return (uint64_t) getU32(p) << 32 | getU32(p + 4);
+}
+
+// Reputation in thousandths, clamped to the range of an int32
+static int32_t scaleReputation(const double value) {
+    const double scaled = value * PEER_SCALE;
+    if (scaled >= (double) INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (scaled <= (double) INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t) scaled;
+}
+
+static void writeEntry(unsigned char *p, const ip_node_t *ip, const uint8_t flags, const size_t count,
+                       const double reputation, const double abuse, const uint16_t ttl) {
+    memset(p, 0, PEER_ENTRY_SIZE);
+    p[0] = PEER_KIND_IP;
+    if (ip->family == AF_INET) {
+        p[1] = 4;
+        p[2] = 32;
+        memcpy(p + 4, &ip->ip.v4, 4);
+    } else {
+        p[1] = 6;
+        p[2] = 128;
+        memcpy(p + 4, &ip->ip.v6, 16);
+    }
+    p[3] = flags;
+    putU32(p + 20, count > UINT32_MAX ? UINT32_MAX : (uint32_t) count);
+    putU32(p + 24, (uint32_t) scaleReputation(reputation));
+    putU32(p + 28, 0); // status reputation: counters mode only
+    putU32(p + 32, (uint32_t) scaleReputation(abuse));
+    putU16(p + 36, ttl);
+}
+
+// Parses an entry into ip; returns 0 if it is a valid IP entry
+static int readEntry(const unsigned char *p, ip_node_t *ip) {
+    if (p[0] != PEER_KIND_IP) {
+        return -1;
+    }
+
+    memset(ip, 0, sizeof(*ip));
+    if (p[1] == 4 && p[2] == 32) {
+        ip->family = AF_INET;
+        memcpy(&ip->ip.v4, p + 4, 4);
+        memset(&ip->mask.v4, 0xff, sizeof(ip->mask.v4));
+    } else if (p[1] == 6 && p[2] == 128) {
+        ip->family = AF_INET6;
+        memcpy(&ip->ip.v6, p + 4, 16);
+        memset(&ip->mask.v6, 0xff, sizeof(ip->mask.v6));
+    } else {
+        return -1;
+    }
+
+    return 0;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// Daemon
+// --------------------------------------------------------------------------------------------------------------------
+
+// Socket bound to RepudiatorPeerListen, created in the parent (before the privileges are dropped) and inherited by the
+// daemon; closed in the children.
+static apr_socket_t *repudiator_peer_socket = NULL;
+
+// Daemon process state (only used in the daemon)
+typedef struct {
+    apr_pool_t *pool;
+    server_rec *server;
+    const repudiator_config_t *cfg;
+    uint64_t nodeId;
+    uint64_t seq;
+    // Replay protection per peer
+    uint64_t lastNodeId[PEER_MAX];
+    uint64_t lastSeq[PEER_MAX];
+    // Outbox slot claimed but not published
+    uint64_t stuckPos;
+    time_t stuckSince;
+} daemon_ctx_t;
+
+typedef struct {
+    ip_node_t addr;
+    req_node_t req;
+} share_item_t;
+
+// Worst first, in the direction of the thresholds
+static const repudiator_config_t *repudiator_sort_cfg = NULL;
+
+static int compareShareItems(const void *a, const void *b) {
+    const double ra = ((const share_item_t *) a)->req.ownReputation;
+    const double rb = ((const share_item_t *) b)->req.ownReputation;
+    if (worseReputation(repudiator_sort_cfg, ra, rb)) {
+        return -1;
+    }
+    return worseReputation(repudiator_sort_cfg, rb, ra) ? 1 : 0;
+}
+
+// Clears or sets the flag that the reputation of ip was shared with the peers
+static void setPeerShared(const ip_node_t *ip, const int shared) {
+    const shm_table_t *t = &repudiator_state.requests;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return;
+    }
+
+    req_node_t *node = findRequest(ip, stateNow());
+    if (node != NULL) {
+        node->peerShared = shared;
+    }
+
+    shmTableUnlock(t);
+}
+
+static void sendPacket(daemon_ctx_t *ctx, unsigned char *buf, const int count) {
+    memcpy(buf, "REPU", 4);
+    buf[4] = PEER_VERSION;
+    buf[5] = PEER_TYPE_VERDICT;
+    putU16(buf + 6, (uint16_t) count);
+    putU64(buf + 8, ctx->nodeId);
+    putU64(buf + 16, ++ctx->seq);
+    putU64(buf + 24, (uint64_t) stateNow());
+
+    const size_t len = PEER_HEADER_SIZE + (size_t) count * PEER_ENTRY_SIZE;
+    hmacSha256((const unsigned char *) repudiator_peer.secret, strlen(repudiator_peer.secret), buf, len, buf + len);
+
+    daemon_hdr_t *d = repudiator_state.daemon;
+    for (int i = 0; i < repudiator_peer.numPeers; ++i) {
+        apr_size_t sent = len + PEER_MAC_SIZE;
+        if (apr_socket_sendto(repudiator_peer_socket, repudiator_peer.peers[i], 0, (const char *) buf, &sent) !=
+            APR_SUCCESS || sent != len + PEER_MAC_SIZE) {
+            d->sendErrors++;
+        } else {
+            d->packetsSent++;
+            d->entriesSent += (uint64_t) count;
+        }
+    }
+}
+
+// Drains the outbox and sends the reputation of the queued clients to the peers
+static void flushOutbox(daemon_ctx_t *ctx, const time_t now) {
+    apr_pool_t *p;
+    if (apr_pool_create(&p, ctx->pool) != APR_SUCCESS) {
+        return;
+    }
+
+    // Collect the distinct addresses
+    apr_hash_t *seen = apr_hash_make(p);
+    ip_node_t addr;
+    int rc;
+    while ((rc = shmRingPop(&repudiator_state.outbox, &addr)) == 1) {
+        ip_node_t key;
+        memset(&key, 0, sizeof(key));
+        key.family = addr.family;
+        key.ip = addr.ip;
+        if (apr_hash_get(seen, &key, sizeof(key)) == NULL) {
+            ip_node_t *copy = apr_pmemdup(p, &addr, sizeof(addr));
+            apr_hash_set(seen, apr_pmemdup(p, &key, sizeof(key)), sizeof(key), copy);
+        }
+    }
+
+    // A producer that claimed a slot and never published it (it died) blocks the ring: skip the slot after a while
+    if (rc == -1) {
+        const uint64_t head = shmRingHead(&repudiator_state.outbox);
+        if (ctx->stuckSince == 0 || ctx->stuckPos != head) {
+            ctx->stuckPos = head;
+            ctx->stuckSince = now;
+        } else if (now - ctx->stuckSince >= OUTBOX_STUCK_TIMEOUT) {
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ctx->server, "repudiatord: skipping an unpublished outbox slot");
+            shmRingSkip(&repudiator_state.outbox);
+            ctx->stuckSince = 0;
+        }
+    } else {
+        ctx->stuckSince = 0;
+    }
+
+    const unsigned int n = apr_hash_count(seen);
+    if (n == 0) {
+        apr_pool_destroy(p);
+        return;
+    }
+
+    // Current values of the clients worth sharing, plus those shared before that are no longer (to clear them)
+    share_item_t *items = apr_palloc(p, n * sizeof(share_item_t));
+    unsigned int count = 0;
+    for (apr_hash_index_t *hi = apr_hash_first(p, seen); hi != NULL; hi = apr_hash_next(hi)) {
+        const ip_node_t *a = apr_hash_this_val(hi);
+        share_item_t *item = &items[count];
+        if (getRequest(a, &item->req) != 0) {
+            continue;
+        }
+        const int worthy = shareworthy(ctx->cfg, &item->req);
+        if (worthy != item->req.peerShared) {
+            setPeerShared(a, worthy);
+        }
+        if (worthy || item->req.peerShared) {
+            item->addr = *a;
+            count++;
+        }
+    }
+
+    // Worst first, so they are sent when the limit of packets is reached
+    repudiator_sort_cfg = ctx->cfg;
+    qsort(items, count, sizeof(share_item_t), compareShareItems);
+
+    const unsigned int limit = (unsigned int) repudiator_peer.maxPackets * PEER_ENTRIES_PER_PACKET;
+    if (count > limit) {
+        count = limit;
+    }
+
+    const time_t ttlSeconds = ctx->cfg->scanTime * 2;
+    const uint16_t ttl = ttlSeconds > UINT16_MAX ? UINT16_MAX : (uint16_t) ttlSeconds;
+
+    unsigned char buf[PEER_PACKET_MAX];
+    int inPacket = 0;
+    for (unsigned int i = 0; i < count; ++i) {
+        const req_node_t *req = &items[i].req;
+        const uint8_t flags = (uint8_t) reputationState(ctx->cfg, req->ownReputation);
+        writeEntry(buf + PEER_HEADER_SIZE + inPacket * PEER_ENTRY_SIZE, &items[i].addr, flags, req->count,
+                   req->ownReputation, req->abuseReputation, ttl);
+        if (++inPacket == PEER_ENTRIES_PER_PACKET) {
+            sendPacket(ctx, buf, inPacket);
+            inPacket = 0;
+        }
+    }
+    if (inPacket > 0) {
+        sendPacket(ctx, buf, inPacket);
+    }
+
+    apr_pool_destroy(p);
+}
+
+// Index of the configured peer that sent from addr, -1 if it is none of them
+static int peerIndex(const apr_sockaddr_t *from) {
+    for (int i = 0; i < repudiator_peer.numPeers; ++i) {
+        if (apr_sockaddr_equal(from, repudiator_peer.peers[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Validates a packet and stores its entries in the peer table. Returns 0 if it was accepted.
+static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const unsigned char *buf, const size_t len,
+                         const time_t now) {
+    // 1. A configured peer
+    const int peer = peerIndex(from);
+    if (peer < 0) {
+        return -1;
+    }
+
+    // 2. Length, magic, version and type
+    if (len < PEER_HEADER_SIZE + PEER_MAC_SIZE || memcmp(buf, "REPU", 4) != 0 || buf[4] != PEER_VERSION
+        || buf[5] != PEER_TYPE_VERDICT) {
+        return -1;
+    }
+    const uint16_t count = getU16(buf + 6);
+    const size_t signedLen = PEER_HEADER_SIZE + (size_t) count * PEER_ENTRY_SIZE;
+    if (count > PEER_ENTRIES_PER_PACKET || len != signedLen + PEER_MAC_SIZE) {
+        return -1;
+    }
+
+    // 3. HMAC
+    unsigned char mac[PEER_MAC_SIZE];
+    hmacSha256((const unsigned char *) repudiator_peer.secret, strlen(repudiator_peer.secret), buf, signedLen, mac);
+    if (!constTimeEquals((const char *) mac, (const char *) buf + signedLen, PEER_MAC_SIZE)) {
+        return -1;
+    }
+
+    // 4. Clock
+    const uint64_t nodeId = getU64(buf + 8);
+    const uint64_t seq = getU64(buf + 16);
+    const int64_t sentAt = (int64_t) getU64(buf + 24);
+    if (sentAt - (int64_t) now > PEER_MAX_CLOCK_SKEW || (int64_t) now - sentAt > PEER_MAX_CLOCK_SKEW) {
+        return -1;
+    }
+
+    // Own packets (the own address is in the list of peers): no error, but nothing to take over
+    if (nodeId == ctx->nodeId) {
+        return 0;
+    }
+
+    // 5. Replay: the sequence restarts with a new node id (restart of the peer's daemon)
+    if (nodeId == ctx->lastNodeId[peer] && seq <= ctx->lastSeq[peer]) {
+        return -1;
+    }
+    ctx->lastNodeId[peer] = nodeId;
+    ctx->lastSeq[peer] = seq;
+
+    daemon_hdr_t *d = repudiator_state.daemon;
+    for (uint16_t i = 0; i < count; ++i) {
+        const unsigned char *e = buf + PEER_HEADER_SIZE + (size_t) i * PEER_ENTRY_SIZE;
+        ip_node_t ip;
+        if (readEntry(e, &ip) != 0) {
+            continue;
+        }
+        storePeerReport(peer, &ip, (int32_t) getU32(e + 24), (int32_t) getU32(e + 32), e[3], now, getU16(e + 36));
+        d->entriesReceived++;
+    }
+
+    return 0;
+}
+
+static void receivePackets(daemon_ctx_t *ctx, const time_t now) {
+    daemon_hdr_t *d = repudiator_state.daemon;
+    unsigned char buf[PEER_PACKET_MAX + 1];
+    apr_sockaddr_t from;
+
+    for (int i = 0; i < PEER_RECV_PER_LOOP; ++i) {
+        apr_size_t len = sizeof(buf);
+        memset(&from, 0, sizeof(from));
+        from.pool = ctx->pool;
+        if (apr_socket_recvfrom(&from, repudiator_peer_socket, 0, (char *) buf, &len) != APR_SUCCESS) {
+            return;
+        }
+        // apr_socket_recvfrom() fills the raw address; derive the fields apr_sockaddr_equal() compares
+        from.family = from.sa.sin.sin_family;
+        from.ipaddr_ptr = &from.sa.sin.sin_addr;
+        from.ipaddr_len = sizeof(struct in_addr);
+#if APR_HAVE_IPV6
+        if (from.family == AF_INET6) {
+            from.ipaddr_ptr = &from.sa.sin6.sin6_addr;
+            from.ipaddr_len = sizeof(struct in6_addr);
+        }
+#endif
+
+        if (receivePacket(ctx, &from, buf, len, now) == 0) {
+            d->packetsReceived++;
+        } else {
+            d->packetsRejected++;
+        }
+    }
+}
+
+static void daemonLoop(daemon_ctx_t *ctx) {
+    apr_pollfd_t pfd = {ctx->pool, APR_POLL_SOCKET, APR_POLLIN, 0, {NULL}, NULL};
+    pfd.desc.s = repudiator_peer_socket;
+
+    const apr_interval_time_t interval = apr_time_from_msec(repudiator_peer.interval);
+    apr_time_t nextFlush = apr_time_now() + interval;
+    const pid_t parent = getppid();
+
+    for (;;) {
+        // The parent is gone (e.g. killed with SIGKILL): there is nobody left to serve
+        if (getppid() != parent) {
+            _exit(0);
+        }
+
+        const apr_time_t now = apr_time_now();
+        __atomic_store_n(&repudiator_state.daemon->heartbeat, (time_t) apr_time_sec(now), __ATOMIC_RELAXED);
+
+        apr_interval_time_t timeout = nextFlush - now;
+        if (timeout > apr_time_from_sec(1)) {
+            timeout = apr_time_from_sec(1);
+        }
+        if (timeout < 0) {
+            timeout = 0;
+        }
+
+        apr_int32_t num = 0;
+        const apr_status_t rv = apr_poll(&pfd, 1, &num, timeout);
+        if (rv == APR_SUCCESS && num > 0) {
+            receivePackets(ctx, stateNow());
+        }
+
+        if (apr_time_now() >= nextFlush) {
+            flushOutbox(ctx, stateNow());
+            nextFlush = apr_time_now() + interval;
+        }
+    }
+}
+
+// Entry point of the forked daemon process; never returns. It ends with _exit(): exit() could run the cleanups of the
+// inherited pools, which would remove the mutexes and the shared memory still used by the parent and the children.
+static void daemonMain(apr_pool_t *pconf, server_rec *s) {
+    // The parent's handlers (graceful restart and stop) must not run here; SIGTERM ends the daemon
+    apr_signal(SIGTERM, SIG_DFL);
+    apr_signal(SIGHUP, SIG_IGN);
+    apr_signal(SIGUSR1, SIG_IGN);
+#ifdef SIGWINCH
+    apr_signal(SIGWINCH, SIG_IGN);
+#endif
+    apr_signal(SIGPIPE, SIG_IGN);
+    apr_signal(SIGCHLD, SIG_DFL);
+
+    apr_pool_t *pool;
+    if (apr_pool_create(&pool, pconf) != APR_SUCCESS) {
+        _exit(1);
+    }
+
+    childInitState(pool, s);
+
+    // The socket is bound already; from here on the daemon runs as the httpd user
+    if (ap_run_drop_privileges(pool, s) != 0) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s, "repudiatord: couldn't drop privileges");
+        _exit(1);
+    }
+
+    daemon_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.pool = pool;
+    ctx.server = s;
+    ctx.cfg = ap_get_module_config(s->module_config, &repudiator_module);
+    if (apr_generate_random_bytes((unsigned char *) &ctx.nodeId, sizeof(ctx.nodeId)) != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s, "repudiatord: couldn't generate the node id");
+        _exit(1);
+    }
+
+    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s, "repudiatord started (pid %d, %d peers)", (int) getpid(),
+                 repudiator_peer.numPeers);
+
+    daemonLoop(&ctx);
+    _exit(0);
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// Daemon lifecycle (parent)
+// --------------------------------------------------------------------------------------------------------------------
+
+// The running daemon of the current configuration generation, NULL if none; only valid in the parent (owner)
+static apr_proc_t *repudiator_daemon_proc = NULL;
+static pid_t repudiator_daemon_owner = 0;
+static apr_pool_t *repudiator_daemon_pconf = NULL;
+static server_rec *repudiator_daemon_server = NULL;
+
+static apr_status_t startDaemon(void);
+
+// Called by the MPM for the registered daemon: restarts it if it died, lets go of it on a restart of httpd (the
+// cleanup of the configuration pool stops it then).
+static void daemonMaintenance(const int reason, void *data, __attribute__((unused)) apr_wait_t status) {
+    apr_proc_t *proc = data;
+
+    switch (reason) {
+        case APR_OC_REASON_DEATH:
+        case APR_OC_REASON_LOST:
+            apr_proc_other_child_unregister(data);
+            if (proc == repudiator_daemon_proc) {
+                repudiator_daemon_proc = NULL;
+
+                // On a stop the parent signals its whole process group, the daemon included: don't restart it then
+                int state;
+                if (ap_mpm_query(AP_MPMQ_MPM_STATE, &state) != APR_SUCCESS || state == AP_MPMQ_STOPPING) {
+                    break;
+                }
+
+                ap_log_error(APLOG_MARK, APLOG_WARNING, 0, repudiator_daemon_server,
+                             "repudiatord (pid %d) exited, restarting it", (int) proc->pid);
+                startDaemon();
+            }
+            break;
+        case APR_OC_REASON_RESTART:
+            apr_proc_other_child_unregister(data);
+            break;
+        default:
+            break;
+    }
+}
+
+// Cleanup of the configuration pool: stops the daemon on a restart or stop of httpd
+static apr_status_t stopDaemon(__attribute__((unused)) void *data) {
+    apr_proc_t *proc = repudiator_daemon_proc;
+    if (proc == NULL || getpid() != repudiator_daemon_owner) {
+        return APR_SUCCESS;
+    }
+    repudiator_daemon_proc = NULL;
+
+    // No apr_proc_other_child_unregister() here: the registration is gone already (dropped by the restart notice or by
+    // its own cleanup of the configuration pool, which runs first), and unregistering twice crashes
+    kill(proc->pid, SIGTERM);
+
+    const apr_time_t deadline = apr_time_now() + apr_time_from_sec(DAEMON_STOP_TIMEOUT);
+    while (waitpid(proc->pid, NULL, WNOHANG) == 0) {
+        if (apr_time_now() >= deadline) {
+            kill(proc->pid, SIGKILL);
+            waitpid(proc->pid, NULL, 0);
+            break;
+        }
+        apr_sleep(apr_time_from_msec(10));
+    }
+
+    return APR_SUCCESS;
+}
+
+static apr_status_t startDaemon(void) {
+    apr_proc_t *proc = apr_pcalloc(repudiator_daemon_pconf, sizeof(*proc));
+
+    const apr_status_t rv = apr_proc_fork(proc, repudiator_daemon_pconf);
+    if (rv == APR_INCHILD) {
+        daemonMain(repudiator_daemon_pconf, repudiator_daemon_server);
+    }
+    if (rv != APR_INPARENT) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, rv, repudiator_daemon_server, "Couldn't start repudiatord");
+        return rv;
+    }
+
+    repudiator_daemon_proc = proc;
+    apr_proc_other_child_register(proc, daemonMaintenance, proc, NULL, repudiator_daemon_pconf);
+
+    return APR_SUCCESS;
+}
+
+// Validates the peer configuration, binds the socket and starts the daemon. Called in post_config after the shared
+// state was created. Returns OK or an HTTP error that aborts the startup.
+static int initPeers(apr_pool_t *pconf, server_rec *s) {
+    if (!peersEnabled()) {
+        return OK;
+    }
+
+    if (repudiator_peer.listen == NULL) {
+        ap_log_error(APLOG_MARK, APLOG_EMERG, 0, s, "RepudiatorPeer needs RepudiatorPeerListen");
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+    if (repudiator_peer.secret == NULL || strlen(repudiator_peer.secret) < PEER_MIN_SECRET) {
+        ap_log_error(APLOG_MARK, APLOG_EMERG, 0, s, "RepudiatorPeer needs RepudiatorPeerSecret with at least %d characters",
+                     PEER_MIN_SECRET);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    const repudiator_config_t *cfg = ap_get_module_config(s->module_config, &repudiator_module);
+    if (cfg->powCookiePassphrase == NULL) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, s,
+                     "RepudiatorPeer without RepudiatorPOWCookiePassphrase: a POW solved on one node is not accepted "
+                     "by the others");
+    }
+
+    apr_socket_t *sock;
+    apr_status_t rv = apr_socket_create(&sock, repudiator_peer.listen->family, SOCK_DGRAM, APR_PROTO_UDP, pconf);
+    if (rv == APR_SUCCESS) {
+        apr_socket_opt_set(sock, APR_SO_REUSEADDR, 1);
+        rv = apr_socket_bind(sock, repudiator_peer.listen);
+    }
+    if (rv == APR_SUCCESS) {
+        rv = apr_socket_opt_set(sock, APR_SO_NONBLOCK, 1);
+    }
+    if (rv != APR_SUCCESS) {
+        char *addr;
+        apr_sockaddr_ip_get(&addr, repudiator_peer.listen);
+        ap_log_error(APLOG_MARK, APLOG_EMERG, rv, s, "Couldn't bind RepudiatorPeerListen %s:%d", addr,
+                     (int) repudiator_peer.listen->port);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+    repudiator_peer_socket = sock;
+
+    repudiator_daemon_pconf = pconf;
+    repudiator_daemon_server = s;
+    repudiator_daemon_owner = getpid();
+    // Registered before the daemon's other child registration: cleanups run in reverse order, so the registration is
+    // dropped first and the stop is not taken for a crash (no restart)
+    apr_pool_cleanup_register(pconf, NULL, stopDaemon, apr_pool_cleanup_null);
+
+    return startDaemon() == APR_SUCCESS ? OK : HTTP_INTERNAL_SERVER_ERROR;
+}
+
+// Children don't use the peer socket; closing it keeps the port free for the daemon of the next generation
+static void childInitPeers(void) {
+    if (repudiator_peer_socket != NULL) {
+        apr_socket_close(repudiator_peer_socket);
+        repudiator_peer_socket = NULL;
+    }
+}
+
+// Live counters of the peer exchange for the statistics handler, NULL if it is disabled
+static const char *peerStatsJson(apr_pool_t *p) {
+    const daemon_hdr_t *d = repudiator_state.daemon;
+    if (!peersEnabled() || d == NULL) {
+        return NULL;
+    }
+
+    return apr_psprintf(p,
+                        "{\"daemonAlive\": %s, \"packetsSent\": %lu, \"packetsReceived\": %lu, "
+                        "\"packetsRejected\": %lu, \"sendErrors\": %lu, \"entriesSent\": %lu, "
+                        "\"entriesReceived\": %lu, \"outboxDropped\": %lu}",
+                        daemonAlive(stateNow()) ? "true" : "false", (unsigned long) d->packetsSent,
+                        (unsigned long) d->packetsReceived, (unsigned long) d->packetsRejected,
+                        (unsigned long) d->sendErrors, (unsigned long) d->entriesSent,
+                        (unsigned long) d->entriesReceived,
+                        (unsigned long) shmRingDropped(&repudiator_state.outbox));
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// Directives (global only)
+// --------------------------------------------------------------------------------------------------------------------
+
+// Resolves "host:port" (IPv6 as "[addr]:port"); a port is required
+static const char *parsePeerAddress(cmd_parms *cmd, const char *value, apr_sockaddr_t **out) {
+    char *host;
+    char *scope;
+    apr_port_t port;
+
+    if (apr_parse_addr_port(&host, &scope, &port, value, cmd->pool) != APR_SUCCESS || port == 0) {
+        return apr_psprintf(cmd->pool, "%s: invalid address '%s', expected host:port", cmd->cmd->name, value);
+    }
+
+    const apr_status_t rv = apr_sockaddr_info_get(out, host, APR_UNSPEC, port, 0, cmd->pool);
+    if (rv != APR_SUCCESS) {
+        return apr_psprintf(cmd->pool, "%s: couldn't resolve '%s'", cmd->cmd->name, value);
+    }
+
+    return NULL;
+}
+
+static const char *setPeerListen(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    return err != NULL ? err : parsePeerAddress(cmd, value, &repudiator_peer.listen);
+}
+
+static const char *setPeer(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+    if (repudiator_peer.numPeers >= PEER_MAX) {
+        return apr_psprintf(cmd->pool, "RepudiatorPeer: at most %d peers", PEER_MAX);
+    }
+
+    apr_sockaddr_t *addr;
+    if ((err = parsePeerAddress(cmd, value, &addr)) != NULL) {
+        return err;
+    }
+    repudiator_peer.peers[repudiator_peer.numPeers++] = addr;
+
+    return NULL;
+}
+
+static const char *setPeerSecret(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+    repudiator_peer.secret = value;
+    return NULL;
+}
+
+// Parses a number in [min, max] for a global only peer directive
+static const char *parsePeerLong(cmd_parms *cmd, const char *value, const long min, const long max, long *out) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+
+    char *endptr;
+    errno = 0;
+    const long n = strtol(value, &endptr, 0);
+    if (errno || *endptr != '\0' || n < min || n > max) {
+        return apr_psprintf(cmd->pool, "%s: invalid value '%s', expected %ld to %ld", cmd->cmd->name, value, min,
+                            max);
+    }
+    *out = n;
+
+    return NULL;
+}
+
+static const char *setPeerInterval(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    return parsePeerLong(cmd, value, 50, 60000, &repudiator_peer.interval);
+}
+
+static const char *setPeerMinCount(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    return parsePeerLong(cmd, value, 1, 1000000, &repudiator_peer.minCount);
+}
+
+static const char *setPeerMaxPackets(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    return parsePeerLong(cmd, value, 1, 1024, &repudiator_peer.maxPackets);
+}
+
+static const char *setPeerWeight(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+
+    char *endptr;
+    errno = 0;
+    const double w = strtod(value, &endptr);
+    if (errno || *endptr != '\0' || !(w >= 0.0 && w <= 10.0)) {
+        return apr_psprintf(cmd->pool, "RepudiatorPeerWeight: invalid value '%s', expected 0 to 10", value);
+    }
+    repudiator_peer.weight = w;
+
+    return NULL;
+}
