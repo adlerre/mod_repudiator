@@ -46,6 +46,8 @@ Runtime (APR), libmaxminddb and, optionally, PCRE2.
 - optional Proof-of-Work challenge
 - optional connection level protection: early reject of blocked clients,
   connection limit per IP, penalties for slow requests (Slowloris, slow POST)
+- optional reputation exchange between several proxy servers (peers) over
+  signed UDP packets
 - HMAC-SHA256 signed POW challenge tokens and cookies
 - MaxMind database integration for ASN and country lookups
 - optional PCRE2 regex engine
@@ -153,6 +155,8 @@ The source also includes the following implementation files directly:
 json.c
 sha256.c
 shm_table.c
+shm_ring.c
+repudiatord.c
 pow_template.c
 state_template.c
 ...
@@ -955,6 +959,116 @@ RepudiatorSlowReputation -50
 RepudiatorConnExempt 10.0.0.0/8
 ```
 
+## Peer exchange
+
+Several proxy servers in front of the same applications (e.g. behind a DNS
+round robin or a load balancer) can share the reputation of their clients. A
+client that is blocked on one node is then blocked on the others as well, and a
+client that spreads its requests over all nodes is recognized earlier.
+
+The exchange is **disabled by default**. It is enabled by `RepudiatorPeer`.
+
+### How it works
+
+The request processing never waits for the network. A separate process,
+`repudiatord`, is started by the httpd parent process when peers are
+configured:
+
+- The children queue the addresses of clients worth sharing in a lock-free ring
+  in shared memory. If the ring is full or the daemon is not running, the entry
+  is dropped and counted.
+- Every `RepudiatorPeerInterval`, the daemon reads the current reputation of the
+  queued clients and sends it to all peers in UDP packets signed with
+  HMAC-SHA256. It never replies to a packet.
+- The daemon checks the packets of the peers (sender in the list of peers,
+  format, signature, clock difference of at most 30 seconds, no replay) and
+  stores the reported values in shared memory. They expire after twice the
+  `RepudiatorScanTime` of the sender.
+- For each request, the module uses the worse of its own reputation and the
+  worst reputation reported by a peer, multiplied by `RepudiatorPeerWeight`.
+  "Worse" follows the direction of the thresholds. If the client solved the POW
+  challenge on this node, only the penalties of the peers for abuse (error
+  ratio, connection limit, slow requests) are taken over.
+
+A client is shared when it sent at least `RepudiatorPeerMinCount` requests and
+its own reputation is in the `WARN`, `BLOCK` or POW range, or it got an abuse
+penalty. A client that was shared and recovered is sent once more, so the peers
+see the better value. Each node only sends its own reputation, never the values
+it received.
+
+The daemon is restarted by the parent process if it exits, and stopped on a
+restart or stop of httpd. If it is not running, each child logs a warning once
+and the node works with its own data only. The same applies when a peer is not
+reachable.
+
+All nodes should use the same thresholds, POW range and
+`RepudiatorPOWCookiePassphrase` (otherwise a POW solved on one node is not
+accepted by the others; a warning is logged).
+
+### Requirements
+
+- UDP between the nodes on the port of `RepudiatorPeerListen`. Allow it only
+  from the other nodes in the firewall.
+- Clocks synchronized within 30 seconds (NTP).
+- The same `RepudiatorPeerSecret` on all nodes.
+
+A node may list itself as a peer, so all nodes can use the same configuration;
+its own packets are ignored.
+
+An incomplete configuration (`RepudiatorPeer` without `RepudiatorPeerListen`
+or without a `RepudiatorPeerSecret` of at least 32 characters) aborts the
+startup of httpd. All peer directives are global only.
+
+#### `RepudiatorPeerListen`
+
+Local address and port (`host:port`, IPv6 as `[addr]:port`) on which the daemon
+receives the packets of the peers. The socket is bound by the parent process,
+so a privileged port works as well.
+
+```apache
+RepudiatorPeerListen 10.0.0.1:7946
+```
+
+#### `RepudiatorPeer`
+
+Address and port of a peer. Can be repeated and take several addresses; at most
+8 peers.
+
+```apache
+RepudiatorPeer 10.0.0.1:7946 10.0.0.2:7946 10.0.0.3:7946
+```
+
+#### `RepudiatorPeerSecret`
+
+Shared secret with at least 32 characters to sign the packets. Keep the
+configuration file that contains it readable for root only, e.g. by putting the
+directive into an included file.
+
+```apache
+RepudiatorPeerSecret "change-me-to-a-long-random-secret-of-32+-chars"
+```
+
+#### `RepudiatorPeerInterval`
+
+Milliseconds between two sends of the daemon (`50` to `60000`). Default: `500`.
+
+#### `RepudiatorPeerWeight`
+
+Factor for the reputation reported by the peers (`0` to `10`). With `0.5`, a
+peer must report twice the block threshold before a client is blocked here
+because of it. `0` disables taking over the values of the peers while this
+node still sends its own. Default: `1.0`.
+
+#### `RepudiatorPeerMinCount`
+
+Minimum requests of a client within the scan window before its reputation is
+shared. Default: `5`.
+
+#### `RepudiatorPeerMaxPackets`
+
+Maximum packets per send and peer (`1` to `1024`, 28 clients per packet). If
+more clients are queued, the worst are sent. Default: `64`.
+
 ## Virtual hosts and configuration inheritance
 
 A `<VirtualHost>` inherits the global server configuration and can extend or
@@ -971,7 +1085,7 @@ override it. The effective configuration of a virtual host is built as follows:
 | `RepudiatorStateTemplateFile`, `RepudiatorPOWTemplateFile` | Inherited unless a template was loaded successfully in the virtual host. |
 | `RepudiatorPOWCookiePassphrase` | The virtual-host value if set, otherwise the global value. |
 | `RepudiatorASNDatabase`, `RepudiatorCountryDatabase` | Global only. Always taken from the global configuration; settings in a virtual host are ignored. |
-| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio` | Global only. Rejected inside a virtual host (configuration error). |
+| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio`, `RepudiatorPeer*` | Global only. Rejected inside a virtual host (configuration error). |
 | `RepudiatorEarlyReject`, `RepudiatorMaxConnsPerIP`, `RepudiatorConnLimitReputation`, `RepudiatorSlowReputation` | Inherited unless set in the virtual host. Only effective in the server that accepts the connection (global or first virtual host of an address), see [Connection level protection](#connection-level-protection). |
 | `RepudiatorConnExempt` | Additive: global and virtual-host entries all apply. |
 | `RepudiatorErrorRatio`, `RepudiatorErrorReputation`, `RepudiatorPerBackendSecondReputation` | Inherited unless set in the virtual host. The counters are kept per IP across all virtual hosts. |
@@ -1177,6 +1291,26 @@ The response has the following structure:
 }
 ```
 
+With the peer exchange enabled, the response contains a `peers` object as well:
+
+```json
+"peers": {
+  "daemonAlive": true,
+  "packetsSent": 1200,
+  "packetsReceived": 1180,
+  "packetsRejected": 0,
+  "sendErrors": 0,
+  "entriesSent": 5400,
+  "entriesReceived": 5100,
+  "outboxDropped": 0
+}
+```
+
+`packetsSent` and `entriesSent` count each peer separately. `packetsRejected`
+counts packets that failed a check (unknown sender, format, signature, clock,
+replay); `outboxDropped` counts clients that could not be queued because the
+ring was full. The values are reset when httpd restarts.
+
 The fields are:
 
 | Field          | Description                                                     |
@@ -1226,6 +1360,10 @@ exceeded` is logged at level `notice`, once per scan window. The start and end o
 a backend outage are logged at level `notice` as `backend outage detected` and
 `backend outage over`, with the failed and total proxied responses.
 
+The peer exchange logs `repudiatord started` at level `notice`, `repudiatord
+(pid ...) exited, restarting it` and `repudiatord not running, reputation is not
+shared with the peers` at level `warning`.
+
 ## fail2ban integration
 
 The repository can be integrated with fail2ban to ban clients that are
@@ -1273,6 +1411,8 @@ The module directly includes several source files:
 json.c
 sha256.c
 shm_table.c
+shm_ring.c
+repudiatord.c
 pow_template.c
 state_template.c
 ...
@@ -1286,6 +1426,8 @@ A typical repository layout is:
 ├── json.c
 ├── sha256.c
 ├── shm_table.c
+├── shm_ring.c
+├── repudiatord.c
 ├── pow_template.c
 ├── state_template.c
 ├── templates/
@@ -1349,6 +1491,10 @@ forwarding layer, the Apache client-IP configuration must be correct before
 using reputation decisions based on the client address. The connection level
 checks see the forwarding layer's address instead: list it in
 `RepudiatorConnExempt`.
+
+With the peer exchange, a node trusts the reputation reported by its peers:
+protect `RepudiatorPeerSecret`, allow the UDP port only between the nodes and
+use `RepudiatorPeerWeight` to limit the influence of the peers if needed.
 
 ## Development
 
