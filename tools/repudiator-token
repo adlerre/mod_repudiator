@@ -1,0 +1,84 @@
+#!/bin/sh
+#
+# Creates a token for mod_repudiator (RepudiatorTokenSecret). Reference implementation of the token format:
+#
+#   v1.<kid>.<base64url(json)>.<hex HMAC-SHA256(secret, "token|v1.<kid>.<base64url(json)>")>
+#
+# The secret is read from the environment variable REPUDIATOR_TOKEN_SECRET or from a file (-S), not from the command
+# line of this script. Note that openssl gets it as an argument and shows it in the process list while it runs; create
+# tokens on a machine without untrusted users.
+
+set -eu
+
+usage() {
+    cat >&2 <<EOF
+Usage: $(basename "$0") -k KID -i ID (-d DAYS | -e EXPIRES) [-n NET]... [-D DAMP] [-S SECRETFILE]
+
+  -k KID         key id of the secret (RepudiatorTokenSecret KID ...)
+  -i ID          token id, used in logs and in RepudiatorTokenRevokeFile (letters, digits, '.', '-', '_')
+  -d DAYS        valid for DAYS days from now
+  -e EXPIRES     valid until the Unix timestamp EXPIRES
+  -n NET         client network (CIDR), repeatable; without -n the token is valid from any address
+  -D DAMP        factor for the reputation, 0 to 1 (default in the module: 0.1)
+  -S SECRETFILE  file with the secret; default: environment variable REPUDIATOR_TOKEN_SECRET
+EOF
+    exit 2
+}
+
+kid=
+id=
+days=
+expires=
+nets=
+damp=
+secretFile=
+
+while getopts "k:i:d:e:n:D:S:h" opt; do
+    case "$opt" in
+        k) kid=$OPTARG ;;
+        i) id=$OPTARG ;;
+        d) days=$OPTARG ;;
+        e) expires=$OPTARG ;;
+        n) nets="${nets:+$nets,}\"$OPTARG\"" ;;
+        D) damp=$OPTARG ;;
+        S) secretFile=$OPTARG ;;
+        *) usage ;;
+    esac
+done
+
+[ -n "$kid" ] && [ -n "$id" ] || usage
+[ -n "$days" ] || [ -n "$expires" ] || usage
+
+if ! printf '%s' "$id" | grep -Eq '^[A-Za-z0-9._-]{1,64}$'; then
+    echo "invalid id '$id'" >&2
+    exit 1
+fi
+if ! printf '%s' "$kid" | grep -Eq '^[A-Za-z0-9_-]{1,32}$'; then
+    echo "invalid key id '$kid'" >&2
+    exit 1
+fi
+
+if [ -n "$secretFile" ]; then
+    secret=$(cat "$secretFile")
+else
+    secret=${REPUDIATOR_TOKEN_SECRET:-}
+fi
+if [ "${#secret}" -lt 32 ]; then
+    echo "the secret needs at least 32 characters (REPUDIATOR_TOKEN_SECRET or -S)" >&2
+    exit 1
+fi
+
+if [ -z "$expires" ]; then
+    expires=$(( $(date +%s) + days * 86400 ))
+fi
+
+json="{\"id\":\"$id\",\"exp\":$expires"
+[ -n "$nets" ] && json="$json,\"nets\":[$nets]"
+[ -n "$damp" ] && json="$json,\"damp\":$damp"
+json="$json}"
+
+payload=$(printf '%s' "$json" | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+head="v1.$kid.$payload"
+sig=$(printf 'token|%s' "$head" | openssl dgst -sha256 -hmac "$secret" | sed 's/^.*= //')
+
+printf '%s.%s\n' "$head" "$sig"

@@ -48,6 +48,8 @@ Runtime (APR), libmaxminddb and, optionally, PCRE2.
   connection limit per IP, penalties for slow requests (Slowloris, slow POST)
 - optional reputation exchange between several proxy servers (peers) over
   signed UDP packets
+- optional signed tokens for external services (partners) that dampen their
+  reputation
 - HMAC-SHA256 signed POW challenge tokens and cookies
 - MaxMind database integration for ASN and country lookups
 - optional PCRE2 regex engine
@@ -157,6 +159,7 @@ sha256.c
 shm_table.c
 shm_ring.c
 repudiatord.c
+token.c
 pow_template.c
 state_template.c
 ...
@@ -1069,6 +1072,117 @@ shared. Default: `5`.
 Maximum packets per send and peer (`1` to `1024`, 28 clients per packet). If
 more clients are queued, the worst are sent. Default: `64`.
 
+## Tokens for external services
+
+External services (partners) that send many requests, e.g. to a tile or an API
+service, quickly reach the warning or block threshold. A partner can send a
+token in a request header; a valid token dampens the reputation of its
+requests.
+
+Tokens are stateless and signed with HMAC-SHA256: every node with the same
+secret accepts them, without a database. They can be issued by a self-service
+application or with the script `tools/repudiator-token`.
+
+The feature is **disabled by default**. It is enabled by
+`RepudiatorTokenSecret`.
+
+### Format
+
+```text
+v1.<kid>.<base64url(json)>.<hex HMAC-SHA256(secret, "token|v1.<kid>.<base64url(json)>")>
+```
+
+- `kid` names the secret (`RepudiatorTokenSecret <kid> <secret>`), so secrets
+  can be rotated: configure the new key and keep the old one until its tokens
+  expired.
+- `base64url` is the URL safe alphabet (`-`, `_`) without padding.
+- The JSON payload:
+
+| Field  | Required | Description                                                                     |
+|--------|----------|---------------------------------------------------------------------------------|
+| `id`   | yes      | Token id for logs and revocation; letters, digits, `.`, `-`, `_`, at most 64     |
+| `exp`  | yes      | Expiry as Unix timestamp                                                        |
+| `nets` | no       | Client networks (CIDR); without it the token is valid from any address           |
+| `damp` | no       | Factor for the reputation, `0` to `1`; default `0.1`                             |
+
+Unknown fields are ignored. Example:
+
+```json
+{"id": "partnerA", "exp": 1767225600, "nets": ["203.0.113.0/24"], "damp": 0.1}
+```
+
+Creating a token with the script (the secret comes from the environment or a
+file, `-S`):
+
+```sh
+REPUDIATOR_TOKEN_SECRET='...' tools/repudiator-token -k k2026a -i partnerA -d 90 -n 203.0.113.0/24
+```
+
+The partner sends it with every request:
+
+```text
+X-Repudiator-Token: v1.k2026a.eyJpZCI6...
+```
+
+### Effect
+
+| Part                                                              | With a valid token                         |
+|-------------------------------------------------------------------|--------------------------------------------|
+| IP, User-Agent, URI, ASN and country reputation                   | × `damp`                                   |
+| Per IP, network and ASN, backend time                             | × `damp`                                   |
+| Status reputation                                                 | × `RepudiatorTokenStatusDamp` (default 1)   |
+| Penalties for abuse (error ratio, connection limit, slow request) | never dampened                             |
+| Connection level checks                                           | unchanged; the token is unknown when a connection is accepted |
+| POW challenge                                                     | none: `429` with `Retry-After` (scan time) |
+
+The warning and block thresholds still apply. The header is removed from the
+request, so it never reaches the backend. The id of a valid token is set as the
+environment variable `REPUDIATOR_TOKEN_ID`, e.g. for the access log
+(`%{REPUDIATOR_TOKEN_ID}e`); a self-service application can count the requests
+of a token there and revoke it when a quota is used up.
+
+| Token                                                               | Handling                                                     |
+|---------------------------------------------------------------------|--------------------------------------------------------------|
+| Malformed, unknown key, wrong signature, client not in `nets`       | Penalty `RepudiatorTokenInvalidReputation`, logged at `notice` |
+| Expired or revoked                                                  | Treated as a request without token, logged at `info`         |
+
+#### `RepudiatorTokenSecret`
+
+Key id and secret (at least 32 characters). Repeatable, at most 16 keys. Global
+only.
+
+```apache
+RepudiatorTokenSecret k2026a "a-long-random-secret-of-at-least-32-characters"
+```
+
+#### `RepudiatorTokenHeader`
+
+Request header that carries the token. Default: `X-Repudiator-Token`. Global
+only.
+
+#### `RepudiatorTokenRevokeFile`
+
+File with the ids of revoked tokens, one per line; empty lines and lines
+starting with `#` are ignored. Each process checks the modification time at
+most every 10 seconds and rereads the file when it changed, without a restart.
+If the file can't be read, the previous list stays in force and an error is
+logged. The file must exist at startup (it may be empty). With several proxy
+servers, the file has to be distributed to all of them. Global only.
+
+```apache
+RepudiatorTokenRevokeFile /etc/httpd/repudiator-revoked.txt
+```
+
+#### `RepudiatorTokenInvalidReputation`
+
+Penalty for a request with an invalid token, added to the reputation of the
+client like the other abuse penalties. Default: `0` (none).
+
+#### `RepudiatorTokenStatusDamp`
+
+Factor for the status reputation of requests with a valid token, `0` to `1`.
+Default: `1.0` (not dampened).
+
 ## Virtual hosts and configuration inheritance
 
 A `<VirtualHost>` inherits the global server configuration and can extend or
@@ -1085,7 +1199,7 @@ override it. The effective configuration of a virtual host is built as follows:
 | `RepudiatorStateTemplateFile`, `RepudiatorPOWTemplateFile` | Inherited unless a template was loaded successfully in the virtual host. |
 | `RepudiatorPOWCookiePassphrase` | The virtual-host value if set, otherwise the global value. |
 | `RepudiatorASNDatabase`, `RepudiatorCountryDatabase` | Global only. Always taken from the global configuration; settings in a virtual host are ignored. |
-| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio`, `RepudiatorPeer*` | Global only. Rejected inside a virtual host (configuration error). |
+| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio`, `RepudiatorPeer*`, `RepudiatorTokenSecret`, `RepudiatorTokenHeader`, `RepudiatorTokenRevokeFile` | Global only. Rejected inside a virtual host (configuration error). |
 | `RepudiatorEarlyReject`, `RepudiatorMaxConnsPerIP`, `RepudiatorConnLimitReputation`, `RepudiatorSlowReputation` | Inherited unless set in the virtual host. Only effective in the server that accepts the connection (global or first virtual host of an address), see [Connection level protection](#connection-level-protection). |
 | `RepudiatorConnExempt` | Additive: global and virtual-host entries all apply. |
 | `RepudiatorErrorRatio`, `RepudiatorErrorReputation`, `RepudiatorPerBackendSecondReputation` | Inherited unless set in the virtual host. The counters are kept per IP across all virtual hosts. |
@@ -1364,6 +1478,11 @@ The peer exchange logs `repudiatord started` at level `notice`, `repudiatord
 (pid ...) exited, restarting it` and `repudiatord not running, reputation is not
 shared with the peers` at level `warning`.
 
+Tokens: `invalid token (<reason>)` is logged at level `notice`; an expired or
+revoked token (`token <id> expired, ignored`), a valid token in the POW range
+(`token <id> in the POW range`) and the reload of the revoke file at level
+`info`.
+
 ## fail2ban integration
 
 The repository can be integrated with fail2ban to ban clients that are
@@ -1413,6 +1532,7 @@ sha256.c
 shm_table.c
 shm_ring.c
 repudiatord.c
+token.c
 pow_template.c
 state_template.c
 ...
@@ -1428,9 +1548,12 @@ A typical repository layout is:
 ├── shm_table.c
 ├── shm_ring.c
 ├── repudiatord.c
+├── token.c
 ├── pow_template.c
 ├── state_template.c
 ├── templates/
+├── tools/
+│   └── repudiator-token
 ├── fail2ban/
 │   └── filter.d/
 │       └── apache-mod_repudiator.conf
@@ -1495,6 +1618,11 @@ checks see the forwarding layer's address instead: list it in
 With the peer exchange, a node trusts the reputation reported by its peers:
 protect `RepudiatorPeerSecret`, allow the UDP port only between the nodes and
 use `RepudiatorPeerWeight` to limit the influence of the peers if needed.
+
+Anyone who knows a `RepudiatorTokenSecret` can issue tokens: keep the secrets
+out of world readable files, bind tokens to the partner's networks where
+possible and keep their lifetime short. A token is sent in clear text unless the
+connection uses TLS.
 
 ## Development
 
