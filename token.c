@@ -48,6 +48,11 @@
 // Slots of the shared table with the limit counters of the tokens, and the seconds an unused entry is kept
 #define TOKEN_TABLE_ENTRIES         4096
 #define TOKEN_TABLE_TTL             3600
+#define TOKEN_MAX_SUSPEND_STATUS    16
+#define DEFAULT_TOKEN_SUSPEND_RATIO 0.5
+#define DEFAULT_TOKEN_SUSPEND_MIN   100
+// Id of the valid token of a request, for the evaluation of the response status
+#define NOTE_TOKEN                  "repudiator-token"
 
 // --------------------------------------------------------------------------------------------------------------------
 // Configuration (global only, reset in pre_config)
@@ -63,6 +68,13 @@ typedef struct {
     int numSecrets;
     const char *header;
     const char *revokeFile;
+    // Automatic suspension: minutes (0 = off), error ratio, minimum responses and the status codes that count
+    long suspendMinutes;
+    double suspendRatio;
+    long suspendMinRequests;
+    int suspendStatus[TOKEN_MAX_SUSPEND_STATUS];
+    int numSuspendStatus;
+    int suspendStatusSet; // RepudiatorTokenSuspendStatus replaced the defaults
 } token_config_t;
 
 static token_config_t repudiator_token;
@@ -70,6 +82,12 @@ static token_config_t repudiator_token;
 static void resetTokenConfig(void) {
     memset(&repudiator_token, 0, sizeof(repudiator_token));
     repudiator_token.header = TOKEN_DEFAULT_HEADER;
+    repudiator_token.suspendRatio = DEFAULT_TOKEN_SUSPEND_RATIO;
+    repudiator_token.suspendMinRequests = DEFAULT_TOKEN_SUSPEND_MIN;
+    repudiator_token.suspendStatus[0] = HTTP_UNAUTHORIZED;
+    repudiator_token.suspendStatus[1] = HTTP_FORBIDDEN;
+    repudiator_token.suspendStatus[2] = HTTP_TOO_MANY_REQUESTS;
+    repudiator_token.numSuspendStatus = 3;
 }
 
 static int tokensEnabled(void) {
@@ -90,8 +108,11 @@ typedef enum {
     TOKEN_VALID,
     TOKEN_INVALID,  // malformed, unknown key, wrong signature or client not in its networks: penalized
     TOKEN_EXPIRED,  // correctly signed, but expired: treated as no token
-    TOKEN_REVOKED   // correctly signed, but revoked: treated as no token
+    TOKEN_REVOKED,  // correctly signed, but revoked: treated as no token
+    TOKEN_SUSPENDED // valid, but suspended for its error ratio: treated as no token
 } token_result_t;
+
+static int tokenSuspended(const char *id);
 
 // --------------------------------------------------------------------------------------------------------------------
 // Revoke list (per process, reread when the file changes)
@@ -496,10 +517,17 @@ static token_result_t checkToken(request_rec *r, const repudiator_config_t *cfg,
     const char *reason;
     const token_result_t result = verifyToken(r->pool, value, addr, stateNow(), t, &reason);
 
-    switch (result) {
+    token_result_t final = result;
+    if (result == TOKEN_VALID && tokenSuspended(t->id)) {
+        final = TOKEN_SUSPENDED;
+        reason = "suspended";
+    }
+
+    switch (final) {
         case TOKEN_VALID:
             *tok = t;
             apr_table_set(r->subprocess_env, TOKEN_ENV_ID, t->id);
+            apr_table_set(r->notes, NOTE_TOKEN, t->id);
             break;
         case TOKEN_INVALID:
             ap_log_rerror(APLOG_MARK, APLOG_NOTICE, 0, r, "%s - invalid token (%s)", getClientIp(r), reason);
@@ -513,7 +541,7 @@ static token_result_t checkToken(request_rec *r, const repudiator_config_t *cfg,
             break;
     }
 
-    return result;
+    return final;
 }
 
 // Only removes the token header, for requests the module doesn't evaluate
@@ -533,6 +561,11 @@ typedef struct {
     double tokens;       // fill level of the bucket
     apr_time_t refilled; // last refill of the bucket
     uint32_t active;     // requests in progress
+    // Responses within the current window and those with a status of RepudiatorTokenSuspendStatus
+    time_t windowStart;
+    uint32_t responses;
+    uint32_t failed;
+    time_t suspendedUntil;
 } token_node_t;
 
 static size_t tokenTableCapacity(void) {
@@ -645,6 +678,98 @@ static long checkTokenLimits(request_rec *r, const token_t *tok, const char **wh
 }
 
 // --------------------------------------------------------------------------------------------------------------------
+// Automatic suspension
+// --------------------------------------------------------------------------------------------------------------------
+
+static int suspendStatusCounts(const int status) {
+    for (int i = 0; i < repudiator_token.numSuspendStatus; ++i) {
+        if (repudiator_token.suspendStatus[i] == status) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Is the token suspended on this node?
+static int tokenSuspended(const char *id) {
+    if (repudiator_token.suspendMinutes <= 0) {
+        return 0;
+    }
+
+    const shm_table_t *t = &repudiator_state.tokens;
+    if (t->hdr == NULL || shmTableLock(t) != APR_SUCCESS) {
+        return 0;
+    }
+
+    const time_t now = stateNow();
+    const token_node_t *node = shmTableFind(t, hashTokenKey(id), id, matchToken, now);
+    const int suspended = node != NULL && node->suspendedUntil > now;
+
+    shmTableUnlock(t);
+
+    return suspended;
+}
+
+// Counts the response of a request with a valid token; suspends the token when the share of responses with a status
+// of RepudiatorTokenSuspendStatus within the scan window exceeds the ratio. 5xx responses don't count during a backend
+// outage.
+static void recordTokenResponse(const request_rec *r, const char *id, const int status, const int outage,
+                                const time_t scanTime) {
+    if (repudiator_token.suspendMinutes <= 0) {
+        return;
+    }
+
+    const shm_table_t *t = &repudiator_state.tokens;
+    if (t->hdr == NULL || shmTableLock(t) != APR_SUCCESS) {
+        return;
+    }
+
+    const time_t now = stateNow();
+    int created;
+    token_node_t *node = shmTableUpsert(t, hashTokenKey(id), id, matchToken, now, &created);
+    if (created) {
+        apr_cpystrn(node->id, id, sizeof(node->id));
+        node->refilled = apr_time_now();
+        node->tokens = 1e9; // a full bucket: capped to the burst of the token by the next request
+    }
+
+    if (now - node->windowStart >= scanTime) {
+        node->windowStart = now;
+        node->responses = 0;
+        node->failed = 0;
+    }
+
+    node->responses++;
+    if (suspendStatusCounts(status) && !(outage && status >= 500)) {
+        node->failed++;
+    }
+
+    int suspended = 0;
+    uint32_t failed = 0;
+    uint32_t responses = 0;
+    if (node->suspendedUntil <= now && node->responses >= (uint32_t) repudiator_token.suspendMinRequests
+        && (double) node->failed > repudiator_token.suspendRatio * (double) node->responses) {
+        node->suspendedUntil = now + repudiator_token.suspendMinutes * 60;
+        failed = node->failed;
+        responses = node->responses;
+        node->windowStart = now;
+        node->responses = 0;
+        node->failed = 0;
+        suspended = 1;
+    }
+
+    node->e.lastSeen = now;
+    node->e.expires = now + TOKEN_TABLE_TTL > node->suspendedUntil ? now + TOKEN_TABLE_TTL : node->suspendedUntil;
+
+    shmTableUnlock(t);
+
+    if (suspended) {
+        ap_log_rerror(APLOG_MARK, APLOG_NOTICE, 0, r, "token %s suspended for %ld minutes (%lu/%lu responses failed)",
+                      id, repudiator_token.suspendMinutes, (unsigned long) failed, (unsigned long) responses);
+    }
+}
+
+// --------------------------------------------------------------------------------------------------------------------
 // Directives
 // --------------------------------------------------------------------------------------------------------------------
 
@@ -693,6 +818,72 @@ static const char *setTokenRevokeFile(cmd_parms *cmd, __attribute__((unused)) vo
     if (repudiator_token.revokeFile == NULL) {
         return apr_psprintf(cmd->pool, "RepudiatorTokenRevokeFile: invalid path '%s'", value);
     }
+    return NULL;
+}
+
+static const char *setTokenSuspend(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *minutes,
+                                   const char *ratio, const char *minRequests) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+
+    char *endptr;
+    errno = 0;
+    const long m = strtol(minutes, &endptr, 10);
+    if (errno || *endptr != '\0' || m < 0 || m > 525600) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenSuspend: invalid minutes '%s'", minutes);
+    }
+    repudiator_token.suspendMinutes = m;
+
+    if (ratio != NULL) {
+        errno = 0;
+        const double r = strtod(ratio, &endptr);
+        if (errno || *endptr != '\0' || !(r > 0.0 && r <= 1.0)) {
+            return apr_psprintf(cmd->pool, "RepudiatorTokenSuspend: invalid ratio '%s', expected more than 0 up to 1",
+                                ratio);
+        }
+        repudiator_token.suspendRatio = r;
+    }
+
+    if (minRequests != NULL) {
+        errno = 0;
+        const long n = strtol(minRequests, &endptr, 10);
+        if (errno || *endptr != '\0' || n < 1 || n > 1000000) {
+            return apr_psprintf(cmd->pool, "RepudiatorTokenSuspend: invalid minimum responses '%s'", minRequests);
+        }
+        repudiator_token.suspendMinRequests = n;
+    }
+
+    return NULL;
+}
+
+static const char *setTokenSuspendStatus(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+
+    // The first configured code replaces the defaults
+    if (!repudiator_token.suspendStatusSet) {
+        repudiator_token.suspendStatusSet = 1;
+        repudiator_token.numSuspendStatus = 0;
+    }
+
+    char *endptr;
+    errno = 0;
+    const long status = strtol(value, &endptr, 10);
+    if (errno || *endptr != '\0' || status < 100 || status > 599) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenSuspendStatus: invalid status code '%s'", value);
+    }
+    if (repudiator_token.numSuspendStatus >= TOKEN_MAX_SUSPEND_STATUS) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenSuspendStatus: at most %d status codes",
+                            TOKEN_MAX_SUSPEND_STATUS);
+    }
+    if (!suspendStatusCounts((int) status)) {
+        repudiator_token.suspendStatus[repudiator_token.numSuspendStatus++] = (int) status;
+    }
+
     return NULL;
 }
 
