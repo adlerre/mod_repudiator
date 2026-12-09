@@ -1086,7 +1086,8 @@ requests.
 
 Tokens are stateless and signed with HMAC-SHA256: every node with the same
 secret accepts them, without a database. They can be issued by a self-service
-application or with the script `tools/repudiator-token`.
+application or with the script `tools/repudiator-token` (installed by the RPM
+as `/usr/sbin/repudiator-token`; it needs `openssl`).
 
 The feature is **disabled by default**. It is enabled by
 `RepudiatorTokenSecret`.
