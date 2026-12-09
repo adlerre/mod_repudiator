@@ -684,9 +684,14 @@ The generated data includes:
   "perIp": 0.00,
   "perNet": 0.00,
   "perASN": 0.00,
-  "perBackend": 0.00
+  "perBackend": 0.00,
+  "peer": 0.00
 }
 ```
+
+The values are the parts as they entered the reputation, so with a token they
+are dampened. `peer` is the reputation reported by the peers if it decided
+over the own one, otherwise `0`.
 
 The repository is expected to contain example templates in a `templates/`
 directory.
@@ -1734,7 +1739,9 @@ When changing reputation rules, test at least:
   (`Mutex ... repudiator-shm`).
 - **State template JSON has new fields `abuse` and `perBackend`**: the
   penalties of the connection level checks and of the error ratio, and the
-  backend time penalty. They are `0` unless these checks are enabled.
+  backend time penalty. They are `0` unless these checks are enabled. The
+  field `peer` holds the reputation reported by the peers when it decided over
+  the own one. The bundled template shows all three as reasons.
 - **The status reputation is evaluated once the request is complete.** It uses
   the final status after internal redirects and error documents, and is counted
   exactly once per request.

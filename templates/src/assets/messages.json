@@ -14,9 +14,17 @@
     },
     "reason": {
       "headline": "Begründung",
+      "abuse": {
+        "headline": "Missbrauch",
+        "description": "Ihre Anfragen haben zu viele Fehler verursacht oder die erlaubten Verbindungen bzw. Laufzeiten überschritten."
+      },
       "asn": {
         "headline": "ASN Block",
         "description": "Zu viele Anfragen aus ihrem ASN Block innerhalb eines bestimmten Zeitraums."
+      },
+      "backend": {
+        "headline": "Serverlast",
+        "description": "Ihre Anfragen haben innerhalb eines bestimmten Zeitraums zu viel Last auf unseren Servern verursacht."
       },
       "country": {
         "headline": "Zugangspunkt",
@@ -29,6 +37,10 @@
       "net": {
         "headline": "Netzwerk Block",
         "description": "Zu viele Anfragen aus ihrem Netzwerk Block innerhalb eines bestimmten Zeitraums."
+      },
+      "peer": {
+        "headline": "Andere Server",
+        "description": "Ihre Anfragen wurden von einem anderen unserer Server als unerwünscht eingestuft."
       },
       "status": {
         "headline": "HTTP Status Code",
@@ -59,9 +71,17 @@
     },
     "reason": {
       "headline": "Reasons",
+      "abuse": {
+        "headline": "Abuse",
+        "description": "Your requests caused too many errors or exceeded the allowed connections or durations."
+      },
       "asn": {
         "headline": "ASN block",
         "description": "Too many requests from their ASN block within a specific time period."
+      },
+      "backend": {
+        "headline": "Server load",
+        "description": "Your requests caused too much load on our servers within a specific time period."
       },
       "country": {
         "headline": "Access point",
@@ -74,6 +94,10 @@
       "net": {
         "headline": "Network block",
         "description": "Too many requests from your network block within a specific time period."
+      },
+      "peer": {
+        "headline": "Other servers",
+        "description": "Your requests were rated as unwanted by another one of our servers."
       },
       "status": {
         "headline": "HTTP status code",
