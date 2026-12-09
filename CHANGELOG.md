@@ -1,3 +1,24 @@
+# [1.26.0](https://github.com/adlerre/mod_repudiator/compare/v1.25.1...v1.26.0) (2026-12-09)
+
+
+### Bug Fixes
+
+* follow the threshold direction in the POW range ([51fc992](https://github.com/adlerre/mod_repudiator/commit/51fc99264f0c948d06156f4fa7ee27de519e511f))
+* show the abuse, backend and peer reputation on the state page ([b6dff30](https://github.com/adlerre/mod_repudiator/commit/b6dff30710fe96efbc9833f3ecc2d79514608bbd))
+
+
+### Features
+
+* add connection level protection ([91a7472](https://github.com/adlerre/mod_repudiator/commit/91a7472acb6b3dda96757cb78fbe36f646e00935))
+* dampen the reputation of external services with signed tokens ([8b73f14](https://github.com/adlerre/mod_repudiator/commit/8b73f14282702fc2e535a79b1610153d9cec4f1c))
+* limit the rate and concurrency per token ([547a2f3](https://github.com/adlerre/mod_repudiator/commit/547a2f34b6622fc5acfd2d3e7d17a3273ea1307f))
+* penalize a high error ratio per IP ([f9a341e](https://github.com/adlerre/mod_repudiator/commit/f9a341e96fae8099ac17d6b14c762416e8da83d9))
+* penalize the backend time used per IP ([ed282ff](https://github.com/adlerre/mod_repudiator/commit/ed282ffc108e22eeef991608cfa657b5b973bfd0))
+* share runtime state between child processes ([05dd97b](https://github.com/adlerre/mod_repudiator/commit/05dd97bc98b314a1ecb7674b7a219b7ccba4d246))
+* share the reputation with peer proxy servers ([1a02efe](https://github.com/adlerre/mod_repudiator/commit/1a02efe9ad5ecaea27c1479f09330e1ed827abb2))
+* suspend 5xx penalties during a backend outage ([2882c09](https://github.com/adlerre/mod_repudiator/commit/2882c096210c90d3ed7957ab09e2a9a333d609a3))
+* suspend tokens with a high share of abusive responses ([47e9442](https://github.com/adlerre/mod_repudiator/commit/47e9442489b50d3030ab95568ca4c65a6d5f1b07))
+
 ## [1.25.1](https://github.com/adlerre/mod_repudiator/compare/v1.25.0...v1.25.1) (2026-11-30)
 
 
