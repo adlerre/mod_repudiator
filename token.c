@@ -1,0 +1,573 @@
+/*
+* This program is free software; you can use it, redistribute it
+ * and / or modify it under the terms of the GNU General Public License
+ * (GPL) as published by the Free Software Foundation; either version 3
+ * of the License or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program, in a file called gpl.txt or license.txt.
+ * If not, write to the Free Software Foundation Inc.,
+ * 59 Temple Place - Suite 330, Boston, MA  02111-1307 USA
+ */
+
+// Tokens for external services (partners). A partner sends its token in a request header; a valid token dampens the
+// content and frequency based reputation of the request, so the partner's traffic is not blocked as quickly.
+//
+// Format (stateless, every node with the same secret accepts the token):
+//
+//   v1.<kid>.<base64url(json)>.<hex HMAC-SHA256(secret of kid, "token|v1.<kid>.<base64url(json)>")>
+//
+//   json: {"id": "partnerA", "exp": 1767225600, "nets": ["203.0.113.0/24"], "damp": 0.1}
+//
+// "id" and "exp" are required, "nets" (the client IP must be in one of them) and "damp" are optional. Tokens are
+// revoked by listing their id in RepudiatorTokenRevokeFile, which is reread when it changes.
+//
+// Included by mod_repudiator.c; uses its types and functions.
+
+#include "apr_lib.h"
+
+#define TOKEN_VERSION               "v1"
+#define TOKEN_MAX_SECRETS           16
+#define TOKEN_MIN_SECRET            32
+#define TOKEN_MAX_KID               32
+#define TOKEN_MAX_ID                64
+#define TOKEN_MAX_LENGTH            4096
+#define TOKEN_MAX_NETS              32
+#define TOKEN_DEFAULT_DAMP          0.1
+#define TOKEN_DEFAULT_HEADER        "X-Repudiator-Token"
+#define TOKEN_ENV_ID                "REPUDIATOR_TOKEN_ID"
+// Seconds between two checks of the modification time of the revoke file (per process)
+#define TOKEN_REVOKE_CHECK_INTERVAL 10
+
+// --------------------------------------------------------------------------------------------------------------------
+// Configuration (global only, reset in pre_config)
+// --------------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    const char *kid;
+    const char *secret;
+} token_secret_t;
+
+typedef struct {
+    token_secret_t secrets[TOKEN_MAX_SECRETS];
+    int numSecrets;
+    const char *header;
+    const char *revokeFile;
+} token_config_t;
+
+static token_config_t repudiator_token;
+
+static void resetTokenConfig(void) {
+    memset(&repudiator_token, 0, sizeof(repudiator_token));
+    repudiator_token.header = TOKEN_DEFAULT_HEADER;
+}
+
+static int tokensEnabled(void) {
+    return repudiator_token.numSecrets > 0;
+}
+
+// A verified token, kept in the request config for the later phases of the request
+typedef struct {
+    const char *id;
+    double damp;
+} token_t;
+
+typedef enum {
+    TOKEN_NONE,     // no token header
+    TOKEN_VALID,
+    TOKEN_INVALID,  // malformed, unknown key, wrong signature or client not in its networks: penalized
+    TOKEN_EXPIRED,  // correctly signed, but expired: treated as no token
+    TOKEN_REVOKED   // correctly signed, but revoked: treated as no token
+} token_result_t;
+
+// --------------------------------------------------------------------------------------------------------------------
+// Revoke list (per process, reread when the file changes)
+// --------------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    apr_pool_t *parent;
+    apr_pool_t *pool; // holds ids; replaced on every reload
+    apr_hash_t *ids;
+    apr_time_t mtime;
+    apr_off_t size;
+    time_t checked;
+    int failed; // the last reload failed (logged once)
+#if APR_HAS_THREADS
+    apr_thread_mutex_t *mutex;
+#endif
+} revoke_list_t;
+
+static revoke_list_t repudiator_revoked;
+
+// Reads the revoke file into a new pool; on success the previous list is replaced. Returns APR_SUCCESS or the error.
+static apr_status_t loadRevokeFile(revoke_list_t *list, const apr_finfo_t *finfo) {
+    apr_pool_t *pool;
+    apr_status_t rv = apr_pool_create(&pool, list->parent);
+    if (rv != APR_SUCCESS) {
+        return rv;
+    }
+
+    apr_file_t *f;
+    rv = apr_file_open(&f, repudiator_token.revokeFile, APR_FOPEN_READ | APR_FOPEN_BUFFERED, APR_OS_DEFAULT, pool);
+    if (rv != APR_SUCCESS) {
+        apr_pool_destroy(pool);
+        return rv;
+    }
+
+    apr_hash_t *ids = apr_hash_make(pool);
+    char line[256];
+    while ((rv = apr_file_gets(line, sizeof(line), f)) == APR_SUCCESS) {
+        // One id per line; blank lines and comments starting with '#' are ignored
+        char *start = line;
+        while (apr_isspace(*start)) {
+            ++start;
+        }
+        if (*start == '\0' || *start == '#') {
+            continue;
+        }
+        char *end = start + strlen(start);
+        while (end > start && apr_isspace(end[-1])) {
+            --end;
+        }
+        *end = '\0';
+        const char *id = apr_pstrdup(pool, start);
+        apr_hash_set(ids, id, APR_HASH_KEY_STRING, id);
+    }
+    apr_file_close(f);
+
+    if (rv != APR_EOF) {
+        apr_pool_destroy(pool);
+        return rv;
+    }
+
+    if (list->pool != NULL) {
+        apr_pool_destroy(list->pool);
+    }
+    list->pool = pool;
+    list->ids = ids;
+    list->mtime = finfo->mtime;
+    list->size = finfo->size;
+
+    return APR_SUCCESS;
+}
+
+// Rereads the revoke file if it changed; at most every TOKEN_REVOKE_CHECK_INTERVAL seconds. Caller holds the mutex.
+static void refreshRevokeList(revoke_list_t *list, const time_t now) {
+    if (list->ids != NULL && now - list->checked < TOKEN_REVOKE_CHECK_INTERVAL) {
+        return;
+    }
+    list->checked = now;
+
+    apr_finfo_t finfo;
+    apr_status_t rv = apr_stat(&finfo, repudiator_token.revokeFile, APR_FINFO_MTIME | APR_FINFO_SIZE, list->parent);
+    if (rv == APR_SUCCESS) {
+        if (list->ids != NULL && finfo.mtime == list->mtime && finfo.size == list->size) {
+            return;
+        }
+        rv = loadRevokeFile(list, &finfo);
+    }
+
+    // On an error the previous list stays in force: a missing file must not make revoked tokens valid again
+    if (rv != APR_SUCCESS) {
+        if (!list->failed) {
+            list->failed = 1;
+            ap_log_error(APLOG_MARK, APLOG_ERR, rv, ap_server_conf,
+                         "Couldn't read RepudiatorTokenRevokeFile %s, keeping the previous list",
+                         repudiator_token.revokeFile);
+        }
+        return;
+    }
+
+    if (list->failed) {
+        list->failed = 0;
+    }
+    ap_log_error(APLOG_MARK, APLOG_INFO, 0, ap_server_conf, "Loaded %u revoked token ids from %s",
+                 apr_hash_count(list->ids), repudiator_token.revokeFile);
+}
+
+static int tokenRevoked(const char *id) {
+    if (repudiator_token.revokeFile == NULL) {
+        return 0;
+    }
+
+    revoke_list_t *list = &repudiator_revoked;
+#if APR_HAS_THREADS
+    if (list->mutex != NULL) {
+        apr_thread_mutex_lock(list->mutex);
+    }
+#endif
+
+    refreshRevokeList(list, stateNow());
+    const int revoked = list->ids != NULL && apr_hash_get(list->ids, id, APR_HASH_KEY_STRING) != NULL;
+
+#if APR_HAS_THREADS
+    if (list->mutex != NULL) {
+        apr_thread_mutex_unlock(list->mutex);
+    }
+#endif
+
+    return revoked;
+}
+
+// Validates the token configuration; the revoke file must exist at startup. Returns OK or an HTTP error that aborts
+// the startup.
+static int initTokens(server_rec *s) {
+    if (!tokensEnabled()) {
+        return OK;
+    }
+
+    if (repudiator_token.revokeFile != NULL) {
+        apr_pool_t *p;
+        apr_pool_create(&p, NULL);
+        apr_finfo_t finfo;
+        const apr_status_t rv = apr_stat(&finfo, repudiator_token.revokeFile, APR_FINFO_TYPE, p);
+        apr_pool_destroy(p);
+        if (rv != APR_SUCCESS) {
+            ap_log_error(APLOG_MARK, APLOG_EMERG, rv, s,
+                         "RepudiatorTokenRevokeFile %s not found (create an empty file if no token is revoked)",
+                         repudiator_token.revokeFile);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+    }
+
+    return OK;
+}
+
+static void childInitTokens(apr_pool_t *p) {
+    memset(&repudiator_revoked, 0, sizeof(repudiator_revoked));
+    repudiator_revoked.parent = p;
+#if APR_HAS_THREADS
+    if (repudiator_token.revokeFile != NULL
+        && apr_thread_mutex_create(&repudiator_revoked.mutex, APR_THREAD_MUTEX_DEFAULT, p) != APR_SUCCESS) {
+        repudiator_revoked.mutex = NULL;
+    }
+#endif
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// Verification
+// --------------------------------------------------------------------------------------------------------------------
+
+static const char *tokenSecret(const char *kid) {
+    for (int i = 0; i < repudiator_token.numSecrets; ++i) {
+        if (strcmp(repudiator_token.secrets[i].kid, kid) == 0) {
+            return repudiator_token.secrets[i].secret;
+        }
+    }
+    return NULL;
+}
+
+// Decodes base64url (without padding) into a NUL terminated string; NULL if invalid
+static char *decodeBase64Url(apr_pool_t *p, const char *in) {
+    const size_t len = strlen(in);
+    char *std = apr_palloc(p, len + 4);
+    for (size_t i = 0; i < len; ++i) {
+        const char c = in[i];
+        if (c == '-') {
+            std[i] = '+';
+        } else if (c == '_') {
+            std[i] = '/';
+        } else if (apr_isalnum(c)) {
+            std[i] = c;
+        } else {
+            return NULL;
+        }
+    }
+    size_t n = len;
+    while (n % 4 != 0) {
+        std[n++] = '=';
+    }
+    std[n] = '\0';
+
+    char *out = apr_palloc(p, apr_base64_decode_len(std) + 1);
+    const int outLen = apr_base64_decode_binary((unsigned char *) out, std);
+    if (outLen <= 0) {
+        return NULL;
+    }
+    out[outLen] = '\0';
+    return out;
+}
+
+static int validTokenChars(const char *s, const size_t max) {
+    const size_t len = strlen(s);
+    if (len == 0 || len > max) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        if (!apr_isalnum(s[i]) && s[i] != '-' && s[i] != '_' && s[i] != '.') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Parses "addr[/prefix]" into node; returns 0 on success
+static int parseTokenNet(const char *value, ip_node_t *node) {
+    char addr[INET6_ADDRSTRLEN + 1];
+    const char *slash = strchr(value, '/');
+    const size_t addrLen = slash != NULL ? (size_t) (slash - value) : strlen(value);
+    if (addrLen == 0 || addrLen >= sizeof(addr)) {
+        return -1;
+    }
+    memcpy(addr, value, addrLen);
+    addr[addrLen] = '\0';
+
+    if (convertAddress(addr, node) != 0) {
+        return -1;
+    }
+
+    const long max = node->family == AF_INET ? 32 : 128;
+    long prefix = max;
+    if (slash != NULL) {
+        char *endptr;
+        errno = 0;
+        prefix = strtol(slash + 1, &endptr, 10);
+        if (errno || endptr == slash + 1 || *endptr != '\0' || prefix < 0 || prefix > max) {
+            return -1;
+        }
+    }
+
+    if (node->family == AF_INET) {
+        node->mask.v4.s_addr = prefix2mask((int) prefix);
+    } else {
+        ipv6PrefixToMask((unsigned) prefix, &node->mask.v6);
+    }
+
+    return 0;
+}
+
+// Is addr in one of the networks of the token (an array of CIDR strings)? Invalid entries never match.
+static int tokenNetsMatch(const JsonValue *nets, const ip_node_t *addr) {
+    for (size_t i = 0; i < nets->arrayValue.count && i < TOKEN_MAX_NETS; ++i) {
+        const JsonValue *net = nets->arrayValue.items[i];
+        ip_node_t node;
+        if (net->type == TYPE_STRING && parseTokenNet(net->stringValue, &node) == 0 && ipMatches(&node, addr)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void hexEncode(const unsigned char *in, const size_t len, char *out) {
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; ++i) {
+        out[i * 2] = digits[in[i] >> 4];
+        out[i * 2 + 1] = digits[in[i] & 0x0f];
+    }
+    out[len * 2] = '\0';
+}
+
+// Verifies value for the client addr. On TOKEN_VALID, *out holds the token; *reason names the failed check otherwise.
+static token_result_t verifyToken(apr_pool_t *p, const char *value, const ip_node_t *addr, const time_t now,
+                                  token_t *out, const char **reason) {
+    *reason = NULL;
+
+    if (strlen(value) > TOKEN_MAX_LENGTH) {
+        *reason = "too long";
+        return TOKEN_INVALID;
+    }
+
+    // v1 . kid . payload . signature
+    char *copy = apr_pstrdup(p, value);
+    char *sig = strrchr(copy, '.');
+    if (sig == NULL) {
+        *reason = "malformed";
+        return TOKEN_INVALID;
+    }
+    *sig++ = '\0';
+    const char *signedPart = apr_pstrdup(p, copy);
+
+    char *last;
+    const char *version = apr_strtok(copy, ".", &last);
+    const char *kid = apr_strtok(NULL, ".", &last);
+    const char *payload = apr_strtok(NULL, ".", &last);
+    if (version == NULL || kid == NULL || payload == NULL || apr_strtok(NULL, ".", &last) != NULL
+        || strcmp(version, TOKEN_VERSION) != 0 || strlen(sig) != SHA256_HEX_SIZE - 1) {
+        *reason = "malformed";
+        return TOKEN_INVALID;
+    }
+
+    const char *secret = tokenSecret(kid);
+    if (secret == NULL) {
+        *reason = "unknown key";
+        return TOKEN_INVALID;
+    }
+
+    const char *msg = apr_pstrcat(p, "token|", signedPart, NULL);
+    unsigned char mac[32];
+    char hex[SHA256_HEX_SIZE];
+    hmacSha256((const unsigned char *) secret, strlen(secret), (const unsigned char *) msg, strlen(msg), mac);
+    hexEncode(mac, sizeof(mac), hex);
+    if (!constTimeEquals(hex, sig, SHA256_HEX_SIZE - 1)) {
+        *reason = "wrong signature";
+        return TOKEN_INVALID;
+    }
+
+    const char *json = decodeBase64Url(p, payload);
+    if (json == NULL) {
+        *reason = "malformed payload";
+        return TOKEN_INVALID;
+    }
+
+    token_result_t result = TOKEN_INVALID;
+    const char *cursor = json;
+    JsonValue *tjson = readValue(&cursor);
+    if (tjson == NULL || tjson->type != TYPE_OBJECT) {
+        *reason = "malformed payload";
+        freeJsonValue(tjson);
+        return TOKEN_INVALID;
+    }
+
+    const JsonValue *id = getValue(tjson, "id");
+    const JsonValue *exp = getValue(tjson, "exp");
+    const JsonValue *nets = getValue(tjson, "nets");
+    const JsonValue *damp = getValue(tjson, "damp");
+
+    if (id == NULL || id->type != TYPE_STRING || !validTokenChars(id->stringValue, TOKEN_MAX_ID)
+        || exp == NULL || exp->type != TYPE_NUMBER
+        || (nets != NULL && nets->type != TYPE_ARRAY)
+        || (damp != NULL && (damp->type != TYPE_NUMBER || !(damp->numberValue >= 0.0 && damp->numberValue <= 1.0)))) {
+        *reason = "malformed payload";
+    } else {
+        out->id = apr_pstrdup(p, id->stringValue);
+        out->damp = damp != NULL ? damp->numberValue : TOKEN_DEFAULT_DAMP;
+
+        if (nets != NULL && !tokenNetsMatch(nets, addr)) {
+            *reason = "client not in the networks of the token";
+        } else if (exp->numberValue <= (double) now) {
+            *reason = "expired";
+            result = TOKEN_EXPIRED;
+        } else if (tokenRevoked(out->id)) {
+            *reason = "revoked";
+            result = TOKEN_REVOKED;
+        } else {
+            result = TOKEN_VALID;
+        }
+    }
+
+    freeJsonValue(tjson);
+
+    return result;
+}
+
+// Reads and removes the token header (it must never reach the backend) and verifies it. Called for the initial request
+// only; *tok is set for a valid token. For an invalid one the client is penalized with RepudiatorTokenInvalidReputation.
+static token_result_t checkToken(request_rec *r, const repudiator_config_t *cfg, const ip_node_t *addr,
+                                 token_t **tok) {
+    *tok = NULL;
+
+    const char *value = apr_table_get(r->headers_in, repudiator_token.header);
+    if (value == NULL) {
+        return TOKEN_NONE;
+    }
+    value = apr_pstrdup(r->pool, value);
+    apr_table_unset(r->headers_in, repudiator_token.header);
+
+    token_t *t = apr_pcalloc(r->pool, sizeof(token_t));
+    const char *reason;
+    const token_result_t result = verifyToken(r->pool, value, addr, stateNow(), t, &reason);
+
+    switch (result) {
+        case TOKEN_VALID:
+            *tok = t;
+            apr_table_set(r->subprocess_env, TOKEN_ENV_ID, t->id);
+            break;
+        case TOKEN_INVALID:
+            ap_log_rerror(APLOG_MARK, APLOG_NOTICE, 0, r, "%s - invalid token (%s)", getClientIp(r), reason);
+            if (cfg->tokenInvalidReputation != 0.0) {
+                addAbuseReputation(addr, cfg->tokenInvalidReputation, stateNow(), cfg->scanTime);
+                markDirty(addr);
+            }
+            break;
+        default:
+            ap_log_rerror(APLOG_MARK, APLOG_INFO, 0, r, "%s - token %s %s, ignored", getClientIp(r), t->id, reason);
+            break;
+    }
+
+    return result;
+}
+
+// Only removes the token header, for requests the module doesn't evaluate
+static void stripToken(request_rec *r) {
+    if (tokensEnabled()) {
+        apr_table_unset(r->headers_in, repudiator_token.header);
+    }
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// Directives
+// --------------------------------------------------------------------------------------------------------------------
+
+static const char *setTokenSecret(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *kid,
+                                  const char *secret) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+
+    if (!validTokenChars(kid, TOKEN_MAX_KID) || strchr(kid, '.') != NULL) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenSecret: invalid key id '%s' (letters, digits, '-' and '_', "
+                            "at most %d characters)", kid, TOKEN_MAX_KID);
+    }
+    if (strlen(secret) < TOKEN_MIN_SECRET) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenSecret: the secret of '%s' needs at least %d characters", kid,
+                            TOKEN_MIN_SECRET);
+    }
+    if (tokenSecret(kid) != NULL) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenSecret: key id '%s' configured twice", kid);
+    }
+    if (repudiator_token.numSecrets >= TOKEN_MAX_SECRETS) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenSecret: at most %d keys", TOKEN_MAX_SECRETS);
+    }
+
+    repudiator_token.secrets[repudiator_token.numSecrets++] = (token_secret_t){.kid = kid, .secret = secret};
+
+    return NULL;
+}
+
+static const char *setTokenHeader(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+    repudiator_token.header = value;
+    return NULL;
+}
+
+static const char *setTokenRevokeFile(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+    repudiator_token.revokeFile = ap_server_root_relative(cmd->pool, value);
+    if (repudiator_token.revokeFile == NULL) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenRevokeFile: invalid path '%s'", value);
+    }
+    return NULL;
+}
+
+static const char *setTokenInvalidReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig,
+                                             const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    return setPenalty(cmd, value, &cfg->tokenInvalidReputation, REP_SET_TOKEN_INVALID_REPUTATION);
+}
+
+static const char *setTokenStatusDamp(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+
+    char *endptr;
+    errno = 0;
+    const double d = strtod(value, &endptr);
+    if (errno || *endptr != '\0' || !(d >= 0.0 && d <= 1.0)) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenStatusDamp: invalid value '%s', expected 0 to 1", value);
+    }
+    cfg->tokenStatusDamp = d;
+    cfg->set |= REP_SET_TOKEN_STATUS_DAMP;
+
+    return NULL;
+}

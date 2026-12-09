@@ -186,6 +186,8 @@ enum {
     REP_SET_ERROR_RATIO = 1u << 19,
     REP_SET_ERROR_REPUTATION = 1u << 20,
     REP_SET_PER_BACKEND_SECOND_REPUTATION = 1u << 21,
+    REP_SET_TOKEN_INVALID_REPUTATION = 1u << 22,
+    REP_SET_TOKEN_STATUS_DAMP = 1u << 23,
 };
 
 typedef struct {
@@ -399,6 +401,10 @@ typedef struct {
 
     // Penalty per second the backends took to answer the proxied requests of an IP within the scan window
     double perBackendSecondReputation;
+
+    // Tokens: penalty for an invalid token, factor for the status reputation of requests with a valid token
+    double tokenInvalidReputation;
+    double tokenStatusDamp;
 } repudiator_config_t;
 
 // Timing of a proxied request, kept in its request_config: from the end of the fixups (the handler starts) to the
@@ -575,6 +581,8 @@ static int initPeers(apr_pool_t *pconf, server_rec *s);
 static void childInitPeers(void);
 
 static const char *peerStatsJson(apr_pool_t *p);
+
+static const char *setPenalty(cmd_parms *cmd, const char *value, double *field, unsigned int flag);
 
 static int addRequestResult(const repudiator_config_t *cfg, const ip_node_t *ip, double statusReputation, int status,
                             int countError, double backendSeconds, req_node_t *out);
@@ -2042,11 +2050,17 @@ double calcReputation(const repudiator_config_t *cfg, const req_node_t *reqNode,
     }
 }
 
+#include "token.c"
+
 static int accessChecker(request_rec *r) {
     repudiator_config_t *cfg = (repudiator_config_t *) ap_get_module_config(
         r->server->module_config, &repudiator_module);
 
     int ret = OK;
+
+    if (r->prev == NULL && r->main == NULL && cfg->enabled <= 0) {
+        stripToken(r);
+    }
 
     if (cfg->enabled > 0 && r->prev == NULL && r->main == NULL) {
         incNumRequests();
@@ -2055,9 +2069,18 @@ static int accessChecker(request_rec *r) {
 
         ip_node_t addr;
         if (convertAddress(getClientIp(r), &addr) != 0) {
+            stripToken(r);
             ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't parse ip address");
             return OK;
         }
+
+        // A valid token dampens the content and frequency based reputation; abuse penalties are never dampened
+        token_t *tok = NULL;
+        if (tokensEnabled()) {
+            checkToken(r, cfg, &addr, &tok);
+        }
+        const double damp = tok != NULL ? tok->damp : 1.0;
+        const double statusDamp = tok != NULL ? cfg->tokenStatusDamp : 1.0;
 
         const uint32_t asn = lookupIPInfo(cfg->mmdbASN, &addr);
         const char *countryCode = lookupCountryInfo(r->pool, cfg->mmdbCountry, &addr);
@@ -2080,12 +2103,20 @@ static int accessChecker(request_rec *r) {
         double perASNRep = calcReputation(cfg, req, 3);
         double perBackendRep = calcReputation(cfg, req, 4);
 
-        req->ownReputation = basicRep + perIPRep + perNetRep + perASNRep + perBackendRep + req->statusReputation +
-                             req->abuseReputation;
+        req->ownReputation = damp * (basicRep + perIPRep + perNetRep + perASNRep + perBackendRep) +
+                             statusDamp * req->statusReputation + req->abuseReputation;
         req->reputation = peerReputation(cfg, &addr, req->ownReputation, 0);
         storeRequestReputation(&addr, req->reputation, req->ownReputation, 0);
 
         int repState = reputationState(cfg, req->reputation);
+
+        // A partner's service can't solve the POW challenge: it gets 429 until its reputation recovered
+        if (tok != NULL && inPOWRange(cfg, req->reputation)) {
+            ap_log_rerror(APLOG_MARK, APLOG_INFO, 0, r, "%s - token %s in the POW range (%4.2f), 429",
+                          getClientIp(r), tok->id, req->reputation);
+            apr_table_setn(r->err_headers_out, "Retry-After", apr_psprintf(r->pool, "%ld", cfg->scanTime));
+            return HTTP_TOO_MANY_REQUESTS;
+        }
 
         if (inPOWRange(cfg, req->reputation)) {
             if (powCookieHandler(r) != OK) {
@@ -2112,8 +2143,8 @@ static int accessChecker(request_rec *r) {
             perASNRep = calcReputation(cfg, req, 3);
             perBackendRep = calcReputation(cfg, req, 4);
 
-            req->ownReputation = basicRep + perIPRep + perNetRep + perASNRep + perBackendRep +
-                                 req->statusReputation + req->abuseReputation;
+            req->ownReputation = damp * (basicRep + perIPRep + perNetRep + perASNRep + perBackendRep) +
+                                 statusDamp * req->statusReputation + req->abuseReputation;
             req->reputation = peerReputation(cfg, &addr, req->ownReputation, 1);
             storeRequestReputation(&addr, req->reputation, req->ownReputation, 1);
 
@@ -3039,6 +3070,7 @@ static int preConfigHook(apr_pool_t *mp, apr_pool_t *mp_log, apr_pool_t *mp_temp
     repudiator_outage_ratio = 0.0;
     repudiator_outage_min_responses = DEFAULT_OUTAGE_MIN_RESPONSES;
     resetPeerConfig();
+    resetTokenConfig();
 
     // Must be registered in pre_config, so the "Mutex" directive accepts the type
     const apr_status_t rv = ap_mutex_register(mp, REP_SHM_MUTEX, NULL, APR_LOCK_DEFAULT, 0);
@@ -3158,6 +3190,10 @@ static int postConfigHook(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp
     // Runtime tables in shared memory, protected by global mutexes (shared by all children and threads). Without
     // them the module can't work, so a failure aborts the startup.
     if (createState(pconf, s) != APR_SUCCESS) {
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    if (initTokens(s) != OK) {
         return HTTP_INTERNAL_SERVER_ERROR;
     }
 
@@ -3339,6 +3375,8 @@ static void *createSrvConf(apr_pool_t *p, __attribute__((unused)) server_rec *s)
         .errorMinRequests = DEFAULT_ERROR_MIN_REQUESTS,
         .errorReputation = 0.0,
         .perBackendSecondReputation = 0.0,
+        .tokenInvalidReputation = 0.0,
+        .tokenStatusDamp = 1.0,
         .connExempt = (ip_vector_t){.data = NULL, .size = 0}
     };
 
@@ -3403,6 +3441,8 @@ static void *mergeSrvConf(apr_pool_t *p, void *basev, void *overridesv) {
     MERGE_IF_SET(REP_SET_ERROR_RATIO, errorMinRequests);
     MERGE_IF_SET(REP_SET_ERROR_REPUTATION, errorReputation);
     MERGE_IF_SET(REP_SET_PER_BACKEND_SECOND_REPUTATION, perBackendSecondReputation);
+    MERGE_IF_SET(REP_SET_TOKEN_INVALID_REPUTATION, tokenInvalidReputation);
+    MERGE_IF_SET(REP_SET_TOKEN_STATUS_DAMP, tokenStatusDamp);
 
 #undef MERGE_IF_SET
 
@@ -4195,6 +4235,21 @@ static const command_rec configCmds[] = {
                    "Share of failed (502/503/504) proxied responses of all clients above which 5xx penalties are "
                    "suspended, and the minimum number of responses"),
 
+    AP_INIT_TAKE2("RepudiatorTokenSecret", setTokenSecret, NULL, RSRC_CONF,
+                  "Key id and secret (at least 32 characters) to verify the tokens of external services with"),
+
+    AP_INIT_TAKE1("RepudiatorTokenHeader", setTokenHeader, NULL, RSRC_CONF,
+                  "Request header that carries the token (default X-Repudiator-Token)"),
+
+    AP_INIT_TAKE1("RepudiatorTokenRevokeFile", setTokenRevokeFile, NULL, RSRC_CONF,
+                  "File with the ids of revoked tokens, one per line; reread when it changes"),
+
+    AP_INIT_TAKE1("RepudiatorTokenInvalidReputation", setTokenInvalidReputation, NULL, RSRC_CONF,
+                  "Penalty for a request with an invalid token"),
+
+    AP_INIT_TAKE1("RepudiatorTokenStatusDamp", setTokenStatusDamp, NULL, RSRC_CONF,
+                  "Factor (0 to 1) for the status reputation of requests with a valid token (default 1.0)"),
+
     AP_INIT_TAKE1("RepudiatorPeerListen", setPeerListen, NULL, RSRC_CONF,
                   "Local UDP address (host:port) to receive the reputation of the peers on"),
 
@@ -4227,6 +4282,7 @@ static void childInitHook(apr_pool_t *p, server_rec *s) {
 
     childInitState(p, s);
     childInitPeers();
+    childInitTokens(p);
 }
 
 // --------------------------------------------------------------------------------------------------------------------
