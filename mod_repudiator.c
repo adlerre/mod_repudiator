@@ -112,6 +112,17 @@ module AP_MODULE_DECLARE_DATA repudiator_module;
 #define DEFAULT_SCAN_TIME               60
 #define DEFAULT_WARN_HTTP_REPLY         HTTP_TOO_MANY_REQUESTS
 #define DEFAULT_BLOCK_HTTP_REPLY        HTTP_FORBIDDEN
+#define DEFAULT_ERROR_MIN_REQUESTS      20
+#define DEFAULT_OUTAGE_MIN_RESPONSES    20
+
+// Backend outage detection: responses of proxied requests are counted in time buckets, the outage ratio is evaluated
+// over the last OUTAGE_BUCKETS buckets (30 seconds).
+#define OUTAGE_BUCKET_SECONDS           5
+#define OUTAGE_BUCKETS                  6
+
+// Set in r->notes when the module itself answers the request with the warn or block reply; such responses don't count
+// as errors of the client.
+#define NOTE_REJECTED                   "repudiator-rejected"
 
 #define MAX_BUF_LEN 1000000
 
@@ -166,6 +177,9 @@ enum {
     REP_SET_MAX_CONNS_PER_IP = 1u << 16,
     REP_SET_CONN_LIMIT_REPUTATION = 1u << 17,
     REP_SET_SLOW_REPUTATION = 1u << 18,
+    REP_SET_ERROR_RATIO = 1u << 19,
+    REP_SET_ERROR_REPUTATION = 1u << 20,
+    REP_SET_PER_BACKEND_SECOND_REPUTATION = 1u << 21,
 };
 
 typedef struct {
@@ -254,6 +268,19 @@ typedef struct {
     size_t count;
 } conn_count_t;
 
+// Responses of proxied requests within one time bucket, updated lock-free
+typedef struct {
+    int64_t epoch; // bucket number: time / OUTAGE_BUCKET_SECONDS
+    uint32_t total;
+    uint32_t failed; // 502, 503, 504
+} outage_bucket_t;
+
+// Backend responses of all clients, shared by all child processes
+typedef struct {
+    outage_bucket_t buckets[OUTAGE_BUCKETS];
+    int outage; // state of the last evaluation, to log its changes
+} backend_state_t;
+
 // ISO 3166-1 alpha-2 country code plus terminating NUL
 #define COUNTRY_CODE_SIZE 3
 
@@ -267,6 +294,12 @@ typedef struct {
     ip_node_t addr;
 
     size_t count;
+    // Error responses (4xx/5xx) within the scan window, without the module's own warn/block replies
+    uint32_t err4xx;
+    uint32_t err5xx;
+    uint32_t errPenalties;
+    // Seconds the backends took to answer the proxied requests within the scan window
+    double backendSeconds;
 
     double ipReputation;
     double uaReputation;
@@ -274,8 +307,8 @@ typedef struct {
     double asnReputation;
     double countryReputation;
     double statusReputation;
-    // Penalties of the connection level checks (too many connections, slow requests). Not reset by a solved POW
-    // challenge.
+    // Penalties of the connection level checks (too many connections, slow requests) and of the error ratio. Not reset
+    // by a solved POW challenge.
     double abuseReputation;
     double reputation;
 } req_node_t;
@@ -288,6 +321,7 @@ typedef struct {
     shm_table_t networks;
     shm_table_t asns;
     shm_table_t conns;
+    backend_state_t *backend;
 } repudiator_state_t;
 
 // A template, split at its placeholder at configuration time. The value is written between two parts, so no copy of
@@ -343,7 +377,22 @@ typedef struct {
     double connLimitReputation;
     double slowReputation;
     ip_vector_t connExempt;
+
+    // Error ratio per IP: penalty for each error response while the ratio is exceeded
+    double errorRatio;
+    long errorMinRequests;
+    double errorReputation;
+
+    // Penalty per second the backends took to answer the proxied requests of an IP within the scan window
+    double perBackendSecondReputation;
 } repudiator_config_t;
+
+// Timing of a proxied request, kept in its request_config: from the end of the fixups (the handler starts) to the
+// first response data (the backend answered).
+typedef struct {
+    apr_time_t start;
+    apr_time_t firstByte;
+} backend_timing_t;
 
 // Request phases of an HTTP/1.x connection, tracked by the connection input filter
 enum {
@@ -367,6 +416,10 @@ static repudiator_state_t repudiator_state;
 // RepudiatorMaxEntries (global only); reset to the default in pre_config, so a removed directive takes effect on
 // restart.
 static size_t repudiator_max_entries = DEFAULT_MAX_ENTRIES;
+
+// RepudiatorBackendOutageRatio (global only, the counters are shared by all virtual hosts); reset in pre_config.
+static double repudiator_outage_ratio = 0.0;
+static long repudiator_outage_min_responses = DEFAULT_OUTAGE_MIN_RESPONSES;
 
 #ifdef PCRE2
 // Shared match context (only read while matching, so it may be used by all threads). Created at configuration time.
@@ -488,7 +541,8 @@ static int getRequest(const ip_node_t *ip, req_node_t *out);
 
 static void storeRequestReputation(const ip_node_t *ip, double reputation, int powPassed);
 
-static void addRequestStatusReputation(const ip_node_t *ip, double reputation);
+static int addRequestResult(const repudiator_config_t *cfg, const ip_node_t *ip, double statusReputation, int status,
+                            int countError, double backendSeconds, req_node_t *out);
 
 static int incNetworkCount(const ip_node_t *addr, time_t update, time_t scanTime);
 
@@ -524,7 +578,7 @@ static int accessChecker(request_rec *r);
 
 static int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *headers);
 
-static int handleStatusCode(const repudiator_config_t *cfg, request_rec *r);
+static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *r);
 
 static apr_status_t headersOutputFilter(ap_filter_t *f, apr_bucket_brigade *in);
 
@@ -1540,19 +1594,50 @@ static void storeRequestReputation(const ip_node_t *ip, const double reputation,
     shmTableUnlock(t);
 }
 
-// Adds the HTTP status code based reputation to the request entry for ip (if any).
-static void addRequestStatusReputation(const ip_node_t *ip, const double reputation) {
+// Is the error ratio check of cfg enabled?
+static int errorRatioEnabled(const repudiator_config_t *cfg) {
+    return cfg->errorRatio > 0.0 && cfg->errorReputation != 0.0;
+}
+
+// Records the outcome of a finished request in the request entry for ip (if any): adds the status code based
+// reputation and the backend time and, if countError is set, counts an error response (4xx/5xx). While the error
+// ratio of the scan window exceeds the configured one, each error response adds the error penalty to the abuse
+// reputation. Returns 1 if the penalty was added (*out then holds a snapshot of the entry), otherwise 0.
+static int addRequestResult(const repudiator_config_t *cfg, const ip_node_t *ip, const double statusReputation,
+                            const int status, const int countError, const double backendSeconds, req_node_t *out) {
     const shm_table_t *t = &repudiator_state.requests;
     if (shmTableLock(t) != APR_SUCCESS) {
-        return;
+        return 0;
     }
 
+    int penalized = 0;
     req_node_t *node = findRequest(ip, stateNow());
     if (node != NULL) {
-        node->statusReputation += reputation;
+        node->statusReputation += statusReputation;
+        node->backendSeconds += backendSeconds;
+
+        if (countError) {
+            if (status >= 500) {
+                node->err5xx += node->err5xx < UINT32_MAX;
+            } else {
+                node->err4xx += node->err4xx < UINT32_MAX;
+            }
+
+            const double errors = (double) node->err4xx + (double) node->err5xx;
+            if (errorRatioEnabled(cfg) && node->count >= (size_t) cfg->errorMinRequests
+                && errors > cfg->errorRatio * (double) node->count) {
+                node->abuseReputation += cfg->errorReputation;
+                node->reputation += cfg->errorReputation;
+                node->errPenalties += node->errPenalties < UINT32_MAX;
+                *out = *node;
+                penalized = 1;
+            }
+        }
     }
 
     shmTableUnlock(t);
+
+    return penalized;
 }
 
 // A network is identified by its (masked) address and its mask, both as returned by the MaxMind lookup.
@@ -1792,7 +1877,8 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
         return APR_ENOMEM;
     }
 
-    const apr_size_t size = reqBytes + nwBytes + asnBytes + connBytes;
+    const apr_size_t backendBytes = APR_ALIGN(sizeof(backend_state_t), SHM_TABLE_ALIGN);
+    const apr_size_t size = reqBytes + nwBytes + asnBytes + connBytes + backendBytes;
 
     memset(&repudiator_state, 0, sizeof(repudiator_state));
 
@@ -1813,6 +1899,8 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
     shmTableInit(&repudiator_state.networks, base + reqBytes, nwCapacity, sizeof(nw_count_t));
     shmTableInit(&repudiator_state.asns, base + reqBytes + nwBytes, asnCapacity, sizeof(asn_count_t));
     shmTableInit(&repudiator_state.conns, base + reqBytes + nwBytes + asnBytes, connCapacity, sizeof(conn_count_t));
+    repudiator_state.backend = (backend_state_t *) (base + reqBytes + nwBytes + asnBytes + connBytes);
+    memset(repudiator_state.backend, 0, sizeof(backend_state_t));
 
     if ((rv = createStateMutex(&repudiator_state.requests, "requests", pconf, s)) != APR_SUCCESS
         || (rv = createStateMutex(&repudiator_state.networks, "networks", pconf, s)) != APR_SUCCESS
@@ -1869,9 +1957,21 @@ int reputationState(const repudiator_config_t *cfg, const double reputation) {
     return REP_OK;
 }
 
-// Is the reputation in the range in which a client is sent to the POW challenge?
+// Is the reputation in the range in which a client is sent to the POW challenge? The range lies between the two POW
+// boundaries; its open end is the one closer to the OK state, so it follows the direction of the thresholds (falling
+// reputation if the block threshold is lower than the warning threshold, rising reputation otherwise).
 static int inPOWRange(const repudiator_config_t *cfg, const double reputation) {
-    return reputation < cfg->powAboveReputation && reputation >= cfg->powBelowReputation;
+    const double lower = cfg->powAboveReputation < cfg->powBelowReputation
+                             ? cfg->powAboveReputation
+                             : cfg->powBelowReputation;
+    const double upper = cfg->powAboveReputation < cfg->powBelowReputation
+                             ? cfg->powBelowReputation
+                             : cfg->powAboveReputation;
+
+    if (cfg->blockReputation < cfg->warnReputation) {
+        return reputation < upper && reputation >= lower;
+    }
+    return reputation > lower && reputation <= upper;
 }
 
 double calcReputation(const repudiator_config_t *cfg, const req_node_t *reqNode, const int type) {
@@ -1882,6 +1982,8 @@ double calcReputation(const repudiator_config_t *cfg, const req_node_t *reqNode,
             return cfg->perNetworkReputation * (double) getNetworkCount(&reqNode->addr);
         case 3:
             return reqNode->asn != 0 ? cfg->perASNReputation * (double) getASNCount(reqNode->asn) : 0.0;
+        case 4:
+            return cfg->perBackendSecondReputation * reqNode->backendSeconds;
         default:
             return (reqNode->ipReputation + reqNode->uaReputation + reqNode->uriReputation + reqNode->asnReputation +
                     reqNode->countryReputation) / (double) reqNode->count;
@@ -1924,8 +2026,10 @@ static int accessChecker(request_rec *r) {
         double perIPRep = calcReputation(cfg, req, 1);
         double perNetRep = calcReputation(cfg, req, 2);
         double perASNRep = calcReputation(cfg, req, 3);
+        double perBackendRep = calcReputation(cfg, req, 4);
 
-        req->reputation = basicRep + perIPRep + perNetRep + perASNRep + req->statusReputation + req->abuseReputation;
+        req->reputation = basicRep + perIPRep + perNetRep + perASNRep + perBackendRep + req->statusReputation +
+                          req->abuseReputation;
         storeRequestReputation(&addr, req->reputation, 0);
 
         int repState = reputationState(cfg, req->reputation);
@@ -1953,8 +2057,10 @@ static int accessChecker(request_rec *r) {
             perIPRep = calcReputation(cfg, req, 1);
             perNetRep = calcReputation(cfg, req, 2);
             perASNRep = calcReputation(cfg, req, 3);
+            perBackendRep = calcReputation(cfg, req, 4);
 
-            req->reputation = basicRep + perIPRep + perNetRep + perASNRep + req->statusReputation + req->abuseReputation;
+            req->reputation = basicRep + perIPRep + perNetRep + perASNRep + perBackendRep + req->statusReputation +
+                              req->abuseReputation;
             storeRequestReputation(&addr, req->reputation, 1);
 
             repState = reputationState(cfg, req->reputation);
@@ -1986,14 +2092,15 @@ static int accessChecker(request_rec *r) {
 
 #ifdef REP_DEBUG
             ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, ap_server_conf,
-                         "%s/%s (%s%s) %s %s \"%s\" - %s (b:%4.2f (%4.2f %4.2f %4.2f %4.2f %4.2f)|ip:%4.2f (%lu)|net:%4.2f (%lu)|asn:%4.2f (%lu)|abuse:%4.2f %4.2f)",
+                         "%s/%s (%s%s) %s %s \"%s\" - %s (b:%4.2f (%4.2f %4.2f %4.2f %4.2f %4.2f)|ip:%4.2f (%lu)|net:%4.2f (%lu)|asn:%4.2f (%lu)|backend:%4.2f (%4.2fs)|err:%u/%u|abuse:%4.2f %4.2f)",
                          ip, mask, asnStr, countryStr, r->hostname, r->unparsed_uri, userAgent ? userAgent : "-",
                          repState == REP_OK ? "OK" : repState == REP_WARN ? "WARN" : "BLOCK", basicRep,
                          req->ipReputation / req->count, req->uaReputation / req->count,
                          req->uriReputation / req->count, req->countryReputation / req->count, req->statusReputation,
                          perIPRep, req->count, perNetRep,
                          nwCount,
-                         perASNRep, asnCount, req->abuseReputation, req->reputation);
+                         perASNRep, asnCount, perBackendRep, req->backendSeconds, req->err4xx, req->err5xx,
+                         req->abuseReputation, req->reputation);
 #else
             ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, ap_server_conf,
                          "%s/%s (%s%s) %s %s \"%s\" - %s (%4.2f)",
@@ -2015,7 +2122,7 @@ static int accessChecker(request_rec *r) {
                 // Allocated from the request pool: no 1 MB stack buffer (and memset) per blocked/warned request
                 char *json = apr_psprintf(
                     r->pool,
-                    "{\"state\": \"%s\", \"warn\": %4.2f, \"block\": %4.2f, \"ip\": %4.2f, \"asn\": %4.2f, \"ua\": %4.2f, \"uri\": %4.2f, \"country\": %4.2f, \"status\": %4.2f, \"abuse\": %4.2f, \"perIp\": %4.2f, \"perNet\": %4.2f, \"perASN\": %4.2f}",
+                    "{\"state\": \"%s\", \"warn\": %4.2f, \"block\": %4.2f, \"ip\": %4.2f, \"asn\": %4.2f, \"ua\": %4.2f, \"uri\": %4.2f, \"country\": %4.2f, \"status\": %4.2f, \"abuse\": %4.2f, \"perIp\": %4.2f, \"perNet\": %4.2f, \"perASN\": %4.2f, \"perBackend\": %4.2f}",
                     repState == REP_WARN ? "warn" : "block",
                     cfg->warnReputation,
                     cfg->blockReputation,
@@ -2028,13 +2135,15 @@ static int accessChecker(request_rec *r) {
                     req->abuseReputation,
                     perIPRep,
                     perNetRep,
-                    perASNRep
+                    perASNRep,
+                    perBackendRep
                 );
 
                 ap_set_content_type(r, "text/html");
                 writeTemplate(r, cfg->stateTemplate, json);
 
                 r->status = repState == REP_WARN ? cfg->warnHttpReply : cfg->blockHttpReply;
+                apr_table_setn(r->notes, NOTE_REJECTED, "1");
 
                 updateStats();
 
@@ -2042,6 +2151,8 @@ static int accessChecker(request_rec *r) {
             }
 
             updateStats();
+
+            apr_table_setn(r->notes, NOTE_REJECTED, "1");
 
             return repState == REP_WARN ? cfg->warnHttpReply : cfg->blockHttpReply;
         }
@@ -2081,27 +2192,180 @@ int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *heade
     return OK;
 }
 
-int handleStatusCode(const repudiator_config_t *cfg, request_rec *r) {
-    if (cfg->enabled > 0) {
-        ip_node_t addr;
-        if (convertAddress(getClientIp(r), &addr) != 0) {
-            ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't parse ip address");
-            return DECLINED;
-        }
+// Is the request itself (not its internal redirects) handled by mod_proxy as a reverse proxy?
+static int isProxiedRequest(const request_rec *r) {
+    return r->proxyreq == PROXYREQ_REVERSE
+           || (r->filename != NULL && strncmp(r->filename, "proxy:", 6) == 0)
+           || (r->handler != NULL && strncmp(r->handler, "proxy:", 6) == 0);
+}
 
-        addRequestStatusReputation(&addr, calcStatusReputation(&cfg->statusReputation, r->status));
+// Was the request (or one of its internal redirects) handled by mod_proxy as a reverse proxy, including handlers
+// like SetHandler "proxy:fcgi://..."?
+static int isProxied(const request_rec *r) {
+    for (const request_rec *x = r; x != NULL; x = x->next) {
+        if (isProxiedRequest(x)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Starts the backend timing of a proxied request. Runs last in the fixups, right before the handler, when the proxy
+// decision (filename or handler "proxy:...") is made.
+static int backendTimingFixup(request_rec *r) {
+    const repudiator_config_t *cfg = ap_get_module_config(r->server->module_config, &repudiator_module);
+    if (cfg->enabled > 0 && cfg->perBackendSecondReputation != 0.0 && isProxiedRequest(r)) {
+        backend_timing_t *timing = apr_pcalloc(r->pool, sizeof(*timing));
+        timing->start = apr_time_now();
+        ap_set_module_config(r->request_config, &repudiator_module, timing);
+    }
+    return DECLINED;
+}
+
+// Notes when the first response data of a timed request passes the output filters, i.e. the backend answered.
+static void backendTimingFirstByte(const request_rec *r) {
+    backend_timing_t *timing = ap_get_module_config(r->request_config, &repudiator_module);
+    if (timing != NULL && timing->firstByte == 0) {
+        timing->firstByte = apr_time_now();
+    }
+}
+
+// Seconds the backend took to answer the timed request in the chain of r (0 if none was timed). Without response data
+// (e.g. the backend failed and an error document was served instead) the time up to now counts.
+static double backendSeconds(const request_rec *r) {
+    for (const request_rec *x = r; x != NULL; x = x->next) {
+        const backend_timing_t *timing = ap_get_module_config(x->request_config, &repudiator_module);
+        if (timing != NULL) {
+            const apr_time_t end = timing->firstByte != 0 ? timing->firstByte : apr_time_now();
+            return end > timing->start ? (double) (end - timing->start) / (double) APR_USEC_PER_SEC : 0.0;
+        }
+    }
+    return 0.0;
+}
+
+// Counts the response of a proxied request in the bucket of now. Lock-free: the bucket is reset by the thread that
+// moves it to a new time slot; increments racing with that reset may get lost, which the ratio tolerates.
+static void recordBackendResponse(const int failed, const time_t now) {
+    backend_state_t *b = repudiator_state.backend;
+    if (b == NULL) {
+        return;
     }
 
-    return OK;
+    const int64_t epoch = (int64_t) now / OUTAGE_BUCKET_SECONDS;
+    outage_bucket_t *bucket = &b->buckets[epoch % OUTAGE_BUCKETS];
+
+    int64_t seen = __atomic_load_n(&bucket->epoch, __ATOMIC_ACQUIRE);
+    if (seen > epoch) {
+        return; // the clock went back; the bucket belongs to a later slot
+    }
+    if (seen < epoch
+        && __atomic_compare_exchange_n(&bucket->epoch, &seen, epoch, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&bucket->total, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&bucket->failed, 0, __ATOMIC_RELAXED);
+    }
+
+    __atomic_fetch_add(&bucket->total, 1, __ATOMIC_RELAXED);
+    if (failed) {
+        __atomic_fetch_add(&bucket->failed, 1, __ATOMIC_RELAXED);
+    }
+}
+
+// Is a backend outage going on, i.e. do more than RepudiatorBackendOutageRatio of the proxied requests of all clients
+// fail with 502/503/504 within the last OUTAGE_BUCKETS buckets? Changes of the state are logged.
+static int backendOutage(const time_t now) {
+    backend_state_t *b = repudiator_state.backend;
+    if (b == NULL || repudiator_outage_ratio <= 0.0) {
+        return 0;
+    }
+
+    const int64_t epoch = (int64_t) now / OUTAGE_BUCKET_SECONDS;
+    unsigned long total = 0;
+    unsigned long failed = 0;
+    for (int i = 0; i < OUTAGE_BUCKETS; ++i) {
+        const outage_bucket_t *bucket = &b->buckets[i];
+        const int64_t age = epoch - __atomic_load_n(&bucket->epoch, __ATOMIC_ACQUIRE);
+        if (age >= 0 && age < OUTAGE_BUCKETS) {
+            total += __atomic_load_n(&bucket->total, __ATOMIC_RELAXED);
+            failed += __atomic_load_n(&bucket->failed, __ATOMIC_RELAXED);
+        }
+    }
+
+    const int outage = total >= (unsigned long) repudiator_outage_min_responses
+                       && (double) failed > repudiator_outage_ratio * (double) total;
+
+    if (__atomic_exchange_n(&b->outage, outage, __ATOMIC_RELAXED) != outage) {
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, ap_server_conf,
+                     outage
+                         ? "backend outage detected (%lu/%lu proxied responses failed), 5xx penalties suspended"
+                         : "backend outage over (%lu/%lu proxied responses failed), 5xx penalties resumed",
+                     failed, total);
+    }
+
+    return outage;
+}
+
+// Evaluates the status of a finished request: status code based reputation and error ratio. r is the initial request
+// of the transaction; the final status is the one of the last internal redirect (as logged by %>s).
+static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *r) {
+    if (cfg->enabled <= 0) {
+        return;
+    }
+
+    const request_rec *last = r;
+    while (last->next != NULL) {
+        last = last->next;
+    }
+
+    const int status = last->status;
+    const int backendFailed = status == HTTP_BAD_GATEWAY || status == HTTP_SERVICE_UNAVAILABLE
+                              || status == HTTP_GATEWAY_TIME_OUT;
+
+    // During a backend outage the clients are not to blame for 5xx responses, so neither the status code based
+    // reputation nor the error ratio count them.
+    int outage = 0;
+    if (repudiator_outage_ratio > 0.0) {
+        const time_t now = stateNow();
+        const int proxied = isProxied(r);
+        if (proxied) {
+            recordBackendResponse(backendFailed, now);
+        }
+        if (proxied || status >= 500) {
+            outage = backendOutage(now);
+        }
+    }
+    const int suspended = outage && status >= 500;
+
+    const double reputation = suspended ? 0.0 : calcStatusReputation(&cfg->statusReputation, status);
+    // The module's own warn/block replies are no errors of the client; counting them would escalate a warning
+    const int countError = !suspended && status >= 400 && status < 600
+                           && apr_table_get(r->notes, NOTE_REJECTED) == NULL;
+    // Waiting for a failed backend during an outage is no load caused by the client either
+    const double seconds = outage && backendFailed ? 0.0 : backendSeconds(r);
+
+    if (reputation == 0.0 && !countError && seconds <= 0.0) {
+        return;
+    }
+
+    ip_node_t addr;
+    if (convertAddress(getClientIp(r), &addr) != 0) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't parse ip address");
+        return;
+    }
+
+    req_node_t req;
+    if (addRequestResult(cfg, &addr, reputation, status, countError, seconds, &req) && req.errPenalties == 1) {
+        // Logged once per scan window; the following penalties show up in the reputation
+        ap_log_rerror(APLOG_MARK, APLOG_NOTICE, 0, r, "%s - error ratio %lu/%lu exceeded (%4.2f)", getClientIp(r),
+                      (unsigned long) req.err4xx + req.err5xx, (unsigned long) req.count, cfg->errorReputation);
+    }
 }
 
 static apr_status_t headersOutputFilter(ap_filter_t *f, apr_bucket_brigade *in) {
     const repudiator_config_t *cfg = (repudiator_config_t *) ap_get_module_config(
         f->r->server->module_config, &repudiator_module);
 
+    backendTimingFirstByte(f->r);
     doHeaders(cfg, f->r, f->r->headers_out);
-
-    handleStatusCode(cfg, f->r);
 
     ap_remove_output_filter(f);
 
@@ -2112,9 +2376,8 @@ static apr_status_t headersErrorFilter(ap_filter_t *f, apr_bucket_brigade *in) {
     const repudiator_config_t *cfg = (repudiator_config_t *) ap_get_module_config(
         f->r->server->module_config, &repudiator_module);
 
+    backendTimingFirstByte(f->r);
     doHeaders(cfg, f->r, f->r->err_headers_out);
-
-    handleStatusCode(cfg, f->r);
 
     ap_remove_output_filter(f);
 
@@ -2706,6 +2969,8 @@ static int counterStats(request_rec *r) {
 
 static int preConfigHook(apr_pool_t *mp, apr_pool_t *mp_log, apr_pool_t *mp_temp) {
     repudiator_max_entries = DEFAULT_MAX_ENTRIES;
+    repudiator_outage_ratio = 0.0;
+    repudiator_outage_min_responses = DEFAULT_OUTAGE_MIN_RESPONSES;
 
     // Must be registered in pre_config, so the "Mutex" directive accepts the type
     const apr_status_t rv = ap_mutex_register(mp, REP_SHM_MUTEX, NULL, APR_LOCK_DEFAULT, 0);
@@ -3001,6 +3266,10 @@ static void *createSrvConf(apr_pool_t *p, __attribute__((unused)) server_rec *s)
         .maxConnsPerIP = 0,
         .connLimitReputation = 0.0,
         .slowReputation = 0.0,
+        .errorRatio = 0.0,
+        .errorMinRequests = DEFAULT_ERROR_MIN_REQUESTS,
+        .errorReputation = 0.0,
+        .perBackendSecondReputation = 0.0,
         .connExempt = (ip_vector_t){.data = NULL, .size = 0}
     };
 
@@ -3061,6 +3330,10 @@ static void *mergeSrvConf(apr_pool_t *p, void *basev, void *overridesv) {
     MERGE_IF_SET(REP_SET_MAX_CONNS_PER_IP, maxConnsPerIP);
     MERGE_IF_SET(REP_SET_CONN_LIMIT_REPUTATION, connLimitReputation);
     MERGE_IF_SET(REP_SET_SLOW_REPUTATION, slowReputation);
+    MERGE_IF_SET(REP_SET_ERROR_RATIO, errorRatio);
+    MERGE_IF_SET(REP_SET_ERROR_RATIO, errorMinRequests);
+    MERGE_IF_SET(REP_SET_ERROR_REPUTATION, errorReputation);
+    MERGE_IF_SET(REP_SET_PER_BACKEND_SECOND_REPUTATION, perBackendSecondReputation);
 
 #undef MERGE_IF_SET
 
@@ -3644,7 +3917,6 @@ static const char *setMaxConnsPerIP(cmd_parms *cmd, __attribute__((unused)) void
 static const char *setPenalty(cmd_parms *cmd, const char *value, double *field, const unsigned int flag) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
     cfg->set |= flag;
-    connChecksSupported(cmd->cmd->name);
     char *endptr;
     double n;
 
@@ -3663,12 +3935,93 @@ static const char *setPenalty(cmd_parms *cmd, const char *value, double *field, 
 
 static const char *setConnLimitReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    connChecksSupported(cmd->cmd->name);
     return setPenalty(cmd, value, &cfg->connLimitReputation, REP_SET_CONN_LIMIT_REPUTATION);
 }
 
 static const char *setSlowReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    connChecksSupported(cmd->cmd->name);
     return setPenalty(cmd, value, &cfg->slowReputation, REP_SET_SLOW_REPUTATION);
+}
+
+static const char *setErrorRatio(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *ratio,
+                                 const char *minRequests) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    cfg->set |= REP_SET_ERROR_RATIO;
+    char *endptr;
+
+    errno = 0;
+    const double r = strtod(ratio, &endptr);
+    if (errno || *endptr != '\0' || !(r > 0.0 && r <= 1.0)) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                     "Invalid RepudiatorErrorRatio value '%s', error ratio disabled.", ratio);
+        cfg->errorRatio = 0.0;
+    } else {
+        cfg->errorRatio = r;
+    }
+
+    cfg->errorMinRequests = DEFAULT_ERROR_MIN_REQUESTS;
+    if (minRequests != NULL) {
+        errno = 0;
+        const long n = strtol(minRequests, &endptr, 0);
+        if (errno || *endptr != '\0' || n < 1) {
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                         "Invalid RepudiatorErrorRatio minimum requests '%s', using default %d.", minRequests,
+                         DEFAULT_ERROR_MIN_REQUESTS);
+        } else {
+            cfg->errorMinRequests = n;
+        }
+    }
+
+    return NULL;
+}
+
+static const char *setBackendOutageRatio(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *ratio,
+                                        const char *minResponses) {
+    // The backend counters are shared by all virtual hosts
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+
+    char *endptr;
+
+    errno = 0;
+    const double r = strtod(ratio, &endptr);
+    if (errno || *endptr != '\0' || !(r > 0.0 && r <= 1.0)) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                     "Invalid RepudiatorBackendOutageRatio value '%s', outage detection disabled.", ratio);
+        repudiator_outage_ratio = 0.0;
+    } else {
+        repudiator_outage_ratio = r;
+    }
+
+    repudiator_outage_min_responses = DEFAULT_OUTAGE_MIN_RESPONSES;
+    if (minResponses != NULL) {
+        errno = 0;
+        const long n = strtol(minResponses, &endptr, 0);
+        if (errno || *endptr != '\0' || n < 1) {
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                         "Invalid RepudiatorBackendOutageRatio minimum responses '%s', using default %d.",
+                         minResponses, DEFAULT_OUTAGE_MIN_RESPONSES);
+        } else {
+            repudiator_outage_min_responses = n;
+        }
+    }
+
+    return NULL;
+}
+
+static const char *setPerBackendSecondReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig,
+                                                 const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    return setPenalty(cmd, value, &cfg->perBackendSecondReputation, REP_SET_PER_BACKEND_SECOND_REPUTATION);
+}
+
+static const char *setErrorReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    return setPenalty(cmd, value, &cfg->errorReputation, REP_SET_ERROR_REPUTATION);
 }
 
 static const char *setConnExempt(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
@@ -3758,6 +4111,20 @@ static const command_rec configCmds[] = {
 
     AP_INIT_ITERATE("RepudiatorConnExempt", setConnExempt, NULL, RSRC_CONF,
                     "IP addresses/networks excluded from the connection level checks"),
+
+    AP_INIT_TAKE12("RepudiatorErrorRatio", setErrorRatio, NULL, RSRC_CONF,
+                   "Error response ratio per IP above which RepudiatorErrorReputation applies, and the minimum number "
+                   "of requests"),
+
+    AP_INIT_TAKE1("RepudiatorErrorReputation", setErrorReputation, NULL, RSRC_CONF,
+                  "Reputation added for each error response while the error ratio is exceeded"),
+
+    AP_INIT_TAKE1("RepudiatorPerBackendSecondReputation", setPerBackendSecondReputation, NULL, RSRC_CONF,
+                  "Reputation per second the backends took to answer the proxied requests of an IP"),
+
+    AP_INIT_TAKE12("RepudiatorBackendOutageRatio", setBackendOutageRatio, NULL, RSRC_CONF,
+                   "Share of failed (502/503/504) proxied responses of all clients above which 5xx penalties are "
+                   "suspended, and the minimum number of responses"),
 
     {NULL, {NULL}, NULL, 0, RAW_ARGS, NULL}
 };
@@ -3915,15 +4282,33 @@ static int postReadRequestHook(request_rec *r) {
     return DECLINED;
 }
 
-static int logTransactionHook(request_rec *r) {
+// The request was read completely; later reads of this connection belong to the next request or are idle.
+static void connRequestDone(const request_rec *r) {
     conn_ctx_t *ctx = ap_get_module_config(r->connection->conn_config, &repudiator_module);
     if (ctx != NULL) {
         ctx->phase = CONN_PHASE_NONE;
     }
-    return DECLINED;
 }
 
 #endif
+
+// --------------------------------------------------------------------------------------------------------------------
+// Request completion
+// --------------------------------------------------------------------------------------------------------------------
+
+// Runs once per transaction, after the response was sent: the final status is known here, unlike in the output
+// filters, which also see responses that are replaced by an error response later.
+static int logTransactionHook(request_rec *r) {
+    const repudiator_config_t *cfg = ap_get_module_config(r->server->module_config, &repudiator_module);
+
+    handleStatusCode(cfg, r);
+
+#if REP_CONN_CHECKS
+    connRequestDone(r);
+#endif
+
+    return DECLINED;
+}
 
 static void registerHooks(apr_pool_t *p) {
     ap_hook_pre_config(preConfigHook, NULL, NULL, APR_HOOK_FIRST);
@@ -3946,8 +4331,10 @@ static void registerHooks(apr_pool_t *p) {
     ap_register_input_filter(CONN_INPUT_FILTER, connInputFilter, NULL, AP_FTYPE_CONNECTION);
     ap_hook_pre_read_request(preReadRequestHook, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_post_read_request(postReadRequestHook, NULL, NULL, APR_HOOK_MIDDLE);
-    ap_hook_log_transaction(logTransactionHook, NULL, NULL, APR_HOOK_MIDDLE);
 #endif
+
+    ap_hook_fixups(backendTimingFixup, NULL, NULL, APR_HOOK_REALLY_LAST);
+    ap_hook_log_transaction(logTransactionHook, NULL, NULL, APR_HOOK_MIDDLE);
 }
 
 AP_DECLARE_MODULE(repudiator) = {
