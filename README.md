@@ -501,8 +501,10 @@ RepudiatorStatusReputation 404 -1.0
 RepudiatorStatusReputation 500 -10.0
 ```
 
-The status contribution is evaluated when the response filters process the
-request.
+The status contribution is evaluated once per request, after the response was
+sent. It uses the final status of the request, after internal redirects and
+error documents (the status logged by `%>s`), and applies to the following
+requests of the client.
 
 ### HTTP response codes
 
@@ -971,6 +973,10 @@ Calculate total reputation (including connection level penalties)
 Response filters
     |
     +--> X-Reputation header
+    |
+    v
+Request completion (log transaction)
+    |
     +--> HTTP status reputation
 ```
 
@@ -979,8 +985,8 @@ shared request counters are locked, so slow regular expressions do not block
 concurrent requests while the counters are updated.
 
 The module registers its access checks with Apache and also installs output and
-error filters. These filters add the `X-Reputation` header and feed the final
-HTTP response status back into the reputation calculation.
+error filters, which add the `X-Reputation` header. When a request is complete,
+its final HTTP response status is fed back into the reputation calculation.
 
 ## `X-Reputation` header
 

@@ -524,7 +524,7 @@ static int accessChecker(request_rec *r);
 
 static int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *headers);
 
-static int handleStatusCode(const repudiator_config_t *cfg, request_rec *r);
+static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *r);
 
 static apr_status_t headersOutputFilter(ap_filter_t *f, apr_bucket_brigade *in);
 
@@ -2081,18 +2081,30 @@ int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *heade
     return OK;
 }
 
-int handleStatusCode(const repudiator_config_t *cfg, request_rec *r) {
-    if (cfg->enabled > 0) {
-        ip_node_t addr;
-        if (convertAddress(getClientIp(r), &addr) != 0) {
-            ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't parse ip address");
-            return DECLINED;
-        }
-
-        addRequestStatusReputation(&addr, calcStatusReputation(&cfg->statusReputation, r->status));
+// Adds the status code based reputation of a finished request. r is the initial request of the transaction; the
+// final status is the one of the last internal redirect (as logged by %>s).
+static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *r) {
+    if (cfg->enabled <= 0) {
+        return;
     }
 
-    return OK;
+    const request_rec *last = r;
+    while (last->next != NULL) {
+        last = last->next;
+    }
+
+    const double reputation = calcStatusReputation(&cfg->statusReputation, last->status);
+    if (reputation == 0.0) {
+        return;
+    }
+
+    ip_node_t addr;
+    if (convertAddress(getClientIp(r), &addr) != 0) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't parse ip address");
+        return;
+    }
+
+    addRequestStatusReputation(&addr, reputation);
 }
 
 static apr_status_t headersOutputFilter(ap_filter_t *f, apr_bucket_brigade *in) {
@@ -2100,8 +2112,6 @@ static apr_status_t headersOutputFilter(ap_filter_t *f, apr_bucket_brigade *in) 
         f->r->server->module_config, &repudiator_module);
 
     doHeaders(cfg, f->r, f->r->headers_out);
-
-    handleStatusCode(cfg, f->r);
 
     ap_remove_output_filter(f);
 
@@ -2113,8 +2123,6 @@ static apr_status_t headersErrorFilter(ap_filter_t *f, apr_bucket_brigade *in) {
         f->r->server->module_config, &repudiator_module);
 
     doHeaders(cfg, f->r, f->r->err_headers_out);
-
-    handleStatusCode(cfg, f->r);
 
     ap_remove_output_filter(f);
 
@@ -3915,15 +3923,33 @@ static int postReadRequestHook(request_rec *r) {
     return DECLINED;
 }
 
-static int logTransactionHook(request_rec *r) {
+// The request was read completely; later reads of this connection belong to the next request or are idle.
+static void connRequestDone(const request_rec *r) {
     conn_ctx_t *ctx = ap_get_module_config(r->connection->conn_config, &repudiator_module);
     if (ctx != NULL) {
         ctx->phase = CONN_PHASE_NONE;
     }
-    return DECLINED;
 }
 
 #endif
+
+// --------------------------------------------------------------------------------------------------------------------
+// Request completion
+// --------------------------------------------------------------------------------------------------------------------
+
+// Runs once per transaction, after the response was sent: the final status is known here, unlike in the output
+// filters, which also see responses that are replaced by an error response later.
+static int logTransactionHook(request_rec *r) {
+    const repudiator_config_t *cfg = ap_get_module_config(r->server->module_config, &repudiator_module);
+
+    handleStatusCode(cfg, r);
+
+#if REP_CONN_CHECKS
+    connRequestDone(r);
+#endif
+
+    return DECLINED;
+}
 
 static void registerHooks(apr_pool_t *p) {
     ap_hook_pre_config(preConfigHook, NULL, NULL, APR_HOOK_FIRST);
@@ -3946,8 +3972,9 @@ static void registerHooks(apr_pool_t *p) {
     ap_register_input_filter(CONN_INPUT_FILTER, connInputFilter, NULL, AP_FTYPE_CONNECTION);
     ap_hook_pre_read_request(preReadRequestHook, NULL, NULL, APR_HOOK_MIDDLE);
     ap_hook_post_read_request(postReadRequestHook, NULL, NULL, APR_HOOK_MIDDLE);
-    ap_hook_log_transaction(logTransactionHook, NULL, NULL, APR_HOOK_MIDDLE);
 #endif
+
+    ap_hook_log_transaction(logTransactionHook, NULL, NULL, APR_HOOK_MIDDLE);
 }
 
 AP_DECLARE_MODULE(repudiator) = {
