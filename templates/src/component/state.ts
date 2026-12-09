@@ -15,6 +15,9 @@ export interface ReputationState {
     perIp: number;
     perNet: number;
     perASN: number;
+    abuse: number;
+    perBackend: number;
+    peer: number;
 }
 
 export class StateComponent {
@@ -104,6 +107,31 @@ export class StateComponent {
                         i18n.translate("reason.status.description"),
                         this.typeFn(repState.status, repState.warn, repState.block),
                         repState.status
+                    );
+                }
+
+                if (this.cmpFn(repState.perBackend, repState.warn, repState.block)) {
+                    rCmp.addReason(
+                        i18n.translate("reason.backend.headline"),
+                        i18n.translate("reason.backend.description"),
+                        this.typeFn(repState.perBackend, repState.warn, repState.block),
+                        repState.perBackend
+                    );
+                }
+                if (this.cmpFn(repState.abuse, repState.warn, repState.block)) {
+                    rCmp.addReason(
+                        i18n.translate("reason.abuse.headline"),
+                        i18n.translate("reason.abuse.description"),
+                        this.typeFn(repState.abuse, repState.warn, repState.block),
+                        repState.abuse
+                    );
+                }
+                if (this.cmpFn(repState.peer, repState.warn, repState.block)) {
+                    rCmp.addReason(
+                        i18n.translate("reason.peer.headline"),
+                        i18n.translate("reason.peer.description"),
+                        this.typeFn(repState.peer, repState.warn, repState.block),
+                        repState.peer
                     );
                 }
 

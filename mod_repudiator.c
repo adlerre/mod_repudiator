@@ -2244,21 +2244,24 @@ static int accessChecker(request_rec *r) {
                 // Allocated from the request pool: no 1 MB stack buffer (and memset) per blocked/warned request
                 char *json = apr_psprintf(
                     r->pool,
-                    "{\"state\": \"%s\", \"warn\": %4.2f, \"block\": %4.2f, \"ip\": %4.2f, \"asn\": %4.2f, \"ua\": %4.2f, \"uri\": %4.2f, \"country\": %4.2f, \"status\": %4.2f, \"abuse\": %4.2f, \"perIp\": %4.2f, \"perNet\": %4.2f, \"perASN\": %4.2f, \"perBackend\": %4.2f}",
+                    "{\"state\": \"%s\", \"warn\": %4.2f, \"block\": %4.2f, \"ip\": %4.2f, \"asn\": %4.2f, \"ua\": %4.2f, \"uri\": %4.2f, \"country\": %4.2f, \"status\": %4.2f, \"abuse\": %4.2f, \"perIp\": %4.2f, \"perNet\": %4.2f, \"perASN\": %4.2f, \"perBackend\": %4.2f, \"peer\": %4.2f}",
                     repState == REP_WARN ? "warn" : "block",
                     cfg->warnReputation,
                     cfg->blockReputation,
-                    req->ipReputation / req->count,
-                    req->asnReputation / req->count,
-                    req->uaReputation / req->count,
-                    req->uriReputation / req->count,
-                    req->countryReputation / req->count,
-                    req->statusReputation,
+                    // The parts as they entered the reputation, i.e. dampened by a token
+                    damp * req->ipReputation / req->count,
+                    damp * req->asnReputation / req->count,
+                    damp * req->uaReputation / req->count,
+                    damp * req->uriReputation / req->count,
+                    damp * req->countryReputation / req->count,
+                    statusDamp * req->statusReputation,
                     req->abuseReputation,
-                    perIPRep,
-                    perNetRep,
-                    perASNRep,
-                    perBackendRep
+                    damp * perIPRep,
+                    damp * perNetRep,
+                    damp * perASNRep,
+                    damp * perBackendRep,
+                    // The reputation reported by the peers, if it decided over the own one
+                    req->reputation != req->ownReputation ? req->reputation : 0.0
                 );
 
                 ap_set_content_type(r, "text/html");
