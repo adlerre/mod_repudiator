@@ -1869,9 +1869,21 @@ int reputationState(const repudiator_config_t *cfg, const double reputation) {
     return REP_OK;
 }
 
-// Is the reputation in the range in which a client is sent to the POW challenge?
+// Is the reputation in the range in which a client is sent to the POW challenge? The range lies between the two POW
+// boundaries; its open end is the one closer to the OK state, so it follows the direction of the thresholds (falling
+// reputation if the block threshold is lower than the warning threshold, rising reputation otherwise).
 static int inPOWRange(const repudiator_config_t *cfg, const double reputation) {
-    return reputation < cfg->powAboveReputation && reputation >= cfg->powBelowReputation;
+    const double lower = cfg->powAboveReputation < cfg->powBelowReputation
+                             ? cfg->powAboveReputation
+                             : cfg->powBelowReputation;
+    const double upper = cfg->powAboveReputation < cfg->powBelowReputation
+                             ? cfg->powBelowReputation
+                             : cfg->powAboveReputation;
+
+    if (cfg->blockReputation < cfg->warnReputation) {
+        return reputation < upper && reputation >= lower;
+    }
+    return reputation > lower && reputation <= upper;
 }
 
 double calcReputation(const repudiator_config_t *cfg, const req_node_t *reqNode, const int type) {

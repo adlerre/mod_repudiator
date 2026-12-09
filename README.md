@@ -691,6 +691,20 @@ AND
 reputation >= RepudiatorPOWBelowReputation
 ```
 
+With the inverse ordering of the thresholds (`RepudiatorBlockReputation` higher
+than `RepudiatorWarnReputation`) the reputation rises, and the range is mirrored:
+the higher boundary is the inclusive end, the lower one the open end:
+
+```text
+reputation > min(RepudiatorPOWAboveReputation, RepudiatorPOWBelowReputation)
+AND
+reputation <= max(RepudiatorPOWAboveReputation, RepudiatorPOWBelowReputation)
+```
+
+The default boundaries are negative, so with the inverse ordering both have to
+be set, for example `RepudiatorPOWAboveReputation 1000` and
+`RepudiatorPOWBelowReputation 150`.
+
 ## Connection level protection
 
 These checks run when a connection is accepted, before a request is read. They
@@ -773,8 +787,10 @@ downloads), fewer connections than actually open may be counted.
 #### `RepudiatorConnLimitReputation`
 
 Reputation added to the client IP for each connection closed by
-`RepudiatorMaxConnsPerIP`. Negative values lower the reputation. `0` only
-closes the connection.
+`RepudiatorMaxConnsPerIP`. The value is added as configured: it has to point in
+the direction of the thresholds, i.e. negative if `RepudiatorBlockReputation` is
+lower than `RepudiatorWarnReputation` and positive with the inverse ordering.
+`0` only closes the connection.
 
 Default:
 
