@@ -696,7 +696,7 @@ complement the request based reputation against connection floods and slow
 requests. All of them are **disabled by default**; enabling them does not
 change the request based reputation rules.
 
-They need httpd 2.4.17 or later. With older versions the directives are
+They need httpd 2.4.49 or later. With older versions the directives are
 accepted, a warning is logged and the checks stay disabled.
 
 The checks use the peer address of the TCP connection, not the client IP of a

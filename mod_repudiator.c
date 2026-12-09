@@ -3595,7 +3595,8 @@ static void connChecksSupported(const char *directive) {
     if (!warned) {
         warned = 1;
         ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
-                     "%s: connection level checks need httpd 2.4.49 or later and are disabled", directive);
+                     "%s: module was built against httpd headers older than 2.4.49, "
+                     "connection level checks are disabled", directive);
     }
 #else
     (void) directive;
