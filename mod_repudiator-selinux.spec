@@ -1,0 +1,63 @@
+%global selinuxtype targeted
+%global modulename  repudiator
+
+Name:           mod_repudiator-selinux
+Version:        0.0.0
+Release:        1%{?dist}
+Summary:        SELinux policy module for the peer exchange of mod_repudiator
+
+License:        GPLv2+
+URL:            https://github.com/adlerre/mod_repudiator
+Source0:        %{modulename}.te
+BuildArch:      noarch
+
+BuildRequires:  selinux-policy-devel
+BuildRequires:  bzip2
+Requires:       selinux-policy-%{selinuxtype}
+Requires(post): selinux-policy-%{selinuxtype}
+# semanage, to remove the port labels on uninstall
+Requires(postun): policycoreutils-python-utils
+%{?selinux_requires}
+
+%description
+Adds the port type repudiator_port_t and allows httpd to bind UDP sockets to
+it, for the peer daemon of mod_repudiator (RepudiatorPeerListen). Label the port
+after the installation:
+
+  semanage port -a -t repudiator_port_t -p udp <port>
+
+%prep
+cp -p %{SOURCE0} .
+
+%build
+make -f %{_datadir}/selinux/devel/Makefile %{modulename}.pp
+bzip2 -9 %{modulename}.pp
+
+%install
+install -D -pm 644 %{modulename}.pp.bz2 \
+    %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
+
+%pre
+%selinux_relabel_pre -s %{selinuxtype}
+
+%post
+%selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
+
+%postun
+if [ $1 -eq 0 ]; then
+    # The module can't be removed while a port is labeled with its type
+    semanage port -l -C 2>/dev/null \
+        | awk '$1 == "repudiator_port_t" && $2 == "udp" { gsub(",", " "); for (i = 3; i <= NF; i++) print $i }' \
+        | while read -r port; do semanage port -d -p udp "$port" || :; done
+    %selinux_modules_uninstall -s %{selinuxtype} %{modulename}
+fi
+
+%posttrans
+%selinux_relabel_post -s %{selinuxtype}
+
+%files
+%{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
+%ghost %verify(not md5 size mode mtime) %{_sharedstatedir}/selinux/%{selinuxtype}/active/modules/200/%{modulename}
+
+
+%changelog

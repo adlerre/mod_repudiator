@@ -1,0 +1,27 @@
+# SELinux policy module for mod_repudiator
+#
+# The peer daemon (RepudiatorPeerListen) is forked from the httpd parent process and runs in the domain httpd_t,
+# which may bind only the TCP ports of http_port_t. This module adds the port type repudiator_port_t and allows
+# httpd_t to bind UDP sockets to it; only the ports labeled with it are opened, not all free UDP ports.
+#
+# Sending to the peers needs no rule: UDP has no name_connect check.
+#
+# Build and install (needs selinux-policy-devel):
+#
+#   make -f /usr/share/selinux/devel/Makefile repudiator.pp
+#   semodule -i repudiator.pp
+#   semanage port -a -t repudiator_port_t -p udp <port of RepudiatorPeerListen>
+#
+# A port that is already labeled (semanage port -l) must be changed with -m instead of -a.
+
+policy_module(repudiator, 1.0.0)
+
+require {
+    type httpd_t;
+}
+
+type repudiator_port_t;
+corenet_port(repudiator_port_t)
+
+allow httpd_t repudiator_port_t:udp_socket name_bind;
+corenet_udp_bind_generic_node(httpd_t)

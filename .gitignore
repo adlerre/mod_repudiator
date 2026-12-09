@@ -8,3 +8,8 @@
 /pow_template.c
 /state_template.c
 /.mcp.json
+/tmp/
+/*.pp
+/selinux/*.fc
+/selinux/*.if
+/selinux/*.pp
