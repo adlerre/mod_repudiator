@@ -210,7 +210,7 @@ jobs:
           cp mod_repudiator/tools/repudiator-token mod_repudiator/
           cat mod_repudiator/mod_repudiator.spec
           mkdir mock
-          docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --spec /root/mod_repudiator/mod_repudiator.spec --sources /root/mod_repudiator"
+          docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/module --spec /root/mod_repudiator/mod_repudiator.spec --sources /root/mod_repudiator"
           docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/selinux --spec /root/mod_repudiator/mod_repudiator-selinux.spec --sources /root/mod_repudiator/selinux"
 
       - name: Update package cache on every commit
@@ -225,7 +225,7 @@ jobs:
           rm -rf package
           mkdir -p package
           rm -rf package/*.zip
-          cp -f mock/rocky+epel-${{ matrix.version }}-x86_64/result/mod_repudiator*.rpm package/
+          cp -f mock/module/mod_repudiator*.rpm package/
           cp -f mock/selinux/mod_repudiator-selinux*.rpm package/
           cd ./package
 
