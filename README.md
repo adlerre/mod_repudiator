@@ -36,6 +36,7 @@ Runtime (APR), libmaxminddb and, optionally, PCRE2.
 - ASN-based reputation
 - country-based reputation
 - HTTP status-based reputation
+- optional error ratio penalty per IP (scanners, brute force)
 - request counters per IP, network and ASN, shared by all child processes
   (shared memory)
 - configurable warning and blocking thresholds
@@ -506,6 +507,47 @@ sent. It uses the final status of the request, after internal redirects and
 error documents (the status logged by `%>s`), and applies to the following
 requests of the client.
 
+### Error ratio
+
+Clients that mostly receive error responses, such as scanners probing for
+vulnerable paths or brute-force logins, are penalized. Error responses (status
+`400` through `599`) are counted per IP within the scan window. The module's
+own warning and blocking replies are not counted.
+
+Both directives are needed to enable the check. It is **disabled by default**.
+
+#### `RepudiatorErrorRatio`
+
+Share of error responses among the requests of an IP in the scan window above
+which `RepudiatorErrorReputation` applies, and the minimum number of requests in
+the window before the ratio is evaluated (default `20`). The ratio must be
+greater than `0` and at most `1`.
+
+Example:
+
+```apache
+RepudiatorErrorRatio 0.5 20
+```
+
+#### `RepudiatorErrorReputation`
+
+Reputation added to the client IP for each error response while the error ratio
+is exceeded. The value is added as configured: it has to point in the direction
+of the thresholds, i.e. negative if `RepudiatorBlockReputation` is lower than
+`RepudiatorWarnReputation` and positive with the inverse ordering. `0` disables
+the check.
+
+Default:
+
+```apache
+RepudiatorErrorReputation 0
+```
+
+The penalty goes into the abuse reputation, which a solved POW challenge does
+not reset, and is cleared with the other counters when the scan window expires.
+It adds up with `RepudiatorStatusReputation`, so a status code configured there
+is penalized twice while the ratio is exceeded.
+
 ### HTTP response codes
 
 #### `RepudiatorWarnHttpReply`
@@ -861,6 +903,7 @@ override it. The effective configuration of a virtual host is built as follows:
 | `RepudiatorMaxEntries` | Global only. Rejected inside a virtual host (configuration error). |
 | `RepudiatorEarlyReject`, `RepudiatorMaxConnsPerIP`, `RepudiatorConnLimitReputation`, `RepudiatorSlowReputation` | Inherited unless set in the virtual host. Only effective in the server that accepts the connection (global or first virtual host of an address), see [Connection level protection](#connection-level-protection). |
 | `RepudiatorConnExempt` | Additive: global and virtual-host entries all apply. |
+| `RepudiatorErrorRatio`, `RepudiatorErrorReputation` | Inherited unless set in the virtual host. The counters are kept per IP across all virtual hosts. |
 
 A value counts as set as soon as the directive appears in the virtual host, even
 if the value is identical to the built-in default. This makes it possible to
@@ -1107,6 +1150,9 @@ The connection level checks log `connection rejected (BLOCK)` and
 `too many connections` at level `info`, and `slow request header` or
 `slow request body` at level `notice`.
 
+When a client exceeds the error ratio, `error ratio <errors>/<requests>
+exceeded` is logged at level `notice`, once per scan window.
+
 ## fail2ban integration
 
 The repository can be integrated with fail2ban to ban clients that are
@@ -1290,7 +1336,11 @@ When changing reputation rules, test at least:
   memory by default (`RepudiatorMaxEntries`) and uses global mutexes
   (`Mutex ... repudiator-shm`).
 - **State template JSON has a new field `abuse`** with the penalties of the
-  connection level checks. It is `0` unless these checks are enabled.
+  connection level checks and of the error ratio. It is `0` unless these checks
+  are enabled.
+- **The status reputation is evaluated once the request is complete.** It uses
+  the final status after internal redirects and error documents, and is counted
+  exactly once per request.
 
 ## License
 

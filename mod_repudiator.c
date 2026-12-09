@@ -112,6 +112,11 @@ module AP_MODULE_DECLARE_DATA repudiator_module;
 #define DEFAULT_SCAN_TIME               60
 #define DEFAULT_WARN_HTTP_REPLY         HTTP_TOO_MANY_REQUESTS
 #define DEFAULT_BLOCK_HTTP_REPLY        HTTP_FORBIDDEN
+#define DEFAULT_ERROR_MIN_REQUESTS      20
+
+// Set in r->notes when the module itself answers the request with the warn or block reply; such responses don't count
+// as errors of the client.
+#define NOTE_REJECTED                   "repudiator-rejected"
 
 #define MAX_BUF_LEN 1000000
 
@@ -166,6 +171,8 @@ enum {
     REP_SET_MAX_CONNS_PER_IP = 1u << 16,
     REP_SET_CONN_LIMIT_REPUTATION = 1u << 17,
     REP_SET_SLOW_REPUTATION = 1u << 18,
+    REP_SET_ERROR_RATIO = 1u << 19,
+    REP_SET_ERROR_REPUTATION = 1u << 20,
 };
 
 typedef struct {
@@ -267,6 +274,10 @@ typedef struct {
     ip_node_t addr;
 
     size_t count;
+    // Error responses (4xx/5xx) within the scan window, without the module's own warn/block replies
+    uint32_t err4xx;
+    uint32_t err5xx;
+    uint32_t errPenalties;
 
     double ipReputation;
     double uaReputation;
@@ -274,8 +285,8 @@ typedef struct {
     double asnReputation;
     double countryReputation;
     double statusReputation;
-    // Penalties of the connection level checks (too many connections, slow requests). Not reset by a solved POW
-    // challenge.
+    // Penalties of the connection level checks (too many connections, slow requests) and of the error ratio. Not reset
+    // by a solved POW challenge.
     double abuseReputation;
     double reputation;
 } req_node_t;
@@ -343,6 +354,11 @@ typedef struct {
     double connLimitReputation;
     double slowReputation;
     ip_vector_t connExempt;
+
+    // Error ratio per IP: penalty for each error response while the ratio is exceeded
+    double errorRatio;
+    long errorMinRequests;
+    double errorReputation;
 } repudiator_config_t;
 
 // Request phases of an HTTP/1.x connection, tracked by the connection input filter
@@ -488,7 +504,8 @@ static int getRequest(const ip_node_t *ip, req_node_t *out);
 
 static void storeRequestReputation(const ip_node_t *ip, double reputation, int powPassed);
 
-static void addRequestStatusReputation(const ip_node_t *ip, double reputation);
+static int addRequestResult(const repudiator_config_t *cfg, const ip_node_t *ip, double statusReputation, int status,
+                            int countError, req_node_t *out);
 
 static int incNetworkCount(const ip_node_t *addr, time_t update, time_t scanTime);
 
@@ -1540,19 +1557,49 @@ static void storeRequestReputation(const ip_node_t *ip, const double reputation,
     shmTableUnlock(t);
 }
 
-// Adds the HTTP status code based reputation to the request entry for ip (if any).
-static void addRequestStatusReputation(const ip_node_t *ip, const double reputation) {
+// Is the error ratio check of cfg enabled?
+static int errorRatioEnabled(const repudiator_config_t *cfg) {
+    return cfg->errorRatio > 0.0 && cfg->errorReputation != 0.0;
+}
+
+// Records the outcome of a finished request in the request entry for ip (if any): adds the status code based
+// reputation and, if countError is set, counts an error response (4xx/5xx). While the error ratio of the scan window
+// exceeds the configured one, each error response adds the error penalty to the abuse reputation. Returns 1 if the
+// penalty was added (*out then holds a snapshot of the entry), otherwise 0.
+static int addRequestResult(const repudiator_config_t *cfg, const ip_node_t *ip, const double statusReputation,
+                            const int status, const int countError, req_node_t *out) {
     const shm_table_t *t = &repudiator_state.requests;
     if (shmTableLock(t) != APR_SUCCESS) {
-        return;
+        return 0;
     }
 
+    int penalized = 0;
     req_node_t *node = findRequest(ip, stateNow());
     if (node != NULL) {
-        node->statusReputation += reputation;
+        node->statusReputation += statusReputation;
+
+        if (countError) {
+            if (status >= 500) {
+                node->err5xx += node->err5xx < UINT32_MAX;
+            } else {
+                node->err4xx += node->err4xx < UINT32_MAX;
+            }
+
+            const double errors = (double) node->err4xx + (double) node->err5xx;
+            if (errorRatioEnabled(cfg) && node->count >= (size_t) cfg->errorMinRequests
+                && errors > cfg->errorRatio * (double) node->count) {
+                node->abuseReputation += cfg->errorReputation;
+                node->reputation += cfg->errorReputation;
+                node->errPenalties += node->errPenalties < UINT32_MAX;
+                *out = *node;
+                penalized = 1;
+            }
+        }
     }
 
     shmTableUnlock(t);
+
+    return penalized;
 }
 
 // A network is identified by its (masked) address and its mask, both as returned by the MaxMind lookup.
@@ -1998,14 +2045,14 @@ static int accessChecker(request_rec *r) {
 
 #ifdef REP_DEBUG
             ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, ap_server_conf,
-                         "%s/%s (%s%s) %s %s \"%s\" - %s (b:%4.2f (%4.2f %4.2f %4.2f %4.2f %4.2f)|ip:%4.2f (%lu)|net:%4.2f (%lu)|asn:%4.2f (%lu)|abuse:%4.2f %4.2f)",
+                         "%s/%s (%s%s) %s %s \"%s\" - %s (b:%4.2f (%4.2f %4.2f %4.2f %4.2f %4.2f)|ip:%4.2f (%lu)|net:%4.2f (%lu)|asn:%4.2f (%lu)|err:%u/%u|abuse:%4.2f %4.2f)",
                          ip, mask, asnStr, countryStr, r->hostname, r->unparsed_uri, userAgent ? userAgent : "-",
                          repState == REP_OK ? "OK" : repState == REP_WARN ? "WARN" : "BLOCK", basicRep,
                          req->ipReputation / req->count, req->uaReputation / req->count,
                          req->uriReputation / req->count, req->countryReputation / req->count, req->statusReputation,
                          perIPRep, req->count, perNetRep,
                          nwCount,
-                         perASNRep, asnCount, req->abuseReputation, req->reputation);
+                         perASNRep, asnCount, req->err4xx, req->err5xx, req->abuseReputation, req->reputation);
 #else
             ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, ap_server_conf,
                          "%s/%s (%s%s) %s %s \"%s\" - %s (%4.2f)",
@@ -2047,6 +2094,7 @@ static int accessChecker(request_rec *r) {
                 writeTemplate(r, cfg->stateTemplate, json);
 
                 r->status = repState == REP_WARN ? cfg->warnHttpReply : cfg->blockHttpReply;
+                apr_table_setn(r->notes, NOTE_REJECTED, "1");
 
                 updateStats();
 
@@ -2054,6 +2102,8 @@ static int accessChecker(request_rec *r) {
             }
 
             updateStats();
+
+            apr_table_setn(r->notes, NOTE_REJECTED, "1");
 
             return repState == REP_WARN ? cfg->warnHttpReply : cfg->blockHttpReply;
         }
@@ -2093,8 +2143,8 @@ int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *heade
     return OK;
 }
 
-// Adds the status code based reputation of a finished request. r is the initial request of the transaction; the
-// final status is the one of the last internal redirect (as logged by %>s).
+// Evaluates the status of a finished request: status code based reputation and error ratio. r is the initial request
+// of the transaction; the final status is the one of the last internal redirect (as logged by %>s).
 static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *r) {
     if (cfg->enabled <= 0) {
         return;
@@ -2105,8 +2155,12 @@ static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *
         last = last->next;
     }
 
-    const double reputation = calcStatusReputation(&cfg->statusReputation, last->status);
-    if (reputation == 0.0) {
+    const int status = last->status;
+    const double reputation = calcStatusReputation(&cfg->statusReputation, status);
+    // The module's own warn/block replies are no errors of the client; counting them would escalate a warning
+    const int countError = status >= 400 && status < 600 && apr_table_get(r->notes, NOTE_REJECTED) == NULL;
+
+    if (reputation == 0.0 && !countError) {
         return;
     }
 
@@ -2116,7 +2170,12 @@ static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *
         return;
     }
 
-    addRequestStatusReputation(&addr, reputation);
+    req_node_t req;
+    if (addRequestResult(cfg, &addr, reputation, status, countError, &req) && req.errPenalties == 1) {
+        // Logged once per scan window; the following penalties show up in the reputation
+        ap_log_rerror(APLOG_MARK, APLOG_NOTICE, 0, r, "%s - error ratio %lu/%lu exceeded (%4.2f)", getClientIp(r),
+                      (unsigned long) req.err4xx + req.err5xx, (unsigned long) req.count, cfg->errorReputation);
+    }
 }
 
 static apr_status_t headersOutputFilter(ap_filter_t *f, apr_bucket_brigade *in) {
@@ -3021,6 +3080,9 @@ static void *createSrvConf(apr_pool_t *p, __attribute__((unused)) server_rec *s)
         .maxConnsPerIP = 0,
         .connLimitReputation = 0.0,
         .slowReputation = 0.0,
+        .errorRatio = 0.0,
+        .errorMinRequests = DEFAULT_ERROR_MIN_REQUESTS,
+        .errorReputation = 0.0,
         .connExempt = (ip_vector_t){.data = NULL, .size = 0}
     };
 
@@ -3081,6 +3143,9 @@ static void *mergeSrvConf(apr_pool_t *p, void *basev, void *overridesv) {
     MERGE_IF_SET(REP_SET_MAX_CONNS_PER_IP, maxConnsPerIP);
     MERGE_IF_SET(REP_SET_CONN_LIMIT_REPUTATION, connLimitReputation);
     MERGE_IF_SET(REP_SET_SLOW_REPUTATION, slowReputation);
+    MERGE_IF_SET(REP_SET_ERROR_RATIO, errorRatio);
+    MERGE_IF_SET(REP_SET_ERROR_RATIO, errorMinRequests);
+    MERGE_IF_SET(REP_SET_ERROR_REPUTATION, errorReputation);
 
 #undef MERGE_IF_SET
 
@@ -3664,7 +3729,6 @@ static const char *setMaxConnsPerIP(cmd_parms *cmd, __attribute__((unused)) void
 static const char *setPenalty(cmd_parms *cmd, const char *value, double *field, const unsigned int flag) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
     cfg->set |= flag;
-    connChecksSupported(cmd->cmd->name);
     char *endptr;
     double n;
 
@@ -3683,12 +3747,51 @@ static const char *setPenalty(cmd_parms *cmd, const char *value, double *field, 
 
 static const char *setConnLimitReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    connChecksSupported(cmd->cmd->name);
     return setPenalty(cmd, value, &cfg->connLimitReputation, REP_SET_CONN_LIMIT_REPUTATION);
 }
 
 static const char *setSlowReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    connChecksSupported(cmd->cmd->name);
     return setPenalty(cmd, value, &cfg->slowReputation, REP_SET_SLOW_REPUTATION);
+}
+
+static const char *setErrorRatio(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *ratio,
+                                 const char *minRequests) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    cfg->set |= REP_SET_ERROR_RATIO;
+    char *endptr;
+
+    errno = 0;
+    const double r = strtod(ratio, &endptr);
+    if (errno || *endptr != '\0' || !(r > 0.0 && r <= 1.0)) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                     "Invalid RepudiatorErrorRatio value '%s', error ratio disabled.", ratio);
+        cfg->errorRatio = 0.0;
+    } else {
+        cfg->errorRatio = r;
+    }
+
+    cfg->errorMinRequests = DEFAULT_ERROR_MIN_REQUESTS;
+    if (minRequests != NULL) {
+        errno = 0;
+        const long n = strtol(minRequests, &endptr, 0);
+        if (errno || *endptr != '\0' || n < 1) {
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                         "Invalid RepudiatorErrorRatio minimum requests '%s', using default %d.", minRequests,
+                         DEFAULT_ERROR_MIN_REQUESTS);
+        } else {
+            cfg->errorMinRequests = n;
+        }
+    }
+
+    return NULL;
+}
+
+static const char *setErrorReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    return setPenalty(cmd, value, &cfg->errorReputation, REP_SET_ERROR_REPUTATION);
 }
 
 static const char *setConnExempt(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
@@ -3778,6 +3881,13 @@ static const command_rec configCmds[] = {
 
     AP_INIT_ITERATE("RepudiatorConnExempt", setConnExempt, NULL, RSRC_CONF,
                     "IP addresses/networks excluded from the connection level checks"),
+
+    AP_INIT_TAKE12("RepudiatorErrorRatio", setErrorRatio, NULL, RSRC_CONF,
+                   "Error response ratio per IP above which RepudiatorErrorReputation applies, and the minimum number "
+                   "of requests"),
+
+    AP_INIT_TAKE1("RepudiatorErrorReputation", setErrorReputation, NULL, RSRC_CONF,
+                  "Reputation added for each error response while the error ratio is exceeded"),
 
     {NULL, {NULL}, NULL, 0, RAW_ARGS, NULL}
 };
