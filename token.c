@@ -24,8 +24,9 @@
 //
 //   json: {"id": "partnerA", "exp": 1767225600, "nets": ["203.0.113.0/24"], "damp": 0.1}
 //
-// "id" and "exp" are required, "nets" (the client IP must be in one of them) and "damp" are optional. Tokens are
-// revoked by listing their id in RepudiatorTokenRevokeFile, which is reread when it changes.
+// "id" and "exp" are required, "nets" (the client IP must be in one of them), "damp" and the limits "rate" (requests
+// per second), "burst" and "conc" (concurrent requests) are optional. Tokens are revoked by listing their id in
+// RepudiatorTokenRevokeFile, which is reread when it changes.
 //
 // Included by mod_repudiator.c; uses its types and functions.
 
@@ -43,6 +44,10 @@
 #define TOKEN_ENV_ID                "REPUDIATOR_TOKEN_ID"
 // Seconds between two checks of the modification time of the revoke file (per process)
 #define TOKEN_REVOKE_CHECK_INTERVAL 10
+#define TOKEN_MAX_LIMIT             1000000
+// Slots of the shared table with the limit counters of the tokens, and the seconds an unused entry is kept
+#define TOKEN_TABLE_ENTRIES         4096
+#define TOKEN_TABLE_TTL             3600
 
 // --------------------------------------------------------------------------------------------------------------------
 // Configuration (global only, reset in pre_config)
@@ -75,6 +80,9 @@ static int tokensEnabled(void) {
 typedef struct {
     const char *id;
     double damp;
+    double rate;  // requests per second, 0 = unlimited
+    double burst; // capacity of the bucket
+    long conc;    // concurrent requests, 0 = unlimited
 } token_t;
 
 typedef enum {
@@ -362,6 +370,11 @@ static void hexEncode(const unsigned char *in, const size_t len, char *out) {
     out[len * 2] = '\0';
 }
 
+// Is the optional limit missing or a number in [0, TOKEN_MAX_LIMIT]?
+static int validLimit(const JsonValue *v) {
+    return v == NULL || (v->type == TYPE_NUMBER && v->numberValue >= 0.0 && v->numberValue <= TOKEN_MAX_LIMIT);
+}
+
 // Verifies value for the client addr. On TOKEN_VALID, *out holds the token; *reason names the failed check otherwise.
 static token_result_t verifyToken(apr_pool_t *p, const char *value, const ip_node_t *addr, const time_t now,
                                   token_t *out, const char **reason) {
@@ -427,15 +440,26 @@ static token_result_t verifyToken(apr_pool_t *p, const char *value, const ip_nod
     const JsonValue *exp = getValue(tjson, "exp");
     const JsonValue *nets = getValue(tjson, "nets");
     const JsonValue *damp = getValue(tjson, "damp");
+    const JsonValue *rate = getValue(tjson, "rate");
+    const JsonValue *burst = getValue(tjson, "burst");
+    const JsonValue *conc = getValue(tjson, "conc");
 
     if (id == NULL || id->type != TYPE_STRING || !validTokenChars(id->stringValue, TOKEN_MAX_ID)
         || exp == NULL || exp->type != TYPE_NUMBER
         || (nets != NULL && nets->type != TYPE_ARRAY)
-        || (damp != NULL && (damp->type != TYPE_NUMBER || !(damp->numberValue >= 0.0 && damp->numberValue <= 1.0)))) {
+        || (damp != NULL && (damp->type != TYPE_NUMBER || !(damp->numberValue >= 0.0 && damp->numberValue <= 1.0)))
+        || !validLimit(rate) || !validLimit(burst) || !validLimit(conc)) {
         *reason = "malformed payload";
     } else {
         out->id = apr_pstrdup(p, id->stringValue);
         out->damp = damp != NULL ? damp->numberValue : TOKEN_DEFAULT_DAMP;
+        out->rate = rate != NULL ? rate->numberValue : 0.0;
+        out->burst = burst != NULL && burst->numberValue > 0.0 ? burst->numberValue : out->rate;
+        // At least one request must fit into the bucket
+        if (out->rate > 0.0 && out->burst < 1.0) {
+            out->burst = 1.0;
+        }
+        out->conc = conc != NULL ? (long) conc->numberValue : 0;
 
         if (nets != NULL && !tokenNetsMatch(nets, addr)) {
             *reason = "client not in the networks of the token";
@@ -497,6 +521,127 @@ static void stripToken(request_rec *r) {
     if (tokensEnabled()) {
         apr_table_unset(r->headers_in, repudiator_token.header);
     }
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// Limits per token (shared by the processes of this node)
+// --------------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    shm_entry_t e;
+    char id[TOKEN_MAX_ID + 1];
+    double tokens;       // fill level of the bucket
+    apr_time_t refilled; // last refill of the bucket
+    uint32_t active;     // requests in progress
+} token_node_t;
+
+static size_t tokenTableCapacity(void) {
+    return shmTableCapacity(TOKEN_TABLE_ENTRIES);
+}
+
+// Bytes of the shared memory needed for the token limits, 0 if tokens are disabled
+static apr_size_t tokenStateBytes(void) {
+    return tokensEnabled() ? shmTableBytes(tokenTableCapacity(), sizeof(token_node_t)) : 0;
+}
+
+static void tokenStateInit(char *base) {
+    shmTableInit(&repudiator_state.tokens, base, tokenTableCapacity(), sizeof(token_node_t));
+}
+
+static uint64_t hashTokenKey(const char *id) {
+    return hashKey(id, strlen(id));
+}
+
+static int matchToken(const void *elem, const void *key) {
+    return strcmp(((const token_node_t *) elem)->id, key) == 0;
+}
+
+typedef struct {
+    const char *id;
+} token_release_t;
+
+// Cleanup of the request pool: the request of a token with a concurrency limit is done
+static apr_status_t releaseToken(void *data) {
+    const token_release_t *rel = data;
+    const shm_table_t *t = &repudiator_state.tokens;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return APR_SUCCESS;
+    }
+
+    token_node_t *node = shmTableFind(t, hashTokenKey(rel->id), rel->id, matchToken, stateNow());
+    if (node != NULL && node->active > 0) {
+        node->active--;
+    }
+
+    shmTableUnlock(t);
+    return APR_SUCCESS;
+}
+
+// Applies the rate and concurrency limits of tok. Returns 0 if the request may pass, otherwise the seconds for
+// Retry-After; *which names the exceeded limit.
+static long checkTokenLimits(request_rec *r, const token_t *tok, const char **which) {
+    if (tok->rate <= 0.0 && tok->conc <= 0) {
+        return 0;
+    }
+
+    const shm_table_t *t = &repudiator_state.tokens;
+    if (t->hdr == NULL || shmTableLock(t) != APR_SUCCESS) {
+        return 0;
+    }
+
+    const apr_time_t nowUsec = apr_time_now();
+    const time_t now = (time_t) apr_time_sec(nowUsec);
+    long retryAfter = 0;
+
+    int created;
+    token_node_t *node = shmTableUpsert(t, hashTokenKey(tok->id), tok->id, matchToken, now, &created);
+    if (created) {
+        apr_cpystrn(node->id, tok->id, sizeof(node->id));
+        node->tokens = tok->burst;
+        node->refilled = nowUsec;
+    }
+    node->e.lastSeen = now;
+    node->e.expires = now + TOKEN_TABLE_TTL;
+
+    if (tok->rate > 0.0) {
+        // Token bucket: refills with rate per second up to burst; each request takes one
+        const double elapsed = (double) (nowUsec - node->refilled) / (double) APR_USEC_PER_SEC;
+        node->tokens += elapsed > 0.0 ? elapsed * tok->rate : 0.0;
+        if (node->tokens > tok->burst) {
+            node->tokens = tok->burst;
+        }
+        node->refilled = nowUsec;
+
+        if (node->tokens < 1.0) {
+            const double wait = (1.0 - node->tokens) / tok->rate;
+            retryAfter = wait < 1.0 ? 1 : (long) (wait + 0.999);
+            *which = "rate";
+        }
+    }
+
+    if (retryAfter == 0 && tok->conc > 0 && node->active >= (uint32_t) tok->conc) {
+        retryAfter = 1;
+        *which = "concurrency";
+    }
+
+    if (retryAfter == 0) {
+        if (tok->rate > 0.0) {
+            node->tokens -= 1.0;
+        }
+        if (tok->conc > 0) {
+            node->active++;
+        }
+    }
+
+    shmTableUnlock(t);
+
+    if (retryAfter == 0 && tok->conc > 0) {
+        token_release_t *rel = apr_palloc(r->pool, sizeof(*rel));
+        rel->id = tok->id;
+        apr_pool_cleanup_register(r->pool, rel, releaseToken, apr_pool_cleanup_null);
+    }
+
+    return retryAfter;
 }
 
 // --------------------------------------------------------------------------------------------------------------------

@@ -338,6 +338,8 @@ typedef struct {
     struct daemon_hdr_s *daemon;
     shm_ring_t outbox;
     shm_table_t peers;
+    // Limits per token (token.c); only set up if tokens are configured
+    shm_table_t tokens;
 } repudiator_state_t;
 
 // A template, split at its placeholder at configuration time. The value is written between two parts, so no copy of
@@ -583,6 +585,13 @@ static void childInitPeers(void);
 static const char *peerStatsJson(apr_pool_t *p);
 
 static const char *setPenalty(cmd_parms *cmd, const char *value, double *field, unsigned int flag);
+
+// Tokens (token.c)
+static int tokensEnabled(void);
+
+static apr_size_t tokenStateBytes(void);
+
+static void tokenStateInit(char *base);
 
 static int addRequestResult(const repudiator_config_t *cfg, const ip_node_t *ip, double statusReputation, int status,
                             int countError, double backendSeconds, req_node_t *out);
@@ -1932,7 +1941,12 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
                      (unsigned long) repudiator_max_entries);
         return APR_ENOMEM;
     }
-    const apr_size_t size = reqBytes + nwBytes + asnBytes + connBytes + backendBytes + peerBytes;
+    const apr_size_t tokenBytes = tokenStateBytes();
+    if (tokensEnabled() && tokenBytes == 0) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s, "Couldn't size the token table");
+        return APR_ENOMEM;
+    }
+    const apr_size_t size = reqBytes + nwBytes + asnBytes + connBytes + backendBytes + peerBytes + tokenBytes;
 
     memset(&repudiator_state, 0, sizeof(repudiator_state));
 
@@ -1958,13 +1972,18 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
     if (peerBytes > 0) {
         peerStateInit(base + reqBytes + nwBytes + asnBytes + connBytes + backendBytes);
     }
+    if (tokenBytes > 0) {
+        tokenStateInit(base + reqBytes + nwBytes + asnBytes + connBytes + backendBytes + peerBytes);
+    }
 
     if ((rv = createStateMutex(&repudiator_state.requests, "requests", pconf, s)) != APR_SUCCESS
         || (rv = createStateMutex(&repudiator_state.networks, "networks", pconf, s)) != APR_SUCCESS
         || (rv = createStateMutex(&repudiator_state.asns, "asns", pconf, s)) != APR_SUCCESS
         || (rv = createStateMutex(&repudiator_state.conns, "conns", pconf, s)) != APR_SUCCESS
         || (peerBytes > 0
-            && (rv = createStateMutex(&repudiator_state.peers, "peers", pconf, s)) != APR_SUCCESS)) {
+            && (rv = createStateMutex(&repudiator_state.peers, "peers", pconf, s)) != APR_SUCCESS)
+        || (tokenBytes > 0
+            && (rv = createStateMutex(&repudiator_state.tokens, "tokens", pconf, s)) != APR_SUCCESS)) {
         return rv;
     }
 
@@ -1995,6 +2014,7 @@ static void childInitState(apr_pool_t *p, server_rec *s) {
     childInitStateMutex(&repudiator_state.asns, "asns", p, s);
     childInitStateMutex(&repudiator_state.conns, "conns", p, s);
     childInitStateMutex(&repudiator_state.peers, "peers", p, s);
+    childInitStateMutex(&repudiator_state.tokens, "tokens", p, s);
 }
 
 int reputationState(const repudiator_config_t *cfg, const double reputation) {
@@ -2078,6 +2098,18 @@ static int accessChecker(request_rec *r) {
         token_t *tok = NULL;
         if (tokensEnabled()) {
             checkToken(r, cfg, &addr, &tok);
+        }
+
+        // The agreed limits of the token; exceeding them is no abuse, so the reputation stays untouched
+        if (tok != NULL) {
+            const char *which = NULL;
+            const long retryAfter = checkTokenLimits(r, tok, &which);
+            if (retryAfter > 0) {
+                ap_log_rerror(APLOG_MARK, APLOG_INFO, 0, r, "%s - token %s %s limit exceeded, 429", getClientIp(r),
+                              tok->id, which);
+                apr_table_setn(r->err_headers_out, "Retry-After", apr_psprintf(r->pool, "%ld", retryAfter));
+                return HTTP_TOO_MANY_REQUESTS;
+            }
         }
         const double damp = tok != NULL ? tok->damp : 1.0;
         const double statusDamp = tok != NULL ? cfg->tokenStatusDamp : 1.0;

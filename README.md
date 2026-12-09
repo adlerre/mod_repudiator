@@ -1104,6 +1104,9 @@ v1.<kid>.<base64url(json)>.<hex HMAC-SHA256(secret, "token|v1.<kid>.<base64url(j
 | `exp`  | yes      | Expiry as Unix timestamp                                                        |
 | `nets` | no       | Client networks (CIDR); without it the token is valid from any address           |
 | `damp` | no       | Factor for the reputation, `0` to `1`; default `0.1`                             |
+| `rate` | no       | Requests per second on average; default unlimited                               |
+| `burst`| no       | Requests at once (bucket size); default `rate`                                  |
+| `conc` | no       | Concurrent requests; default unlimited                                          |
 
 Unknown fields are ignored. Example:
 
@@ -1134,6 +1137,17 @@ X-Repudiator-Token: v1.k2026a.eyJpZCI6...
 | Penalties for abuse (error ratio, connection limit, slow request) | never dampened                             |
 | Connection level checks                                           | unchanged; the token is unknown when a connection is accepted |
 | POW challenge                                                     | none: `429` with `Retry-After` (scan time) |
+
+### Limits
+
+`rate` and `burst` form a token bucket: it holds up to `burst` requests and
+refills with `rate` per second, so a partner may send `burst` requests at once
+and `rate` per second on average. `conc` limits the requests in progress. A
+request beyond a limit gets `429` with `Retry-After`; this is an agreed limit,
+not abuse, so the reputation is not changed. The counters are kept per proxy
+server in shared memory (up to 4096 tokens, an entry unused for an hour is
+dropped): with several proxies behind a round robin, a partner may reach the
+limit on each of them.
 
 The warning and block thresholds still apply. The header is removed from the
 request, so it never reaches the backend. The id of a valid token is set as the
@@ -1480,7 +1494,8 @@ shared with the peers` at level `warning`.
 
 Tokens: `invalid token (<reason>)` is logged at level `notice`; an expired or
 revoked token (`token <id> expired, ignored`), a valid token in the POW range
-(`token <id> in the POW range`) and the reload of the revoke file at level
+(`token <id> in the POW range`), an exceeded limit (`token <id> rate limit
+exceeded`, `concurrency limit`) and the reload of the revoke file at level
 `info`.
 
 ## fail2ban integration
