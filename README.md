@@ -36,10 +36,13 @@ Runtime (APR), libmaxminddb and, optionally, PCRE2.
 - ASN-based reputation
 - country-based reputation
 - HTTP status-based reputation
-- request counters per IP, network and ASN
+- request counters per IP, network and ASN, shared by all child processes
+  (shared memory)
 - configurable warning and blocking thresholds
 - configurable HTTP response codes
 - optional Proof-of-Work challenge
+- optional connection level protection: early reject of blocked clients,
+  connection limit per IP, penalties for slow requests (Slowloris, slow POST)
 - HMAC-SHA256 signed POW challenge tokens and cookies
 - MaxMind database integration for ASN and country lookups
 - optional PCRE2 regex engine
@@ -146,6 +149,7 @@ The source also includes the following implementation files directly:
 ```text
 json.c
 sha256.c
+shm_table.c
 pow_template.c
 state_template.c
 ...
@@ -353,7 +357,36 @@ Default:
 RepudiatorScanTime 60
 ```
 
-ASN and network counters older than twice the scan interval are cleaned up.
+Request, network and ASN entries not seen for twice the scan interval expire;
+their slots in shared memory are reused.
+
+#### `RepudiatorMaxEntries`
+
+Defines how many client IPs are kept in shared memory. Networks and connection
+counters get a quarter and ASNs a sixteenth of it. The values are rounded up to the next power of two.
+Global only: the directive is rejected inside a `<VirtualHost>`.
+
+Allowed range: `1024` to `16777216`.
+
+Default:
+
+```apache
+RepudiatorMaxEntries 65536
+```
+
+The default needs about 13 MB of shared memory (roughly 195 bytes per entry).
+When the table is full, the entry seen least recently is replaced, so memory
+use stays bounded even under a flood of new client addresses. Size it above the
+number of distinct client IPs expected within twice `RepudiatorScanTime`.
+
+All child processes and threads share the tables. Access is serialized by
+global mutexes of the type `repudiator-shm`, which can be configured with the
+core `Mutex` directive. An in-memory mechanism is recommended over file locks:
+
+```apache
+Mutex pthread repudiator-shm
+# or: Mutex sysvsem repudiator-shm
+```
 
 ### IP reputation
 
@@ -656,6 +689,141 @@ AND
 reputation >= RepudiatorPOWBelowReputation
 ```
 
+## Connection level protection
+
+These checks run when a connection is accepted, before a request is read. They
+complement the request based reputation against connection floods and slow
+requests. All of them are **disabled by default**; enabling them does not
+change the request based reputation rules.
+
+They need httpd 2.4.49 or later. With older versions the directives are
+accepted, a warning is logged and the checks stay disabled.
+
+The checks use the peer address of the TCP connection, not the client IP of a
+request: if a load balancer, a reverse proxy or a CDN forwards the requests
+(`mod_remoteip`), its addresses must be listed in `RepudiatorConnExempt`,
+otherwise the forwarding layer itself is limited and blocked. The settings are
+taken from the server that accepts the connection (the global configuration or
+the first virtual host of the address and port); settings in name based virtual
+hosts are not used here. HTTP/2 streams and mod_proxy backend connections are
+not checked.
+
+### Clients behind NAT and proxies
+
+Many users can share one IP address: carrier-grade NAT of mobile networks,
+company networks, schools, public Wi-Fi or forward proxies. Every measure that
+acts on an IP affects all of them. The connection level checks are designed
+for this:
+
+- they act on the single connection whenever possible: a connection above the
+  limit or a slow request is closed, the other connections of the IP continue;
+- a penalty (`RepudiatorConnLimitReputation`, `RepudiatorSlowReputation`) is
+  optional and moves the reputation of the IP only gradually; it ends with the
+  scan interval once the behaviour stops;
+- the early reject only applies the BLOCK state the request based rules have
+  already reached for the IP, and not in the POW range: users who solve the
+  challenge still get through;
+- slow requests are only penalized when the client has started sending the
+  request: idle keep-alive connections, browser preconnects and stalled TLS
+  handshakes are not penalized;
+- known shared addresses can be excluded with `RepudiatorConnExempt`.
+
+Choose `RepudiatorMaxConnsPerIP` generously: a browser opens up to six HTTP/1.1
+connections per host, so a NAT address with a few hundred users can need
+several hundred connections. Watch the `too many connections` log entries
+before lowering the limit.
+
+#### `RepudiatorEarlyReject`
+
+Closes the connection of a client IP whose reputation is in the BLOCK state
+(within the scan interval) before a request is read. Reputations in the POW
+range (`RepudiatorPOWAboveReputation` to `RepudiatorPOWBelowReputation`) are
+not rejected early, as a client can still pass them by solving the challenge;
+with the default values a connection is therefore rejected early below -1000. Saves the cost of parsing
+and logging requests of blocked clients. Values: `true`, `false`.
+
+Default:
+
+```apache
+RepudiatorEarlyReject false
+```
+
+A blocked IP is rejected until no request or penalty has been recorded for it
+for `RepudiatorScanTime` seconds.
+
+#### `RepudiatorMaxConnsPerIP`
+
+Maximum number of open connections per client IP, counted across all child
+processes. A connection above the limit is closed right away. `0` disables the
+limit.
+
+Default:
+
+```apache
+RepudiatorMaxConnsPerIP 0
+```
+
+A counter is reset at the latest 10 minutes after the first of its connections
+was opened, so it can heal from child processes that were killed without
+cleanup. For IPs whose connections stay open longer (WebSockets, long
+downloads), fewer connections than actually open may be counted.
+
+#### `RepudiatorConnLimitReputation`
+
+Reputation added to the client IP for each connection closed by
+`RepudiatorMaxConnsPerIP`. Negative values lower the reputation. `0` only
+closes the connection.
+
+Default:
+
+```apache
+RepudiatorConnLimitReputation 0
+```
+
+#### `RepudiatorSlowReputation`
+
+Reputation added to the client IP when reading the header or the body of a
+request times out (Slowloris, slow POST). `0` disables the detection.
+
+Default:
+
+```apache
+RepudiatorSlowReputation 0
+```
+
+The timeouts are enforced by `mod_reqtimeout` (`RequestReadTimeout`) or, without
+it, by the core `Timeout`; the module detects them and penalizes the client.
+`mod_reqtimeout` is recommended, as only it limits a request that keeps sending
+single bytes:
+
+```apache
+LoadModule reqtimeout_module modules/mod_reqtimeout.so
+RequestReadTimeout handshake=5 header=20-40,MinRate=500 body=20,MinRate=500
+```
+
+A connection is penalized at most once. WebSocket upgrades and `CONNECT`
+tunnels are not checked after their request header.
+
+#### `RepudiatorConnExempt`
+
+IP addresses or networks (CIDR) excluded from all connection level checks, for
+example load balancers, reverse proxies or known shared addresses. Several
+values can be given, also in several directives.
+
+```apache
+RepudiatorConnExempt 10.0.0.0/8 192.0.2.10 2001:db8::/32
+```
+
+Example:
+
+```apache
+RepudiatorEarlyReject true
+RepudiatorMaxConnsPerIP 200
+RepudiatorConnLimitReputation -10
+RepudiatorSlowReputation -50
+RepudiatorConnExempt 10.0.0.0/8
+```
+
 ## Virtual hosts and configuration inheritance
 
 A `<VirtualHost>` inherits the global server configuration and can extend or
@@ -672,6 +840,9 @@ override it. The effective configuration of a virtual host is built as follows:
 | `RepudiatorStateTemplateFile`, `RepudiatorPOWTemplateFile` | Inherited unless a template was loaded successfully in the virtual host. |
 | `RepudiatorPOWCookiePassphrase` | The virtual-host value if set, otherwise the global value. |
 | `RepudiatorASNDatabase`, `RepudiatorCountryDatabase` | Global only. Always taken from the global configuration; settings in a virtual host are ignored. |
+| `RepudiatorMaxEntries` | Global only. Rejected inside a virtual host (configuration error). |
+| `RepudiatorEarlyReject`, `RepudiatorMaxConnsPerIP`, `RepudiatorConnLimitReputation`, `RepudiatorSlowReputation` | Inherited unless set in the virtual host. Only effective in the server that accepts the connection (global or first virtual host of an address), see [Connection level protection](#connection-level-protection). |
+| `RepudiatorConnExempt` | Additive: global and virtual-host entries all apply. |
 
 A value counts as set as soon as the directive appears in the virtual host, even
 if the value is identical to the built-in default. This makes it possible to
@@ -762,6 +933,12 @@ RepudiatorPOWTemplateFile /path/to/templates/pow.html
 The relevant processing path is:
 
 ```text
+TCP connection
+    |
+    +--> connection level checks (optional): early reject, connection limit,
+    |    slow request detection
+    |
+    v
 HTTP request
     |
     v
@@ -780,7 +957,7 @@ Client IP detection
     +--> IP/network/ASN request counters
     |
     v
-Calculate total reputation
+Calculate total reputation (including connection level penalties)
     |
     +--> OK
     |
@@ -904,6 +1081,10 @@ A normal log entry contains information such as:
 A build with `REP_DEBUG` additionally logs the individual reputation
 components and request counters.
 
+The connection level checks log `connection rejected (BLOCK)` and
+`too many connections` at level `info`, and `slow request header` or
+`slow request body` at level `notice`.
+
 ## fail2ban integration
 
 The repository can be integrated with fail2ban to ban clients that are
@@ -950,6 +1131,7 @@ The module directly includes several source files:
 ```text
 json.c
 sha256.c
+shm_table.c
 pow_template.c
 state_template.c
 ...
@@ -962,6 +1144,7 @@ A typical repository layout is:
 ├── mod_repudiator.c
 ├── json.c
 ├── sha256.c
+├── shm_table.c
 ├── pow_template.c
 ├── state_template.c
 ├── templates/
@@ -973,12 +1156,16 @@ A typical repository layout is:
 
 ## Memory and lifetime considerations
 
-The module maintains request, network and ASN counters in dynamically allocated
-vectors. Network and ASN counters are periodically removed when they have not
-been seen for twice the configured scan interval.
+The module maintains request, network, ASN and connection counters in
+fixed-size hash tables in one shared memory segment (see `RepudiatorMaxEntries`), so all child
+processes see the same counters. Entries expire when they have not been seen for
+twice the configured scan interval; when a table is full, the least recently
+seen entry is replaced. The segment and its mutexes are created by the parent
+process for every configuration generation, so the counters start empty after a
+restart or graceful restart.
 
 Configuration cleanup releases the dynamically allocated reputation vectors,
-regular expressions, request/network/ASN vectors and configured strings.
+regular expressions and configured strings.
 MaxMind databases are registered with APR pool cleanup handlers.
 
 The merged configuration of a virtual host is allocated from the Apache
@@ -1018,7 +1205,9 @@ Recommended practices include:
 The module derives its client IP from Apache's request connection information.
 If Apache is deployed behind a reverse proxy, load balancer or another
 forwarding layer, the Apache client-IP configuration must be correct before
-using reputation decisions based on the client address.
+using reputation decisions based on the client address. The connection level
+checks see the forwarding layer's address instead: list it in
+`RepudiatorConnExempt`.
 
 ## Development
 
@@ -1072,6 +1261,14 @@ When changing reputation rules, test at least:
   must be set (globally or per virtual host) for the module to be active.
 - **MaxMind databases are global only.** Database directives inside a
   `<VirtualHost>` have no effect.
+- **Counters are shared by all child processes.** Request, network and ASN
+  counters used to be kept per child process, so with several children a client
+  was counted only partially. They now live in shared memory, which can make
+  frequency penalties apply sooner. The module allocates about 13 MB of shared
+  memory by default (`RepudiatorMaxEntries`) and uses global mutexes
+  (`Mutex ... repudiator-shm`).
+- **State template JSON has a new field `abuse`** with the penalties of the
+  connection level checks. It is `0` unless these checks are enabled.
 
 ## License
 

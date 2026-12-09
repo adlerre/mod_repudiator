@@ -42,6 +42,8 @@
 #include "apr_anylock.h"
 #include "apr_base64.h"
 #include "apr_escape.h"
+#include "apr_shm.h"
+#include "apr_global_mutex.h"
 #include "httpd.h"
 #include "http_core.h"
 #include "http_config.h"
@@ -49,11 +51,13 @@
 #include "http_main.h"
 #include "http_request.h"
 #include "http_protocol.h"
+#include "http_connection.h"
 #include "util_cookies.h"
-#include "ap_slotmem.h"
+#include "util_mutex.h"
 #include "ap_mpm.h"
 
 #include "json.c"
+#include "shm_table.c"
 #include "sha256.c"
 
 #include "pow_template.c"
@@ -111,12 +115,31 @@ module AP_MODULE_DECLARE_DATA repudiator_module;
 
 #define MAX_BUF_LEN 1000000
 
-// Initial/minimum capacity of the runtime vectors (requests, networks, ASNs)
-#define VEC_MIN_CAPACITY 64
+// Number of request entries (client IPs) in shared memory; networks and ASNs get a fraction of it.
+#define DEFAULT_MAX_ENTRIES             65536
+#define MIN_MAX_ENTRIES                 1024
+#define MAX_MAX_ENTRIES                 (16 * 1024 * 1024)
+#define NETWORK_ENTRIES_DIVISOR         4
+#define ASN_ENTRIES_DIVISOR             16
+#define CONN_ENTRIES_DIVISOR            4
 
-// Initial/minimum number of slots of a hash index. The index is rebuilt with a load factor of <= 0.25 and grown when
-// it exceeds 0.5.
-#define INDEX_MIN_CAPACITY 128
+// Open connections per IP are counted only while a connection holds a slot. The expiry of a counter is set when its
+// first connection opens and not extended afterwards: a counter left too high by a killed child (no cleanup) heals
+// after this time, at the price of undercounting connections that stay open longer (fail-open).
+#define CONN_ENTRY_LIFETIME             600
+
+// Connection level checks need conn_rec->outgoing (httpd 2.4.49) to tell client connections from mod_proxy's
+// backend connections, which run through the same pre_connection hook.
+#if AP_MODULE_MAGIC_AT_LEAST(20120211, 116)
+#define REP_CONN_CHECKS                 1
+#else
+#define REP_CONN_CHECKS                 0
+#endif
+
+#define CONN_INPUT_FILTER               "REPUDIATOR_CONN_IN"
+
+// Mutex type of the shared memory tables, configurable with "Mutex <mech> repudiator-shm"
+#define REP_SHM_MUTEX                   "repudiator-shm"
 
 // Upper bound for the backtracking steps of a single pcre2_match() call. Protects against catastrophic patterns
 // (ReDoS) on attacker controlled input such as the user agent or the URI. PCRE2's built-in default is 10,000,000.
@@ -139,15 +162,11 @@ enum {
     REP_SET_POW_COOKIE_MAXAGE = 1u << 12,
     REP_SET_POW_ABOVE_REPUTATION = 1u << 13,
     REP_SET_POW_BELOW_REPUTATION = 1u << 14,
+    REP_SET_EARLY_REJECT = 1u << 15,
+    REP_SET_MAX_CONNS_PER_IP = 1u << 16,
+    REP_SET_CONN_LIMIT_REPUTATION = 1u << 17,
+    REP_SET_SLOW_REPUTATION = 1u << 18,
 };
-
-// Open addressing hash index (linear probing) over the entries of a runtime vector: maps a key to the position of its
-// entry, so lookups are O(1) instead of a linear search. A slot stores position + 1 (0 = empty). Entries are only
-// removed by compactVector(), after which the index is rebuilt, so no tombstones are needed.
-typedef struct {
-    size_t *slots;
-    size_t capacity; // power of two; 0 = no index, lookups fall back to a linear search
-} hash_index_t;
 
 typedef struct {
     union {
@@ -213,46 +232,41 @@ typedef struct {
     size_t size;
 } status_vector_t;
 
+// Runtime table entries, stored in shared memory (see shm_table.c): they start with a shm_entry_t and hold no
+// pointers.
+
 typedef struct {
+    shm_entry_t e;
     uint32_t asn;
     size_t count;
-    time_t lastSeen;
-    uint64_t hash;
 } asn_count_t;
 
 typedef struct {
-    apr_anylock_t mutex;
-    asn_count_t *data;
-    size_t size;
-    size_t capacity;
-    hash_index_t index;
-    time_t lastClean;
-} asn_count_vector_t;
-
-typedef struct {
+    shm_entry_t e;
     ip_node_t addr;
     size_t count;
-    time_t lastSeen;
-    uint64_t hash;
 } nw_count_t;
 
+// Open connections of one client IP
 typedef struct {
-    apr_anylock_t mutex;
-    nw_count_t *data;
-    size_t size;
-    size_t capacity;
-    hash_index_t index;
-    time_t lastClean;
-} nw_count_vector_t;
+    shm_entry_t e;
+    ip_node_t addr;
+    size_t count;
+} conn_count_t;
 
+// ISO 3166-1 alpha-2 country code plus terminating NUL
+#define COUNTRY_CODE_SIZE 3
+
+// A request entry can be copied as a whole (snapshots). addr also carries the network mask of the MaxMind lookup,
+// i.e. the key of the network entry.
 typedef struct {
+    shm_entry_t e;
+
     uint32_t asn;
-    char *countryCode;
+    char countryCode[COUNTRY_CODE_SIZE];
     ip_node_t addr;
 
     size_t count;
-    time_t lastSeen;
-    uint64_t hash;
 
     double ipReputation;
     double uaReputation;
@@ -260,18 +274,21 @@ typedef struct {
     double asnReputation;
     double countryReputation;
     double statusReputation;
+    // Penalties of the connection level checks (too many connections, slow requests). Not reset by a solved POW
+    // challenge.
+    double abuseReputation;
     double reputation;
 } req_node_t;
 
+// Process local handles of the runtime tables. The shared memory segment and the mutexes are created per
+// configuration generation in the parent (post_config) and inherited by the children.
 typedef struct {
-    apr_pool_t *pool;
-    apr_anylock_t mutex;
-    req_node_t *data;
-    size_t size;
-    size_t capacity;
-    hash_index_t index;
-    time_t lastClean;
-} req_vector_t;
+    apr_shm_t *shm;
+    shm_table_t requests;
+    shm_table_t networks;
+    shm_table_t asns;
+    shm_table_t conns;
+} repudiator_state_t;
 
 // A template, split at its placeholder at configuration time. The value is written between two parts, so no copy of
 // the whole template is needed per request.
@@ -319,11 +336,37 @@ typedef struct {
     int powCookieMaxAge;
     double powAboveReputation;
     double powBelowReputation;
+
+    // Connection level checks; they use the configuration of the connection's base server (see preConnectionHook)
+    int earlyReject;
+    long maxConnsPerIP;
+    double connLimitReputation;
+    double slowReputation;
+    ip_vector_t connExempt;
 } repudiator_config_t;
 
-static asn_count_vector_t *repudiator_asns = NULL;
-static nw_count_vector_t *repudiator_networks = NULL;
-static req_vector_t *repudiator_requests = NULL;
+// Request phases of an HTTP/1.x connection, tracked by the connection input filter
+enum {
+    CONN_PHASE_NONE = 0,
+    CONN_PHASE_HEADER,
+    CONN_PHASE_BODY,
+};
+
+// Per connection state of the connection level checks, allocated from c->pool
+typedef struct {
+    const repudiator_config_t *cfg;
+    ip_node_t addr;
+    int counted;   // holds a slot in the connection counter
+    int phase;     // CONN_PHASE_*
+    int dataSeen;  // header phase: data of the request has arrived
+    int penalized; // a connection is penalized at most once
+} conn_ctx_t;
+
+static repudiator_state_t repudiator_state;
+
+// RepudiatorMaxEntries (global only); reset to the default in pre_config, so a removed directive takes effect on
+// restart.
+static size_t repudiator_max_entries = DEFAULT_MAX_ENTRIES;
 
 #ifdef PCRE2
 // Shared match context (only read while matching, so it may be used by all threads). Created at configuration time.
@@ -397,6 +440,12 @@ static int ipv6PrefixToMask(unsigned prefix, struct in6_addr *mask);
 
 static int isInRange(const ip_node_t *range, const ip_node_t *ipNode);
 
+static int sameIP(const ip_node_t *a, const ip_node_t *b);
+
+static int ipMatches(const ip_node_t *node, const ip_node_t *ipNode);
+
+static __attribute__((unused)) int ipInList(const ip_vector_t *list, const ip_node_t *ipNode);
+
 static int convertAddress(const char *addr, ip_node_t *ipNode);
 
 static char const *getClientIp(const request_rec *r);
@@ -429,48 +478,45 @@ static uint32_t lookupIPInfo(const MMDB_s *mmdb, ip_node_t *node);
 
 static char *lookupCountryInfo(apr_pool_t *p, const MMDB_s *mmdb, const ip_node_t *node);
 
-static long findRequest(const req_vector_t *requests, const ip_node_t *ip);
+// State store: all access to the runtime tables (requests, networks, ASNs) goes through these functions. They lock
+// internally and only hand out snapshots, never pointers into the tables.
 
 static int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, uint32_t asn, const char *countryCode,
                       const char *userAgent, const char *uri, time_t timestamp, req_node_t *out);
 
+static int getRequest(const ip_node_t *ip, req_node_t *out);
+
 static void storeRequestReputation(const ip_node_t *ip, double reputation, int powPassed);
 
-static int growVector(void **data, size_t size, size_t *capacity, size_t elemSize);
+static void addRequestStatusReputation(const ip_node_t *ip, double reputation);
 
-typedef int (*index_match_fn)(const void *elem, const void *key);
+static int incNetworkCount(const ip_node_t *addr, time_t update, time_t scanTime);
+
+static size_t getNetworkCount(const ip_node_t *addr);
+
+static int incASNCount(uint32_t asn, time_t update, time_t scanTime);
+
+static size_t getASNCount(uint32_t asn);
+
+static __attribute__((unused)) void addAbuseReputation(const ip_node_t *ip, double penalty, time_t now, time_t scanTime);
+
+static __attribute__((unused)) int isRejectedEarly(const repudiator_config_t *cfg, const ip_node_t *ip, time_t now);
+
+static __attribute__((unused)) size_t acquireConn(const ip_node_t *ip, time_t now);
+
+static __attribute__((unused)) void releaseConn(const ip_node_t *ip);
+
+static apr_status_t createState(apr_pool_t *pconf, server_rec *s);
+
+static void childInitState(apr_pool_t *p, server_rec *s);
 
 static uint64_t sipHash24(const unsigned char key[HASH_KEY_SIZE], const void *data, size_t len);
 
 static uint64_t hashKey(const void *data, size_t len);
 
-static long indexFind(const hash_index_t *index, const void *data, size_t count, size_t elemSize, size_t hashOffset,
-                      uint64_t hash, const void *key, index_match_fn match);
-
-static void indexFree(hash_index_t *index);
-
-static int indexRebuild(hash_index_t *index, const void *data, size_t count, size_t elemSize, size_t hashOffset);
-
-static int indexAdd(hash_index_t *index, const void *data, size_t count, size_t elemSize, size_t hashOffset);
-
-static size_t compactVector(void **data, size_t size, size_t *capacity, size_t elemSize, size_t lastSeenOffset,
-                            time_t before);
-
-static void cleanRequests(req_vector_t *requests, time_t now, time_t before);
-
-static long findNetwork(const nw_count_vector_t *networks, const ip_node_t *addr);
-
-static int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, time_t update, time_t scanTime);
-
-static void cleanNetworks(nw_count_vector_t *networks, time_t now, time_t before);
-
-static long findASN(const asn_count_vector_t *asns, uint32_t asn);
-
-static int incASNCount(asn_count_vector_t *asns, uint32_t asn, time_t update, time_t scanTime);
-
-static void cleanASNs(asn_count_vector_t *asns, time_t now, time_t before);
-
 static int reputationState(const repudiator_config_t *cfg, double reputation);
+
+static int inPOWRange(const repudiator_config_t *cfg, double reputation);
 
 static double calcReputation(const repudiator_config_t *cfg, const req_node_t *reqNode, int type);
 
@@ -627,103 +673,6 @@ static uint64_t sipHash24(const unsigned char key[HASH_KEY_SIZE], const void *da
 static uint64_t hashKey(const void *data, const size_t len) {
     static const unsigned char zeroKey[HASH_KEY_SIZE] = {0};
     return sipHash24(repudiator_hash_key != NULL ? repudiator_hash_key : zeroKey, data, len);
-}
-
-// Returns the position of the entry matching key, or -1. Without an index (OOM) a linear search is done instead.
-static long indexFind(const hash_index_t *index, const void *data, const size_t count, const size_t elemSize,
-                      const size_t hashOffset, const uint64_t hash, const void *key, const index_match_fn match) {
-    const char *base = data;
-
-    if (index->capacity == 0) {
-        for (size_t i = 0; i < count; ++i) {
-            if (match(base + i * elemSize, key)) {
-                return (long) i;
-            }
-        }
-        return -1;
-    }
-
-    // terminates: the load factor is kept <= 0.5, so there is always an empty slot
-    const size_t mask = index->capacity - 1;
-    for (size_t i = (size_t) hash & mask;; i = (i + 1) & mask) {
-        const size_t slot = index->slots[i];
-        if (slot == 0) {
-            return -1;
-        }
-
-        const char *elem = base + (slot - 1) * elemSize;
-        uint64_t elemHash;
-        memcpy(&elemHash, elem + hashOffset, sizeof(elemHash));
-
-        if (elemHash == hash && match(elem, key)) {
-            return (long) (slot - 1);
-        }
-    }
-}
-
-static void indexInsert(hash_index_t *index, const size_t pos, const uint64_t hash) {
-    const size_t mask = index->capacity - 1;
-    size_t i = (size_t) hash & mask;
-    while (index->slots[i] != 0) {
-        i = (i + 1) & mask;
-    }
-    index->slots[i] = pos + 1;
-}
-
-static void indexFree(hash_index_t *index) {
-    free(index->slots);
-    index->slots = NULL;
-    index->capacity = 0;
-}
-
-// (Re)builds the index for all entries. On OOM the index is dropped and lookups fall back to a linear search, so the
-// result is always correct. Returns 0 on success, -1 on OOM.
-static int indexRebuild(hash_index_t *index, const void *data, const size_t count, const size_t elemSize,
-                        const size_t hashOffset) {
-    size_t capacity = INDEX_MIN_CAPACITY;
-    while (capacity / 4 < count) {
-        if (capacity > SIZE_MAX / 2 / sizeof(*index->slots)) {
-            indexFree(index);
-            return -1;
-        }
-        capacity *= 2;
-    }
-
-    if (capacity != index->capacity) {
-        size_t *slots = calloc(capacity, sizeof(*slots));
-        if (slots == NULL) {
-            indexFree(index);
-            return -1;
-        }
-        free(index->slots);
-        index->slots = slots;
-        index->capacity = capacity;
-    } else {
-        memset(index->slots, 0, capacity * sizeof(*index->slots));
-    }
-
-    const char *base = data;
-    for (size_t i = 0; i < count; ++i) {
-        uint64_t hash;
-        memcpy(&hash, base + i * elemSize + hashOffset, sizeof(hash));
-        indexInsert(index, i, hash);
-    }
-
-    return 0;
-}
-
-// Adds the last entry (position count - 1) to the index, growing it if the load factor would exceed 0.5.
-static int indexAdd(hash_index_t *index, const void *data, const size_t count, const size_t elemSize,
-                    const size_t hashOffset) {
-    if (index->capacity == 0 || count > index->capacity / 2) {
-        return indexRebuild(index, data, count, elemSize, hashOffset);
-    }
-
-    uint64_t hash;
-    memcpy(&hash, (const char *) data + (count - 1) * elemSize + hashOffset, sizeof(hash));
-    indexInsert(index, count - 1, hash);
-
-    return 0;
 }
 
 // Only local absolute paths are allowed as redirect target. Rejects protocol relative URLs ("//host", "/\host")
@@ -980,6 +929,30 @@ static int isInRange(const ip_node_t *range, const ip_node_t *ipNode) {
     ipv6ApplyMask(&ip, &range->mask.v6);
 
     return memcmp(&ip, &network, sizeof(network)) == 0;
+}
+
+static int sameIP(const ip_node_t *a, const ip_node_t *b) {
+    if (a->family != b->family) {
+        return 0;
+    }
+
+    return a->family == AF_INET
+               ? a->ip.v4.s_addr == b->ip.v4.s_addr
+               : memcmp(&a->ip.v6, &b->ip.v6, sizeof(a->ip.v6)) == 0;
+}
+
+// Does ipNode match the address or network node (as parsed by parseIPReputation())?
+static int ipMatches(const ip_node_t *node, const ip_node_t *ipNode) {
+    return node->family == ipNode->family && (sameIP(node, ipNode) || isInRange(node, ipNode));
+}
+
+static int ipInList(const ip_vector_t *list, const ip_node_t *ipNode) {
+    for (size_t i = 0; i < list->size; ++i) {
+        if (ipMatches(&list->data[i], ipNode)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // Returns 0 on success, -1 if the address is missing or invalid.
@@ -1242,13 +1215,8 @@ static int parseStatusReputation(status_vector_t *statusVector, const char *ret,
 double calcIPReputation(const ip_vector_t *ipReputation, const ip_node_t *ipNode) {
     double rc = 0.0;
     for (size_t i = 0; i < ipReputation->size; ++i) {
-        const ip_node_t *node = &ipReputation->data[i];
-        if (node->family == ipNode->family) {
-            if ((node->family == AF_INET && (node->ip.v4.s_addr == ipNode->ip.v4.s_addr || isInRange(node, ipNode))) ||
-                (node->family == AF_INET6 && (memcmp(&node->ip.v6, &ipNode->ip.v6, sizeof(node->ip.v6)) == 0 ||
-                                              isInRange(node, ipNode)))) {
-                rc += node->reputation;
-            }
+        if (ipMatches(&ipReputation->data[i], ipNode)) {
+            rc += ipReputation->data[i].reputation;
         }
     }
     return rc;
@@ -1442,6 +1410,14 @@ char *lookupCountryInfo(apr_pool_t *p, const MMDB_s *mmdb, const ip_node_t *node
     return NULL;
 }
 
+// --------------------------------------------------------------------------------------------------------------------
+// State store
+// --------------------------------------------------------------------------------------------------------------------
+
+static time_t stateNow(void) {
+    return (time_t) apr_time_sec(apr_time_now());
+}
+
 static uint64_t hashRequestKey(const ip_node_t *ip) {
     return ip->family == AF_INET
                ? hashKey(&ip->ip.v4, sizeof(ip->ip.v4))
@@ -1449,30 +1425,14 @@ static uint64_t hashRequestKey(const ip_node_t *ip) {
 }
 
 static int matchRequest(const void *elem, const void *key) {
-    const req_node_t *node = elem;
-    const ip_node_t *ip = key;
-
-    if (node->addr.family != ip->family) {
-        return 0;
-    }
-
-    return ip->family == AF_INET
-               ? node->addr.ip.v4.s_addr == ip->ip.v4.s_addr
-               : memcmp(&node->addr.ip.v6, &ip->ip.v6, sizeof(ip->ip.v6)) == 0;
+    return sameIP(&((const req_node_t *) elem)->addr, key);
 }
 
-static long findRequestHashed(const req_vector_t *requests, const ip_node_t *ip, const uint64_t hash) {
-    return indexFind(&requests->index, requests->data, requests->size, sizeof(*(requests->data)),
-                     offsetof(req_node_t, hash), hash, ip, matchRequest);
+static req_node_t *findRequest(const ip_node_t *ip, const time_t now) {
+    return shmTableFind(&repudiator_state.requests, hashRequestKey(ip), ip, matchRequest, now);
 }
 
-long findRequest(const req_vector_t *requests, const ip_node_t *ip) {
-    return findRequestHashed(requests, ip, hashRequestKey(ip));
-}
-
-// Adds/updates the request entry for ip and stores a snapshot of it in *out. A snapshot is returned instead of a
-// pointer because the vector may be reallocated or compacted by other threads (or cleanRequests()) once the mutex
-// is released. Returns 0 on success, -1 on error.
+// Adds/updates the request entry for ip and stores a snapshot of it in *out. Returns 0 on success, -1 on error.
 int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32_t asn,
                const char *countryCode, const char *userAgent,
                const char *uri, const time_t timestamp, req_node_t *out) {
@@ -1486,52 +1446,41 @@ int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32
     const double asnRep = calcASNReputation(&cfg->asnReputation, asn);
     const double countryRep = calcCountryReputation(&cfg->countryReputation, countryCode);
 
-    apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
-    if (rv != APR_SUCCESS) {
+    const shm_table_t *t = &repudiator_state.requests;
+    if (shmTableLock(t) != APR_SUCCESS) {
         return -1;
     }
 
-    const uint64_t hash = hashRequestKey(ip);
-    const long idx = findRequestHashed(repudiator_requests, ip, hash);
+    int created;
+    req_node_t *node = shmTableUpsert(t, hashRequestKey(ip), ip, matchRequest, timestamp, &created);
 
-    if (idx == -1) {
-        if (growVector((void **) &repudiator_requests->data, repudiator_requests->size,
-                       &repudiator_requests->capacity, sizeof(*(repudiator_requests->data))) != 0) {
-            APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
-            return -1;
+    const int inWindow = !created && node->e.lastSeen > timestamp - cfg->scanTime;
+
+    if (!inWindow || node->count == 0) {
+        // New entry, expired scan window (start over, including the status code based reputation) or an entry
+        // created by a connection level penalty (count 0), whose penalty stays within the scan window.
+        const shm_entry_t e = node->e;
+        const double abuseRep = inWindow ? node->abuseReputation : 0.0;
+
+        memset(node, 0, sizeof(*node));
+        node->e = e;
+        node->asn = asn;
+        node->addr = *ip;
+        node->count = 1;
+        if (countryCode != NULL) {
+            apr_cpystrn(node->countryCode, countryCode, sizeof(node->countryCode));
         }
-
-        req_node_t *node = &repudiator_requests->data[repudiator_requests->size++];
-        *node = (req_node_t){
-            .asn = asn,
-            .countryCode = countryCode != NULL ? apr_pstrdup(repudiator_requests->pool, countryCode) : NULL,
-            .addr = *ip,
-            .count = 1,
-            .lastSeen = timestamp,
-            .hash = hash
-        };
 
         node->ipReputation = ipRep;
         node->uaReputation = uaRep;
         node->uriReputation = uriRep;
         node->asnReputation = asnRep;
         node->countryReputation = countryRep;
-
-        *out = *node;
-
-        indexAdd(&repudiator_requests->index, repudiator_requests->data, repudiator_requests->size,
-                 sizeof(*(repudiator_requests->data)), offsetof(req_node_t, hash));
-
-        APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
-
-        return 0;
-    }
-
-    req_node_t *node = &repudiator_requests->data[idx];
-
-    if (node->lastSeen > timestamp - cfg->scanTime) {
+        node->abuseReputation = abuseRep;
+        node->reputation = abuseRep;
+    } else {
         if (node->count == SIZE_MAX) {
-            APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
+            shmTableUnlock(t);
             return -1;
         }
         node->count++;
@@ -1540,36 +1489,44 @@ int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32
         node->uriReputation += uriRep;
         node->asnReputation += asnRep;
         node->countryReputation += countryRep;
-    } else {
-        // scan window expired: start over, including the status code based reputation
-        node->count = 1;
-        node->ipReputation = ipRep;
-        node->uaReputation = uaRep;
-        node->uriReputation = uriRep;
-        node->asnReputation = asnRep;
-        node->countryReputation = countryRep;
-        node->statusReputation = 0;
     }
-    node->lastSeen = timestamp;
+    node->e.lastSeen = timestamp;
+    node->e.expires = timestamp + cfg->scanTime * 2;
 
     *out = *node;
 
-    APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
+    shmTableUnlock(t);
 
     return 0;
+}
+
+// Stores a snapshot of the request entry for ip in *out. Returns 0 if found, -1 otherwise.
+static int getRequest(const ip_node_t *ip, req_node_t *out) {
+    const shm_table_t *t = &repudiator_state.requests;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return -1;
+    }
+
+    const req_node_t *node = findRequest(ip, stateNow());
+    if (node != NULL) {
+        *out = *node;
+    }
+
+    shmTableUnlock(t);
+
+    return node != NULL ? 0 : -1;
 }
 
 // Writes the computed reputation back into the shared request entry. If powPassed is set, the content based
 // reputation parts are reset as well (the client solved the POW challenge).
 static void storeRequestReputation(const ip_node_t *ip, const double reputation, const int powPassed) {
-    apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
-    if (rv != APR_SUCCESS) {
+    const shm_table_t *t = &repudiator_state.requests;
+    if (shmTableLock(t) != APR_SUCCESS) {
         return;
     }
 
-    const long idx = findRequest(repudiator_requests, ip);
-    if (idx != -1) {
-        req_node_t *node = &repudiator_requests->data[idx];
+    req_node_t *node = findRequest(ip, stateNow());
+    if (node != NULL) {
         if (powPassed) {
             node->uaReputation = 0;
             node->uriReputation = 0;
@@ -1580,101 +1537,22 @@ static void storeRequestReputation(const ip_node_t *ip, const double reputation,
         node->reputation = reputation;
     }
 
-    APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
+    shmTableUnlock(t);
 }
 
-// Makes room for at least one more element. The capacity is doubled when full, so appending is amortized O(1)
-// instead of a realloc() per new entry. Returns 0 on success, -1 on OOM (the vector is left untouched).
-static int growVector(void **data, const size_t size, size_t *capacity, const size_t elemSize) {
-    if (*data != NULL && size < *capacity) {
-        return 0;
-    }
-
-    const size_t newCapacity = *capacity >= VEC_MIN_CAPACITY ? *capacity * 2 : VEC_MIN_CAPACITY;
-    if (newCapacity < *capacity) {
-        return -1;
-    }
-
-    void *tmp = reallocArray(*data, newCapacity, elemSize);
-    if (tmp == NULL) {
-        return -1;
-    }
-
-    *data = tmp;
-    *capacity = newCapacity;
-
-    return 0;
-}
-
-// Removes all entries with lastSeen < before in a single pass (O(n)). The array is only shrunk if it is used to less
-// than a quarter, so a fluctuating number of entries doesn't cause a realloc() on every cleanup. Returns the new
-// number of entries; *data is set to NULL if none are left.
-static size_t compactVector(void **data, const size_t size, size_t *capacity, const size_t elemSize,
-                            const size_t lastSeenOffset, const time_t before) {
-    char *base = *data;
-    size_t keep = 0;
-
-    if (base == NULL) {
-        *capacity = 0;
-        return 0;
-    }
-
-    for (size_t i = 0; i < size; ++i) {
-        char *elem = base + i * elemSize;
-        time_t lastSeen;
-        memcpy(&lastSeen, elem + lastSeenOffset, sizeof(lastSeen));
-
-        if (lastSeen >= before) {
-            if (keep != i) {
-                memcpy(base + keep * elemSize, elem, elemSize);
-            }
-            ++keep;
-        }
-    }
-
-    if (keep == 0) {
-        free(base);
-        *data = NULL;
-        *capacity = 0;
-        return 0;
-    }
-
-    if (*capacity > VEC_MIN_CAPACITY && keep < *capacity / 4) {
-        size_t newCapacity = keep * 2;
-        if (newCapacity < VEC_MIN_CAPACITY) {
-            newCapacity = VEC_MIN_CAPACITY;
-        }
-
-        /* Shrinking is an optimization only; failure must not corrupt the live vector. */
-        void *tmp = reallocArray(base, newCapacity, elemSize);
-        if (tmp != NULL) {
-            *data = tmp;
-            *capacity = newCapacity;
-        }
-    }
-
-    return keep;
-}
-
-static void cleanRequests(req_vector_t *requests, const time_t now, const time_t before) {
-    apr_status_t rv = APR_ANYLOCK_LOCK(&(requests->mutex));
-    if (rv != APR_SUCCESS) {
+// Adds the HTTP status code based reputation to the request entry for ip (if any).
+static void addRequestStatusReputation(const ip_node_t *ip, const double reputation) {
+    const shm_table_t *t = &repudiator_state.requests;
+    if (shmTableLock(t) != APR_SUCCESS) {
         return;
     }
 
-    // At most once per second (timestamps have second resolution); checked under the mutex
-    if (requests->lastClean != now) {
-        requests->lastClean = now;
-        const size_t oldSize = requests->size;
-        requests->size = compactVector((void **) &requests->data, requests->size, &requests->capacity,
-                                  sizeof(*(requests->data)), offsetof(req_node_t, lastSeen), before);
-        if (requests->size != oldSize) {
-            // positions have changed
-            indexRebuild(&requests->index, requests->data, requests->size, sizeof(*(requests->data)), offsetof(req_node_t, hash));
-        }
+    req_node_t *node = findRequest(ip, stateNow());
+    if (node != NULL) {
+        node->statusReputation += reputation;
     }
 
-    APR_ANYLOCK_UNLOCK(&(requests->mutex));
+    shmTableUnlock(t);
 }
 
 // A network is identified by its (masked) address and its mask, both as returned by the MaxMind lookup.
@@ -1708,73 +1586,44 @@ static int matchNetwork(const void *elem, const void *key) {
     return sameMask && isInRange(&node->addr, addr);
 }
 
-static long findNetworkHashed(const nw_count_vector_t *networks, const ip_node_t *addr, const uint64_t hash) {
-    return indexFind(&networks->index, networks->data, networks->size, sizeof(*(networks->data)),
-                     offsetof(nw_count_t, hash), hash, addr, matchNetwork);
-}
-
-long findNetwork(const nw_count_vector_t *networks, const ip_node_t *addr) {
-    return findNetworkHashed(networks, addr, hashNetworkKey(addr));
-}
-
-int incNetworkCount(nw_count_vector_t *networks, const ip_node_t *addr, const time_t update,
-                    const time_t scanTime) {
-    apr_status_t rv = APR_ANYLOCK_LOCK(&(networks->mutex));
-    if (rv != APR_SUCCESS) {
+int incNetworkCount(const ip_node_t *addr, const time_t update, const time_t scanTime) {
+    const shm_table_t *t = &repudiator_state.networks;
+    if (shmTableLock(t) != APR_SUCCESS) {
         return -1;
     }
 
-    const uint64_t hash = hashNetworkKey(addr);
-    const long idx = findNetworkHashed(networks, addr, hash);
-    if (idx != -1) {
-        nw_count_t *node = &networks->data[idx];
-        if (node->lastSeen < update - scanTime)
-            node->count = 1;
-        else
-            node->count++;
-        node->lastSeen = update;
+    int created;
+    nw_count_t *node = shmTableUpsert(t, hashNetworkKey(addr), addr, matchNetwork, update, &created);
+
+    if (created) {
+        node->addr = *addr;
+        node->count = 1;
+    } else if (node->e.lastSeen < update - scanTime) {
+        node->count = 1;
     } else {
-        if (growVector((void **) &networks->data, networks->size, &networks->capacity,
-                       sizeof(*(networks->data))) != 0) {
-            APR_ANYLOCK_UNLOCK(&(networks->mutex));
-            return -1;
-        }
-
-        networks->data[networks->size++] = (nw_count_t){
-            .addr = *addr,
-            .count = 1,
-            .lastSeen = update,
-            .hash = hash
-        };
-
-        indexAdd(&networks->index, networks->data, networks->size, sizeof(*(networks->data)),
-                 offsetof(nw_count_t, hash));
+        node->count++;
     }
+    node->e.lastSeen = update;
+    node->e.expires = update + scanTime * 2;
 
-    APR_ANYLOCK_UNLOCK(&(networks->mutex));
+    shmTableUnlock(t);
 
     return 0;
 }
 
-void cleanNetworks(nw_count_vector_t *networks, const time_t now, const time_t before) {
-    apr_status_t rv = APR_ANYLOCK_LOCK(&(networks->mutex));
-    if (rv != APR_SUCCESS) {
-        return;
+// Current request count of the network addr belongs to (addr must carry the mask of the MaxMind lookup).
+static size_t getNetworkCount(const ip_node_t *addr) {
+    const shm_table_t *t = &repudiator_state.networks;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return 0;
     }
 
-    // At most once per second (timestamps have second resolution); checked under the mutex
-    if (networks->lastClean != now) {
-        networks->lastClean = now;
-        const size_t oldSize = networks->size;
-        networks->size = compactVector((void **) &networks->data, networks->size, &networks->capacity,
-                                  sizeof(*(networks->data)), offsetof(nw_count_t, lastSeen), before);
-        if (networks->size != oldSize) {
-            // positions have changed
-            indexRebuild(&networks->index, networks->data, networks->size, sizeof(*(networks->data)), offsetof(nw_count_t, hash));
-        }
-    }
+    const nw_count_t *node = shmTableFind(t, hashNetworkKey(addr), addr, matchNetwork, stateNow());
+    const size_t count = node != NULL ? node->count : 0;
 
-    APR_ANYLOCK_UNLOCK(&(networks->mutex));
+    shmTableUnlock(t);
+
+    return count;
 }
 
 static uint64_t hashASNKey(const uint32_t asn) {
@@ -1785,71 +1634,219 @@ static int matchASN(const void *elem, const void *key) {
     return ((const asn_count_t *) elem)->asn == *(const uint32_t *) key;
 }
 
-static long findASNHashed(const asn_count_vector_t *asns, const uint32_t asn, const uint64_t hash) {
-    return indexFind(&asns->index, asns->data, asns->size, sizeof(*(asns->data)), offsetof(asn_count_t, hash), hash,
-                     &asn, matchASN);
-}
-
-long findASN(const asn_count_vector_t *asns, const uint32_t asn) {
-    return findASNHashed(asns, asn, hashASNKey(asn));
-}
-
-int incASNCount(asn_count_vector_t *asns, const uint32_t asn, const time_t update, const time_t scanTime) {
-    apr_status_t rv = APR_ANYLOCK_LOCK(&(asns->mutex));
-    if (rv != APR_SUCCESS) {
-        return 0;
+int incASNCount(const uint32_t asn, const time_t update, const time_t scanTime) {
+    const shm_table_t *t = &repudiator_state.asns;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return -1;
     }
 
-    const uint64_t hash = hashASNKey(asn);
-    const long idx = findASNHashed(asns, asn, hash);
+    int created;
+    asn_count_t *node = shmTableUpsert(t, hashASNKey(asn), &asn, matchASN, update, &created);
 
-    if (idx != -1) {
-        asn_count_t *node = &asns->data[idx];
-        if (node->lastSeen < update - scanTime)
-            node->count = 1;
-        else
-            node->count++;
-        node->lastSeen = update;
+    if (created) {
+        node->asn = asn;
+        node->count = 1;
+    } else if (node->e.lastSeen < update - scanTime) {
+        node->count = 1;
     } else {
-        if (growVector((void **) &asns->data, asns->size, &asns->capacity, sizeof(*(asns->data))) != 0) {
-            APR_ANYLOCK_UNLOCK(&(asns->mutex));
-            return -1;
-        }
-
-        asns->data[asns->size++] = (asn_count_t){
-            .asn = asn,
-            .count = 1,
-            .lastSeen = update,
-            .hash = hash
-        };
-
-        indexAdd(&asns->index, asns->data, asns->size, sizeof(*(asns->data)), offsetof(asn_count_t, hash));
+        node->count++;
     }
+    node->e.lastSeen = update;
+    node->e.expires = update + scanTime * 2;
 
-    APR_ANYLOCK_UNLOCK(&(asns->mutex));
+    shmTableUnlock(t);
 
     return 0;
 }
 
-void cleanASNs(asn_count_vector_t *asns, const time_t now, const time_t before) {
-    apr_status_t rv = APR_ANYLOCK_LOCK(&(asns->mutex));
-    if (rv != APR_SUCCESS) {
+// Current request count of the ASN.
+static size_t getASNCount(const uint32_t asn) {
+    const shm_table_t *t = &repudiator_state.asns;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return 0;
+    }
+
+    const asn_count_t *node = shmTableFind(t, hashASNKey(asn), &asn, matchASN, stateNow());
+    const size_t count = node != NULL ? node->count : 0;
+
+    shmTableUnlock(t);
+
+    return count;
+}
+
+// Adds a penalty of the connection level checks to the request entry of ip. The entry is created if needed (count 0:
+// the client may not have completed a request yet). The stored reputation is updated right away, so the early reject
+// takes effect without another request.
+static void addAbuseReputation(const ip_node_t *ip, const double penalty, const time_t now, const time_t scanTime) {
+    const shm_table_t *t = &repudiator_state.requests;
+    if (shmTableLock(t) != APR_SUCCESS) {
         return;
     }
 
-    // At most once per second (timestamps have second resolution); checked under the mutex
-    if (asns->lastClean != now) {
-        asns->lastClean = now;
-        const size_t oldSize = asns->size;
-        asns->size = compactVector((void **) &asns->data, asns->size, &asns->capacity,
-                                  sizeof(*(asns->data)), offsetof(asn_count_t, lastSeen), before);
-        if (asns->size != oldSize) {
-            // positions have changed
-            indexRebuild(&asns->index, asns->data, asns->size, sizeof(*(asns->data)), offsetof(asn_count_t, hash));
-        }
+    int created;
+    req_node_t *node = shmTableUpsert(t, hashRequestKey(ip), ip, matchRequest, now, &created);
+
+    if (created || node->e.lastSeen <= now - scanTime) {
+        const shm_entry_t e = node->e;
+        memset(node, 0, sizeof(*node));
+        node->e = e;
+        node->addr = *ip;
+    }
+    node->abuseReputation += penalty;
+    node->reputation += penalty;
+    node->e.lastSeen = now;
+    node->e.expires = now + scanTime * 2;
+
+    shmTableUnlock(t);
+}
+
+// Is the last reputation of ip within the scan window in the BLOCK state of cfg? Reputations in the POW range are
+// excluded: a client that solved the challenge passes the request based check, e.g. a user behind the same NAT as an
+// abusive client.
+static int isRejectedEarly(const repudiator_config_t *cfg, const ip_node_t *ip, const time_t now) {
+    const shm_table_t *t = &repudiator_state.requests;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return 0;
     }
 
-    APR_ANYLOCK_UNLOCK(&(asns->mutex));
+    const req_node_t *node = findRequest(ip, now);
+    const int rejected = node != NULL && node->e.lastSeen > now - cfg->scanTime
+                         && reputationState(cfg, node->reputation) == REP_BLOCK
+                         && !inPOWRange(cfg, node->reputation);
+
+    shmTableUnlock(t);
+
+    return rejected;
+}
+
+static int matchConn(const void *elem, const void *key) {
+    return sameIP(&((const conn_count_t *) elem)->addr, key);
+}
+
+// Counts a new connection of ip. Returns the number of its open connections including this one, 0 on error.
+static size_t acquireConn(const ip_node_t *ip, const time_t now) {
+    const shm_table_t *t = &repudiator_state.conns;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return 0;
+    }
+
+    int created;
+    conn_count_t *node = shmTableUpsert(t, hashRequestKey(ip), ip, matchConn, now, &created);
+
+    if (created) {
+        node->addr = *ip;
+    }
+    if (node->count == 0) {
+        node->e.expires = now + CONN_ENTRY_LIFETIME;
+    }
+    node->count++;
+    node->e.lastSeen = now;
+
+    const size_t count = node->count;
+
+    shmTableUnlock(t);
+
+    return count;
+}
+
+// Releases a connection counted by acquireConn(). A counter that expired in the meantime is left alone.
+static void releaseConn(const ip_node_t *ip) {
+    const shm_table_t *t = &repudiator_state.conns;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return;
+    }
+
+    conn_count_t *node = shmTableFind(t, hashRequestKey(ip), ip, matchConn, stateNow());
+    if (node != NULL && node->count > 0) {
+        node->count--;
+    }
+
+    shmTableUnlock(t);
+}
+
+static apr_status_t createStateMutex(shm_table_t *t, const char *instance, apr_pool_t *pconf, server_rec *s) {
+    const apr_status_t rv = ap_global_mutex_create(&t->mutex, NULL, REP_SHM_MUTEX, instance, s, pconf, 0);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, "Couldn't create %s mutex for %s", REP_SHM_MUTEX, instance);
+    }
+    return rv;
+}
+
+// Creates the shared memory segment with the runtime tables and their mutexes. Called in the parent for every
+// configuration generation: children of an older generation keep their mapping and mutexes until they exit, so the
+// state starts empty after a restart (as the per child state did before).
+static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
+    const size_t reqCapacity = shmTableCapacity(repudiator_max_entries);
+    const size_t nwCapacity = shmTableCapacity(repudiator_max_entries / NETWORK_ENTRIES_DIVISOR);
+    const size_t asnCapacity = shmTableCapacity(repudiator_max_entries / ASN_ENTRIES_DIVISOR);
+    const size_t connCapacity = shmTableCapacity(repudiator_max_entries / CONN_ENTRIES_DIVISOR);
+
+    const apr_size_t reqBytes = shmTableBytes(reqCapacity, sizeof(req_node_t));
+    const apr_size_t nwBytes = shmTableBytes(nwCapacity, sizeof(nw_count_t));
+    const apr_size_t asnBytes = shmTableBytes(asnCapacity, sizeof(asn_count_t));
+    const apr_size_t connBytes = shmTableBytes(connCapacity, sizeof(conn_count_t));
+
+    if (reqBytes == 0 || nwBytes == 0 || asnBytes == 0 || connBytes == 0) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s, "RepudiatorMaxEntries %lu is too large",
+                     (unsigned long) repudiator_max_entries);
+        return APR_ENOMEM;
+    }
+
+    const apr_size_t size = reqBytes + nwBytes + asnBytes + connBytes;
+
+    memset(&repudiator_state, 0, sizeof(repudiator_state));
+
+    // Anonymous shared memory is inherited by the children; fall back to a name based segment where unsupported.
+    apr_status_t rv = apr_shm_create(&repudiator_state.shm, size, NULL, pconf);
+    if (rv == APR_ENOTIMPL) {
+        const char *fname = ap_runtime_dir_relative(pconf, "repudiator.shm");
+        apr_shm_remove(fname, pconf);
+        rv = apr_shm_create(&repudiator_state.shm, size, fname, pconf);
+    }
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, "Couldn't create shared memory (%lu bytes)", (unsigned long) size);
+        return rv;
+    }
+
+    char *base = apr_shm_baseaddr_get(repudiator_state.shm);
+    shmTableInit(&repudiator_state.requests, base, reqCapacity, sizeof(req_node_t));
+    shmTableInit(&repudiator_state.networks, base + reqBytes, nwCapacity, sizeof(nw_count_t));
+    shmTableInit(&repudiator_state.asns, base + reqBytes + nwBytes, asnCapacity, sizeof(asn_count_t));
+    shmTableInit(&repudiator_state.conns, base + reqBytes + nwBytes + asnBytes, connCapacity, sizeof(conn_count_t));
+
+    if ((rv = createStateMutex(&repudiator_state.requests, "requests", pconf, s)) != APR_SUCCESS
+        || (rv = createStateMutex(&repudiator_state.networks, "networks", pconf, s)) != APR_SUCCESS
+        || (rv = createStateMutex(&repudiator_state.asns, "asns", pconf, s)) != APR_SUCCESS
+        || (rv = createStateMutex(&repudiator_state.conns, "conns", pconf, s)) != APR_SUCCESS) {
+        return rv;
+    }
+
+    ap_log_error(APLOG_MARK, APLOG_INFO, 0, s,
+                 "Shared memory: %lu bytes (requests: %lu, networks: %lu, ASNs: %lu, connections: %lu slots)",
+                 (unsigned long) size, (unsigned long) reqCapacity, (unsigned long) nwCapacity,
+                 (unsigned long) asnCapacity, (unsigned long) connCapacity);
+
+    return APR_SUCCESS;
+}
+
+static void childInitStateMutex(const shm_table_t *t, const char *instance, apr_pool_t *p, server_rec *s) {
+    if (t->mutex == NULL) {
+        return;
+    }
+
+    apr_global_mutex_t *mutex = t->mutex;
+    const apr_status_t rv = apr_global_mutex_child_init(&mutex, apr_global_mutex_lockfile(mutex), p);
+    if (rv != APR_SUCCESS) {
+        ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, "Couldn't reinitialize %s mutex for %s in child",
+                     REP_SHM_MUTEX, instance);
+    }
+}
+
+static void childInitState(apr_pool_t *p, server_rec *s) {
+    childInitStateMutex(&repudiator_state.requests, "requests", p, s);
+    childInitStateMutex(&repudiator_state.networks, "networks", p, s);
+    childInitStateMutex(&repudiator_state.asns, "asns", p, s);
+    childInitStateMutex(&repudiator_state.conns, "conns", p, s);
 }
 
 int reputationState(const repudiator_config_t *cfg, const double reputation) {
@@ -1872,39 +1869,19 @@ int reputationState(const repudiator_config_t *cfg, const double reputation) {
     return REP_OK;
 }
 
-double calcReputation(const repudiator_config_t *cfg, const req_node_t *reqNode, const int type) {
-    apr_status_t rv;
-    long idx;
-    double res;
+// Is the reputation in the range in which a client is sent to the POW challenge?
+static int inPOWRange(const repudiator_config_t *cfg, const double reputation) {
+    return reputation < cfg->powAboveReputation && reputation >= cfg->powBelowReputation;
+}
 
+double calcReputation(const repudiator_config_t *cfg, const req_node_t *reqNode, const int type) {
     switch (type) {
         case 1:
             return cfg->perIPReputation * (double) reqNode->count;
         case 2:
-            rv = APR_ANYLOCK_LOCK(&(repudiator_networks->mutex));
-            if (rv != APR_SUCCESS) {
-                return 0.0;
-            }
-            idx = findNetwork(repudiator_networks, &reqNode->addr);
-            res = idx != -1
-                      ? cfg->perNetworkReputation * (double) repudiator_networks->data[idx].count
-                      : 0;
-
-            APR_ANYLOCK_UNLOCK(&(repudiator_networks->mutex));
-            return res;
+            return cfg->perNetworkReputation * (double) getNetworkCount(&reqNode->addr);
         case 3:
-            rv = APR_ANYLOCK_LOCK(&(repudiator_asns->mutex));
-            if (rv != APR_SUCCESS) {
-                return 0.0;
-            }
-
-            idx = findASN(repudiator_asns, reqNode->asn);
-            res = reqNode->asn != 0 && idx != -1
-                      ? cfg->perASNReputation * (double) repudiator_asns->data[idx].count
-                      : 0.0;
-
-            APR_ANYLOCK_UNLOCK(&(repudiator_asns->mutex));
-            return res;
+            return reqNode->asn != 0 ? cfg->perASNReputation * (double) getASNCount(reqNode->asn) : 0.0;
         default:
             return (reqNode->ipReputation + reqNode->uaReputation + reqNode->uriReputation + reqNode->asnReputation +
                     reqNode->countryReputation) / (double) reqNode->count;
@@ -1932,14 +1909,14 @@ static int accessChecker(request_rec *r) {
         const char *countryCode = lookupCountryInfo(r->pool, cfg->mmdbCountry, &addr);
         const char *userAgent = apr_table_get(r->headers_in, "user-agent");
 
-        incASNCount(repudiator_asns, asn, t, cfg->scanTime);
-        incNetworkCount(repudiator_networks, &addr, t, cfg->scanTime);
+        incASNCount(asn, t, cfg->scanTime);
+        incNetworkCount(&addr, t, cfg->scanTime);
 
-        // Local snapshot of the shared entry; never keep a pointer into repudiator_requests outside its mutex.
+        // Local snapshot of the shared entry; the state store never hands out pointers into its tables.
         req_node_t reqSnapshot;
         req_node_t *req = &reqSnapshot;
         if (addRequest(cfg, &addr, asn, countryCode, userAgent, r->unparsed_uri, t, req) != 0) {
-            ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't add request: OOM");
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Couldn't update request state");
             return OK;
         }
 
@@ -1948,12 +1925,12 @@ static int accessChecker(request_rec *r) {
         double perNetRep = calcReputation(cfg, req, 2);
         double perASNRep = calcReputation(cfg, req, 3);
 
-        req->reputation = basicRep + perIPRep + perNetRep + perASNRep + req->statusReputation;
+        req->reputation = basicRep + perIPRep + perNetRep + perASNRep + req->statusReputation + req->abuseReputation;
         storeRequestReputation(&addr, req->reputation, 0);
 
         int repState = reputationState(cfg, req->reputation);
 
-        if (req->reputation < cfg->powAboveReputation && req->reputation >= cfg->powBelowReputation) {
+        if (inPOWRange(cfg, req->reputation)) {
             if (powCookieHandler(r) != OK) {
                 ap_cookie_remove(r, POW_PASSED_COOKIE, NULL, r->headers_out, r->err_headers_out, NULL);
 
@@ -1977,23 +1954,16 @@ static int accessChecker(request_rec *r) {
             perNetRep = calcReputation(cfg, req, 2);
             perASNRep = calcReputation(cfg, req, 3);
 
-            req->reputation = basicRep + perIPRep + perNetRep + perASNRep + req->statusReputation;
+            req->reputation = basicRep + perIPRep + perNetRep + perASNRep + req->statusReputation + req->abuseReputation;
             storeRequestReputation(&addr, req->reputation, 1);
 
             repState = reputationState(cfg, req->reputation);
         }
 
 #ifdef REP_DEBUG
-        long idx = findNetwork(repudiator_networks, &addr);
-        const size_t nwCount = idx != -1 ? repudiator_networks->data[idx].count : 0;
-
-        idx = findASN(repudiator_asns, req->asn);
-        const size_t asnCount = idx != -1 ? repudiator_asns->data[idx].count : 0;
+        const size_t nwCount = getNetworkCount(&addr);
+        const size_t asnCount = getASNCount(req->asn);
 #endif
-
-        cleanASNs(repudiator_asns, t, t - cfg->scanTime * 2);
-        cleanNetworks(repudiator_networks, t, t - cfg->scanTime * 2);
-        cleanRequests(repudiator_requests, t, t - cfg->scanTime * 2);
 
 #ifndef REP_DEBUG
         if (repState != REP_OK) {
@@ -2016,14 +1986,14 @@ static int accessChecker(request_rec *r) {
 
 #ifdef REP_DEBUG
             ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, ap_server_conf,
-                         "%s/%s (%s%s) %s %s \"%s\" - %s (b:%4.2f (%4.2f %4.2f %4.2f %4.2f %4.2f)|ip:%4.2f (%lu)|net:%4.2f (%lu)|asn:%4.2f (%lu) %4.2f)",
+                         "%s/%s (%s%s) %s %s \"%s\" - %s (b:%4.2f (%4.2f %4.2f %4.2f %4.2f %4.2f)|ip:%4.2f (%lu)|net:%4.2f (%lu)|asn:%4.2f (%lu)|abuse:%4.2f %4.2f)",
                          ip, mask, asnStr, countryStr, r->hostname, r->unparsed_uri, userAgent ? userAgent : "-",
                          repState == REP_OK ? "OK" : repState == REP_WARN ? "WARN" : "BLOCK", basicRep,
                          req->ipReputation / req->count, req->uaReputation / req->count,
                          req->uriReputation / req->count, req->countryReputation / req->count, req->statusReputation,
                          perIPRep, req->count, perNetRep,
                          nwCount,
-                         perASNRep, asnCount, req->reputation);
+                         perASNRep, asnCount, req->abuseReputation, req->reputation);
 #else
             ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, ap_server_conf,
                          "%s/%s (%s%s) %s %s \"%s\" - %s (%4.2f)",
@@ -2045,7 +2015,7 @@ static int accessChecker(request_rec *r) {
                 // Allocated from the request pool: no 1 MB stack buffer (and memset) per blocked/warned request
                 char *json = apr_psprintf(
                     r->pool,
-                    "{\"state\": \"%s\", \"warn\": %4.2f, \"block\": %4.2f, \"ip\": %4.2f, \"asn\": %4.2f, \"ua\": %4.2f, \"uri\": %4.2f, \"country\": %4.2f, \"status\": %4.2f, \"perIp\": %4.2f, \"perNet\": %4.2f, \"perASN\": %4.2f}",
+                    "{\"state\": \"%s\", \"warn\": %4.2f, \"block\": %4.2f, \"ip\": %4.2f, \"asn\": %4.2f, \"ua\": %4.2f, \"uri\": %4.2f, \"country\": %4.2f, \"status\": %4.2f, \"abuse\": %4.2f, \"perIp\": %4.2f, \"perNet\": %4.2f, \"perASN\": %4.2f}",
                     repState == REP_WARN ? "warn" : "block",
                     cfg->warnReputation,
                     cfg->blockReputation,
@@ -2055,6 +2025,7 @@ static int accessChecker(request_rec *r) {
                     req->uriReputation / req->count,
                     req->countryReputation / req->count,
                     req->statusReputation,
+                    req->abuseReputation,
                     perIPRep,
                     perNetRep,
                     perASNRep
@@ -2089,14 +2060,9 @@ int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *heade
             return DECLINED;
         }
 
-        apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
-        if (rv != APR_SUCCESS) {
-            return DECLINED;
-        }
-
-        const long idx = findRequest(repudiator_requests, &addr);
-        if (idx != -1) {
-            const req_node_t *req = &repudiator_requests->data[idx];
+        req_node_t reqSnapshot;
+        if (getRequest(&addr, &reqSnapshot) == 0) {
+            const req_node_t *req = &reqSnapshot;
 
             const int repState = reputationState(cfg, req->reputation);
 
@@ -2110,8 +2076,6 @@ int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *heade
 
             apr_table_add(headers, X_HEADER_REPUTATION, apr_pstrdup(r->pool, repStr));
         }
-
-        APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
     }
 
     return OK;
@@ -2125,18 +2089,7 @@ int handleStatusCode(const repudiator_config_t *cfg, request_rec *r) {
             return DECLINED;
         }
 
-        apr_status_t rv = APR_ANYLOCK_LOCK(&(repudiator_requests->mutex));
-        if (rv != APR_SUCCESS) {
-            return DECLINED;
-        }
-
-        const long idx = findRequest(repudiator_requests, &addr);
-        if (idx != -1) {
-            req_node_t *req = &repudiator_requests->data[idx];
-            req->statusReputation += calcStatusReputation(&cfg->statusReputation, r->status);
-        }
-
-        APR_ANYLOCK_UNLOCK(&(repudiator_requests->mutex));
+        addRequestStatusReputation(&addr, calcStatusReputation(&cfg->statusReputation, r->status));
     }
 
     return OK;
@@ -2752,6 +2705,14 @@ static int counterStats(request_rec *r) {
 // --------------------------------------------------------------------------------------------------------------------
 
 static int preConfigHook(apr_pool_t *mp, apr_pool_t *mp_log, apr_pool_t *mp_temp) {
+    repudiator_max_entries = DEFAULT_MAX_ENTRIES;
+
+    // Must be registered in pre_config, so the "Mutex" directive accepts the type
+    const apr_status_t rv = ap_mutex_register(mp, REP_SHM_MUTEX, NULL, APR_LOCK_DEFAULT, 0);
+    if (rv != APR_SUCCESS) {
+        return rv;
+    }
+
     void *data = NULL;
     const char *key = "repudiator-pre-config-init-flag";
     int first_time = 0;
@@ -2794,38 +2755,9 @@ static int postConfigHook(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp
 
     ap_mpm_query(AP_MPMQ_MAX_THREADS, &mpm_threads);
 
-    const char *ra = "repudiator_asns";
-    const char *rn = "repudiator_networks";
-    const char *rr = "repudiator_requests";
     const char *rc = "repudiator_counters";
 
     apr_pool_t *pproc = s->process->pool;
-
-    apr_pool_userdata_get((void *) &repudiator_asns, ra, pproc);
-    if (!repudiator_asns) {
-        if (!((repudiator_asns = apr_pcalloc(pproc, sizeof(asn_count_vector_t)))))
-            return APR_ENOMEM;
-
-        apr_pool_userdata_set(repudiator_asns, ra, apr_pool_cleanup_null, pproc);
-    }
-
-    apr_pool_userdata_get((void *) &repudiator_networks, rn, pproc);
-    if (!repudiator_networks) {
-        if (!((repudiator_networks = apr_pcalloc(pproc, sizeof(nw_count_vector_t)))))
-            return APR_ENOMEM;
-
-        apr_pool_userdata_set(repudiator_networks, rn, apr_pool_cleanup_null, pproc);
-    }
-
-    apr_pool_userdata_get((void *) &repudiator_requests, rr, pproc);
-    if (!repudiator_requests) {
-        if (!((repudiator_requests = apr_pcalloc(pproc, sizeof(req_vector_t)))))
-            return APR_ENOMEM;
-
-        apr_pool_create(&repudiator_requests->pool, pproc);
-
-        apr_pool_userdata_set(repudiator_requests, rr, apr_pool_cleanup_null, pproc);
-    }
 
     apr_pool_userdata_get((void *) &repudiator_counters, rc, pproc);
     if (!repudiator_counters) {
@@ -2879,21 +2811,21 @@ static int postConfigHook(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp
 
 #if APR_HAS_THREADS
     if (mpm_threads > 1) {
-        // Without these mutexes the shared vectors would be modified concurrently, so a failure aborts the startup
-        // instead of silently running unprotected.
-        if (createThreadMutex(&repudiator_asns->mutex, "ASNs", pproc, s) != APR_SUCCESS
-            || createThreadMutex(&repudiator_networks->mutex, "networks", pproc, s) != APR_SUCCESS
-            || createThreadMutex(&repudiator_requests->mutex, "requests", pproc, s) != APR_SUCCESS
-            || createThreadMutex(&repudiator_counters->mutex, "counters", pproc, s) != APR_SUCCESS) {
+        // Without this mutex the counters would be modified concurrently, so a failure aborts the startup instead of
+        // silently running unprotected.
+        if (createThreadMutex(&repudiator_counters->mutex, "counters", pproc, s) != APR_SUCCESS) {
             return HTTP_INTERNAL_SERVER_ERROR;
         }
     } else
 #endif
     {
-        repudiator_asns->mutex.type = apr_anylock_none;
-        repudiator_networks->mutex.type = apr_anylock_none;
-        repudiator_requests->mutex.type = apr_anylock_none;
         repudiator_counters->mutex.type = apr_anylock_none;
+    }
+
+    // Runtime tables in shared memory, protected by global mutexes (shared by all children and threads). Without
+    // them the module can't work, so a failure aborts the startup.
+    if (createState(pconf, s) != APR_SUCCESS) {
+        return HTTP_INTERNAL_SERVER_ERROR;
     }
 
     return OK;
@@ -2931,6 +2863,7 @@ static apr_status_t destroyConfig(void *dconfig) {
         free(cfg->asnReputation.data);
         free(cfg->statusReputation.data);
         free(cfg->countryReputation.data);
+        free(cfg->connExempt.data);
     }
     return APR_SUCCESS;
 }
@@ -3063,7 +2996,12 @@ static void *createSrvConf(apr_pool_t *p, __attribute__((unused)) server_rec *s)
         .powDifficulty = DEFAULT_POW_DIFFICULTY,
         .powCookieMaxAge = DEFAULT_POW_COOKIE_MAXAGE,
         .powAboveReputation = DEFAULT_POW_ABOVE_REPUTATION,
-        .powBelowReputation = DEFAULT_POW_BELOW_REPUTATION
+        .powBelowReputation = DEFAULT_POW_BELOW_REPUTATION,
+        .earlyReject = 0,
+        .maxConnsPerIP = 0,
+        .connLimitReputation = 0.0,
+        .slowReputation = 0.0,
+        .connExempt = (ip_vector_t){.data = NULL, .size = 0}
     };
 
     apr_pool_cleanup_register(p, cfg, apr_pool_cleanup_null, destroyConfig);
@@ -3092,6 +3030,7 @@ static void *mergeSrvConf(apr_pool_t *p, void *basev, void *overridesv) {
     mergeASNVector(p, &cfg->asnReputation, &base->asnReputation, &overrides->asnReputation);
     mergeCountryVector(p, &cfg->countryReputation, &base->countryReputation, &overrides->countryReputation);
     mergeStatusVector(p, &cfg->statusReputation, &base->statusReputation, &overrides->statusReputation);
+    mergeIPVector(p, &cfg->connExempt, &base->connExempt, &overrides->connExempt);
 
     cfg->set = base->set | overrides->set;
 
@@ -3118,6 +3057,10 @@ static void *mergeSrvConf(apr_pool_t *p, void *basev, void *overridesv) {
     MERGE_IF_SET(REP_SET_POW_COOKIE_MAXAGE, powCookieMaxAge);
     MERGE_IF_SET(REP_SET_POW_ABOVE_REPUTATION, powAboveReputation);
     MERGE_IF_SET(REP_SET_POW_BELOW_REPUTATION, powBelowReputation);
+    MERGE_IF_SET(REP_SET_EARLY_REJECT, earlyReject);
+    MERGE_IF_SET(REP_SET_MAX_CONNS_PER_IP, maxConnsPerIP);
+    MERGE_IF_SET(REP_SET_CONN_LIMIT_REPUTATION, connLimitReputation);
+    MERGE_IF_SET(REP_SET_SLOW_REPUTATION, slowReputation);
 
 #undef MERGE_IF_SET
 
@@ -3405,6 +3348,28 @@ static const char *setScanTime(cmd_parms *cmd, __attribute__((unused)) void *dco
     return NULL;
 }
 
+static const char *setMaxEntries(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    // The tables are shared by all virtual hosts
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+
+    char *endptr;
+    long n;
+
+    errno = 0;
+    n = strtol(value, &endptr, 0);
+    if (errno || *endptr != '\0' || n < MIN_MAX_ENTRIES || n > MAX_MAX_ENTRIES) {
+        return apr_psprintf(cmd->pool, "Invalid RepudiatorMaxEntries value '%s', expected %d to %d.",
+                            value, MIN_MAX_ENTRIES, MAX_MAX_ENTRIES);
+    }
+
+    repudiator_max_entries = (size_t) n;
+
+    return NULL;
+}
+
 static const char *setWarnHttpReply(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
     cfg->set |= REP_SET_WARN_HTTP_REPLY;
@@ -3623,6 +3588,103 @@ static const char *setPOWBelowReputation(cmd_parms *cmd, __attribute__((unused))
     return NULL;
 }
 
+// Logs once that the connection level checks are not available with this httpd version
+static void connChecksSupported(const char *directive) {
+#if !REP_CONN_CHECKS
+    static int warned = 0;
+    if (!warned) {
+        warned = 1;
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                     "%s: module was built against httpd headers older than 2.4.49, "
+                     "connection level checks are disabled", directive);
+    }
+#else
+    (void) directive;
+#endif
+}
+
+static const char *setEarlyReject(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    cfg->set |= REP_SET_EARLY_REJECT;
+    connChecksSupported("RepudiatorEarlyReject");
+
+    if (strcmp("true", value) == 0) {
+        cfg->earlyReject = 1;
+    } else if (strcmp("false", value) == 0) {
+        cfg->earlyReject = 0;
+    } else {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                     "Invalid RepudiatorEarlyReject value '%s', early reject disabled.", value);
+        cfg->earlyReject = 0;
+    }
+
+    return NULL;
+}
+
+static const char *setMaxConnsPerIP(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    cfg->set |= REP_SET_MAX_CONNS_PER_IP;
+    connChecksSupported("RepudiatorMaxConnsPerIP");
+    char *endptr;
+    long n;
+
+    errno = 0;
+    n = strtol(value, &endptr, 0);
+    if (errno || *endptr != '\0' || n < 0) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                     "Invalid RepudiatorMaxConnsPerIP value '%s', connection limit disabled.", value);
+        cfg->maxConnsPerIP = 0;
+    } else {
+        cfg->maxConnsPerIP = n;
+    }
+
+    return NULL;
+}
+
+static const char *setPenalty(cmd_parms *cmd, const char *value, double *field, const unsigned int flag) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    cfg->set |= flag;
+    connChecksSupported(cmd->cmd->name);
+    char *endptr;
+    double n;
+
+    errno = 0;
+    n = strtod(value, &endptr);
+    if (errno || *endptr != '\0') {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                     "Invalid %s value '%s', penalty disabled.", cmd->cmd->name, value);
+        *field = 0.0;
+    } else {
+        *field = n;
+    }
+
+    return NULL;
+}
+
+static const char *setConnLimitReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    return setPenalty(cmd, value, &cfg->connLimitReputation, REP_SET_CONN_LIMIT_REPUTATION);
+}
+
+static const char *setSlowReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+    return setPenalty(cmd, value, &cfg->slowReputation, REP_SET_SLOW_REPUTATION);
+}
+
+static const char *setConnExempt(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+
+    const int rc = parseIPReputation(&cfg->connExempt, value, "0");
+
+    if (rc == -1) {
+        ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "ConnExempt: OOM");
+    } else if (rc != 0) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf, "Invalid RepudiatorConnExempt value '%s'", value);
+    }
+
+    return NULL;
+}
+
 static const command_rec configCmds[] = {
     AP_INIT_TAKE1("RepudiatorEnabled", setEnabled, NULL, RSRC_CONF,
                   "Enable mod_repudiator (either globally or in the virtualhost where it is specified)"),
@@ -3657,6 +3719,9 @@ static const command_rec configCmds[] = {
 
     AP_INIT_TAKE1("RepudiatorScanTime", setScanTime, NULL, RSRC_CONF, "Scan time"),
 
+    AP_INIT_TAKE1("RepudiatorMaxEntries", setMaxEntries, NULL, RSRC_CONF,
+                  "Number of client IPs kept in shared memory (global only)"),
+
     AP_INIT_TAKE1("RepudiatorWarnHttpReply", setWarnHttpReply, NULL, RSRC_CONF, "Warning HTTP error code"),
 
     AP_INIT_TAKE1("RepudiatorBlockHttpReply", setBlockHttpReply, NULL, RSRC_CONF, "Blocking HTTP error code"),
@@ -3679,15 +3744,186 @@ static const command_rec configCmds[] = {
     AP_INIT_TAKE1("RepudiatorPOWBelowReputation", setPOWBelowReputation, NULL, RSRC_CONF,
                   "POW challenge below reputation"),
 
+    AP_INIT_TAKE1("RepudiatorEarlyReject", setEarlyReject, NULL, RSRC_CONF,
+                  "Close connections of blocked IPs before reading a request"),
+
+    AP_INIT_TAKE1("RepudiatorMaxConnsPerIP", setMaxConnsPerIP, NULL, RSRC_CONF,
+                  "Maximum number of open connections per client IP (0 = unlimited)"),
+
+    AP_INIT_TAKE1("RepudiatorConnLimitReputation", setConnLimitReputation, NULL, RSRC_CONF,
+                  "Reputation added for each connection above RepudiatorMaxConnsPerIP"),
+
+    AP_INIT_TAKE1("RepudiatorSlowReputation", setSlowReputation, NULL, RSRC_CONF,
+                  "Reputation added for a request whose header or body timed out"),
+
+    AP_INIT_ITERATE("RepudiatorConnExempt", setConnExempt, NULL, RSRC_CONF,
+                    "IP addresses/networks excluded from the connection level checks"),
+
     {NULL, {NULL}, NULL, 0, RAW_ARGS, NULL}
 };
 
 // Seeds rand() for the POW challenges once per child process. Time in microseconds and the process id make sure that
-// children started in the same second get different sequences.
+// children started in the same second get different sequences. Also attaches the child to the shared state mutexes.
 static void childInitHook(apr_pool_t *p, server_rec *s) {
     const apr_time_t now = apr_time_now();
     srand((unsigned int) (now ^ (now >> 32) ^ ((apr_time_t) getpid() << 16)));
+
+    childInitState(p, s);
 }
+
+// --------------------------------------------------------------------------------------------------------------------
+// Connection level checks
+// --------------------------------------------------------------------------------------------------------------------
+
+#if REP_CONN_CHECKS
+
+static apr_status_t connCleanup(void *data) {
+    conn_ctx_t *ctx = data;
+    if (ctx->counted) {
+        ctx->counted = 0;
+        releaseConn(&ctx->addr);
+    }
+    return APR_SUCCESS;
+}
+
+// Closes the connection before anything is read from it. OK lets the remaining pre_connection hooks run (the core
+// sets up the socket the MPM closes); the MPM skips processing an aborted connection, the shutdown makes any read
+// that still happens return EOF.
+static int rejectConnection(conn_rec *c, void *csd) {
+    c->aborted = 1;
+    c->keepalive = AP_CONN_CLOSE;
+    if (csd != NULL) {
+        apr_socket_shutdown((apr_socket_t *) csd, APR_SHUTDOWN_READWRITE);
+    }
+    return OK;
+}
+
+// Uses c->client_ip, the peer of the TCP connection: requests may come from another IP (mod_remoteip), so a load
+// balancer or reverse proxy in front of this server must be listed in RepudiatorConnExempt. The configuration is the
+// one of the connection's base server (main server or the first virtual host of the address), as the name based
+// virtual host is only known once a request has been read.
+static int preConnectionHook(conn_rec *c, void *csd) {
+    // HTTP/2 streams (secondary connections) and mod_proxy's backend connections
+    if (c->master != NULL || c->outgoing) {
+        return OK;
+    }
+
+    const repudiator_config_t *cfg = ap_get_module_config(c->base_server->module_config, &repudiator_module);
+    if (cfg == NULL || cfg->enabled <= 0
+        || (cfg->earlyReject <= 0 && cfg->maxConnsPerIP <= 0 && cfg->slowReputation == 0.0)) {
+        return OK;
+    }
+
+    ip_node_t addr;
+    if (convertAddress(c->client_ip, &addr) != 0 || ipInList(&cfg->connExempt, &addr)) {
+        return OK;
+    }
+
+    const time_t now = stateNow();
+
+    if (cfg->earlyReject > 0 && isRejectedEarly(cfg, &addr, now)) {
+        ap_log_cerror(APLOG_MARK, APLOG_INFO, 0, c, "%s - connection rejected (BLOCK)", c->client_ip);
+        return rejectConnection(c, csd);
+    }
+
+    conn_ctx_t *ctx = apr_pcalloc(c->pool, sizeof(*ctx));
+    ctx->cfg = cfg;
+    ctx->addr = addr;
+    ctx->phase = CONN_PHASE_HEADER;
+
+    if (cfg->maxConnsPerIP > 0) {
+        const size_t conns = acquireConn(&addr, now);
+        if (conns > 0) {
+            ctx->counted = 1;
+            apr_pool_cleanup_register(c->pool, ctx, connCleanup, apr_pool_cleanup_null);
+        }
+
+        // Only this connection is closed: the other connections of the IP, e.g. other users behind the same NAT,
+        // are not affected unless RepudiatorConnLimitReputation is set.
+        if (conns > (size_t) cfg->maxConnsPerIP) {
+            ap_log_cerror(APLOG_MARK, APLOG_INFO, 0, c, "%s - too many connections (%lu, limit %ld)",
+                          c->client_ip, (unsigned long) conns, cfg->maxConnsPerIP);
+            if (cfg->connLimitReputation != 0.0) {
+                addAbuseReputation(&addr, cfg->connLimitReputation, now, cfg->scanTime);
+            }
+            return rejectConnection(c, csd);
+        }
+    }
+
+    if (cfg->slowReputation != 0.0) {
+        ap_set_module_config(c->conn_config, &repudiator_module, ctx);
+        ap_add_input_filter(CONN_INPUT_FILTER, ctx, NULL, c);
+    }
+
+    return OK;
+}
+
+// Detects timed out reads of a request header or body and penalizes the client. The timeouts themselves are enforced
+// by mod_reqtimeout (RequestReadTimeout) or the core (Timeout); this filter sits above them and sees their
+// APR_TIMEUP. A connection that has not sent any data of the request (idle keep-alive, browser preconnect, stalled
+// TLS handshake) is not penalized.
+static apr_status_t connInputFilter(ap_filter_t *f, apr_bucket_brigade *bb, const ap_input_mode_t mode,
+                                    const apr_read_type_e block, const apr_off_t readbytes) {
+    conn_ctx_t *ctx = f->ctx;
+
+    // HTTP/2 and other protocols handle their own timeouts, the request phases only exist for HTTP/1.x
+    if (strcmp(ap_get_protocol(f->c), AP_PROTOCOL_HTTP1) != 0) {
+        ctx->phase = CONN_PHASE_NONE;
+        ap_filter_t *next = f->next;
+        ap_remove_input_filter(f);
+        return ap_get_brigade(next, bb, mode, block, readbytes);
+    }
+
+    const apr_status_t rv = ap_get_brigade(f->next, bb, mode, block, readbytes);
+
+    if (ctx->phase == CONN_PHASE_NONE || ctx->penalized) {
+        return rv;
+    }
+
+    if (rv == APR_SUCCESS) {
+        if (ctx->phase == CONN_PHASE_HEADER && !ctx->dataSeen) {
+            apr_off_t len = 0;
+            apr_brigade_length(bb, 0, &len);
+            ctx->dataSeen = len != 0;
+        }
+    } else if (APR_STATUS_IS_TIMEUP(rv) && (ctx->phase == CONN_PHASE_BODY || ctx->dataSeen)) {
+        ctx->penalized = 1;
+        addAbuseReputation(&ctx->addr, ctx->cfg->slowReputation, stateNow(), ctx->cfg->scanTime);
+        ap_log_cerror(APLOG_MARK, APLOG_NOTICE, 0, f->c, "%s - slow request %s (%4.2f)", f->c->client_ip,
+                      ctx->phase == CONN_PHASE_HEADER ? "header" : "body", ctx->cfg->slowReputation);
+    }
+
+    return rv;
+}
+
+static void preReadRequestHook(__attribute__((unused)) request_rec *r, conn_rec *c) {
+    conn_ctx_t *ctx = ap_get_module_config(c->conn_config, &repudiator_module);
+    if (ctx != NULL) {
+        ctx->phase = CONN_PHASE_HEADER;
+        ctx->dataSeen = 0;
+    }
+}
+
+static int postReadRequestHook(request_rec *r) {
+    conn_ctx_t *ctx = ap_get_module_config(r->connection->conn_config, &repudiator_module);
+    if (ctx != NULL) {
+        // Tunnels (WebSocket upgrades, CONNECT) may be idle for a long time, their reads are no request body
+        ctx->phase = r->method_number == M_CONNECT || apr_table_get(r->headers_in, "Upgrade") != NULL
+                         ? CONN_PHASE_NONE
+                         : CONN_PHASE_BODY;
+    }
+    return DECLINED;
+}
+
+static int logTransactionHook(request_rec *r) {
+    conn_ctx_t *ctx = ap_get_module_config(r->connection->conn_config, &repudiator_module);
+    if (ctx != NULL) {
+        ctx->phase = CONN_PHASE_NONE;
+    }
+    return DECLINED;
+}
+
+#endif
 
 static void registerHooks(apr_pool_t *p) {
     ap_hook_pre_config(preConfigHook, NULL, NULL, APR_HOOK_FIRST);
@@ -3704,6 +3940,14 @@ static void registerHooks(apr_pool_t *p) {
 
     ap_hook_access_checker(powChallenge, NULL, NULL, APR_HOOK_REALLY_FIRST);
     ap_hook_access_checker(accessChecker, NULL, NULL, APR_HOOK_REALLY_FIRST);
+
+#if REP_CONN_CHECKS
+    ap_hook_pre_connection(preConnectionHook, NULL, NULL, APR_HOOK_FIRST);
+    ap_register_input_filter(CONN_INPUT_FILTER, connInputFilter, NULL, AP_FTYPE_CONNECTION);
+    ap_hook_pre_read_request(preReadRequestHook, NULL, NULL, APR_HOOK_MIDDLE);
+    ap_hook_post_read_request(postReadRequestHook, NULL, NULL, APR_HOOK_MIDDLE);
+    ap_hook_log_transaction(logTransactionHook, NULL, NULL, APR_HOOK_MIDDLE);
+#endif
 }
 
 AP_DECLARE_MODULE(repudiator) = {
