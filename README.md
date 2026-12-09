@@ -1019,6 +1019,39 @@ accepted by the others; a warning is logged).
   from the other nodes in the firewall.
 - Clocks synchronized within 30 seconds (NTP).
 - The same `RepudiatorPeerSecret` on all nodes.
+- On SELinux systems, a port type that httpd may bind (see below).
+
+### SELinux
+
+The daemon runs in the domain of httpd (`httpd_t`), which may bind only the TCP
+ports of `http_port_t`. Without a policy change, binding the UDP port fails and
+the daemon logs the error and exits. The module `selinux/repudiator.te` adds the
+port type `repudiator_port_t` and allows httpd to bind UDP sockets to it. It is
+packaged as `mod_repudiator-selinux`; label the port after the installation:
+
+```sh
+dnf install mod_repudiator-selinux
+semanage port -a -t repudiator_port_t -p udp 7946
+```
+
+Use the port of `RepudiatorPeerListen`; a port listed by `semanage port -l`
+must be changed with `-m` instead of `-a`. Avoid ports below 1024. Removing the
+package also removes the port labels of `repudiator_port_t`.
+
+Without the package, build and load the module by hand:
+
+```sh
+dnf install selinux-policy-devel
+make -f /usr/share/selinux/devel/Makefile repudiator.pp
+semodule -i repudiator.pp
+```
+
+To remove it, delete the port label first (`semanage port -d -p udp 7946`),
+then run `semodule -r repudiator`.
+
+A revoke file (`RepudiatorTokenRevokeFile`) outside `/etc/httpd` needs a label
+httpd may read, e.g. `httpd_sys_content_t` (`semanage fcontext` and
+`restorecon`).
 
 A node may list itself as a peer, so all nodes can use the same configuration;
 its own packets are ignored.
@@ -1608,6 +1641,8 @@ A typical repository layout is:
 ├── pow_template.c
 ├── state_template.c
 ├── templates/
+├── selinux/
+│   └── repudiator.te
 ├── tools/
 │   └── repudiator-token
 ├── fail2ban/
