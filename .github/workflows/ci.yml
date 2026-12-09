@@ -178,7 +178,7 @@ jobs:
           cp mod_repudiator/tools/repudiator-token mod_repudiator/
           cat mod_repudiator/mod_repudiator.spec
           mkdir mock
-          docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --spec /root/mod_repudiator/mod_repudiator.spec --sources /root/mod_repudiator"
+          docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/module --spec /root/mod_repudiator/mod_repudiator.spec --sources /root/mod_repudiator"
           docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/selinux --spec /root/mod_repudiator/mod_repudiator-selinux.spec --sources /root/mod_repudiator/selinux"
 
       - name: Upload RPM
@@ -186,8 +186,9 @@ jobs:
         with:
           name: mod_repudiator-rl${{ matrix.version }}-x86_64-rpms
           path: |
-            mock/rocky+epel-${{ matrix.version }}-x86_64/result/mod_repudiator*.rpm
+            mock/module/mod_repudiator*.rpm
             mock/selinux/mod_repudiator-selinux*.rpm
+          if-no-files-found: error
 
   #########################################################################################
   ## Build Package
