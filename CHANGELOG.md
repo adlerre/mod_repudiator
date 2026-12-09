@@ -1,3 +1,10 @@
+## [1.26.1](https://github.com/adlerre/mod_repudiator/compare/v1.26.0...v1.26.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **ci:** keep the RPMs of both mock builds ([0720cf4](https://github.com/adlerre/mod_repudiator/commit/0720cf4768d0a7709b3cb7d07a12a3ecc96c8bf6))
+
 # [1.26.0](https://github.com/adlerre/mod_repudiator/compare/v1.25.1...v1.26.0) (2026-12-09)
 
 
