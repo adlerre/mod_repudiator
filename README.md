@@ -37,6 +37,7 @@ Runtime (APR), libmaxminddb and, optionally, PCRE2.
 - country-based reputation
 - HTTP status-based reputation
 - optional error ratio penalty per IP (scanners, brute force)
+- optional backend outage detection that suspends 5xx penalties
 - request counters per IP, network and ASN, shared by all child processes
   (shared memory)
 - configurable warning and blocking thresholds
@@ -548,6 +549,38 @@ not reset, and is cleared with the other counters when the scan window expires.
 It adds up with `RepudiatorStatusReputation`, so a status code configured there
 is penalized twice while the ratio is exceeded.
 
+### Backend outage
+
+When a backend behind `mod_proxy` fails, all clients receive `5xx` responses
+through no fault of their own. To prevent mass blocking, the module detects
+such an outage and suspends the penalties for `5xx` responses while it lasts:
+neither `RepudiatorStatusReputation` nor the error ratio count them. `4xx`
+responses are still evaluated.
+
+The responses of proxied requests (`ProxyPass`, `RewriteRule [P]`,
+`SetHandler "proxy:..."`) of all clients and virtual hosts are counted over the
+last 30 seconds. An outage is detected when the share of `502`, `503` and `504`
+responses exceeds the configured ratio, and ends when it drops below it again.
+Both changes are logged at level `notice`.
+
+The check is **disabled by default**.
+
+#### `RepudiatorBackendOutageRatio`
+
+Share of failed (`502`, `503`, `504`) responses among the proxied requests of
+all clients above which `5xx` penalties are suspended, and the minimum number of
+proxied responses within the 30 seconds before the ratio is evaluated (default
+`20`). The ratio must be greater than `0` and at most `1`. Global only.
+
+Example:
+
+```apache
+RepudiatorBackendOutageRatio 0.5 20
+```
+
+The counters are not kept per backend: with several backends, the failure of
+one of them only counts with its share of the proxied requests.
+
 ### HTTP response codes
 
 #### `RepudiatorWarnHttpReply`
@@ -900,7 +933,7 @@ override it. The effective configuration of a virtual host is built as follows:
 | `RepudiatorStateTemplateFile`, `RepudiatorPOWTemplateFile` | Inherited unless a template was loaded successfully in the virtual host. |
 | `RepudiatorPOWCookiePassphrase` | The virtual-host value if set, otherwise the global value. |
 | `RepudiatorASNDatabase`, `RepudiatorCountryDatabase` | Global only. Always taken from the global configuration; settings in a virtual host are ignored. |
-| `RepudiatorMaxEntries` | Global only. Rejected inside a virtual host (configuration error). |
+| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio` | Global only. Rejected inside a virtual host (configuration error). |
 | `RepudiatorEarlyReject`, `RepudiatorMaxConnsPerIP`, `RepudiatorConnLimitReputation`, `RepudiatorSlowReputation` | Inherited unless set in the virtual host. Only effective in the server that accepts the connection (global or first virtual host of an address), see [Connection level protection](#connection-level-protection). |
 | `RepudiatorConnExempt` | Additive: global and virtual-host entries all apply. |
 | `RepudiatorErrorRatio`, `RepudiatorErrorReputation` | Inherited unless set in the virtual host. The counters are kept per IP across all virtual hosts. |
@@ -1151,7 +1184,9 @@ The connection level checks log `connection rejected (BLOCK)` and
 `slow request body` at level `notice`.
 
 When a client exceeds the error ratio, `error ratio <errors>/<requests>
-exceeded` is logged at level `notice`, once per scan window.
+exceeded` is logged at level `notice`, once per scan window. The start and end of
+a backend outage are logged at level `notice` as `backend outage detected` and
+`backend outage over`, with the failed and total proxied responses.
 
 ## fail2ban integration
 

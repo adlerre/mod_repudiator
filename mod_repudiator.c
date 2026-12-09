@@ -113,6 +113,12 @@ module AP_MODULE_DECLARE_DATA repudiator_module;
 #define DEFAULT_WARN_HTTP_REPLY         HTTP_TOO_MANY_REQUESTS
 #define DEFAULT_BLOCK_HTTP_REPLY        HTTP_FORBIDDEN
 #define DEFAULT_ERROR_MIN_REQUESTS      20
+#define DEFAULT_OUTAGE_MIN_RESPONSES    20
+
+// Backend outage detection: responses of proxied requests are counted in time buckets, the outage ratio is evaluated
+// over the last OUTAGE_BUCKETS buckets (30 seconds).
+#define OUTAGE_BUCKET_SECONDS           5
+#define OUTAGE_BUCKETS                  6
 
 // Set in r->notes when the module itself answers the request with the warn or block reply; such responses don't count
 // as errors of the client.
@@ -261,6 +267,19 @@ typedef struct {
     size_t count;
 } conn_count_t;
 
+// Responses of proxied requests within one time bucket, updated lock-free
+typedef struct {
+    int64_t epoch; // bucket number: time / OUTAGE_BUCKET_SECONDS
+    uint32_t total;
+    uint32_t failed; // 502, 503, 504
+} outage_bucket_t;
+
+// Backend responses of all clients, shared by all child processes
+typedef struct {
+    outage_bucket_t buckets[OUTAGE_BUCKETS];
+    int outage; // state of the last evaluation, to log its changes
+} backend_state_t;
+
 // ISO 3166-1 alpha-2 country code plus terminating NUL
 #define COUNTRY_CODE_SIZE 3
 
@@ -299,6 +318,7 @@ typedef struct {
     shm_table_t networks;
     shm_table_t asns;
     shm_table_t conns;
+    backend_state_t *backend;
 } repudiator_state_t;
 
 // A template, split at its placeholder at configuration time. The value is written between two parts, so no copy of
@@ -383,6 +403,10 @@ static repudiator_state_t repudiator_state;
 // RepudiatorMaxEntries (global only); reset to the default in pre_config, so a removed directive takes effect on
 // restart.
 static size_t repudiator_max_entries = DEFAULT_MAX_ENTRIES;
+
+// RepudiatorBackendOutageRatio (global only, the counters are shared by all virtual hosts); reset in pre_config.
+static double repudiator_outage_ratio = 0.0;
+static long repudiator_outage_min_responses = DEFAULT_OUTAGE_MIN_RESPONSES;
 
 #ifdef PCRE2
 // Shared match context (only read while matching, so it may be used by all threads). Created at configuration time.
@@ -1839,7 +1863,8 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
         return APR_ENOMEM;
     }
 
-    const apr_size_t size = reqBytes + nwBytes + asnBytes + connBytes;
+    const apr_size_t backendBytes = APR_ALIGN(sizeof(backend_state_t), SHM_TABLE_ALIGN);
+    const apr_size_t size = reqBytes + nwBytes + asnBytes + connBytes + backendBytes;
 
     memset(&repudiator_state, 0, sizeof(repudiator_state));
 
@@ -1860,6 +1885,8 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
     shmTableInit(&repudiator_state.networks, base + reqBytes, nwCapacity, sizeof(nw_count_t));
     shmTableInit(&repudiator_state.asns, base + reqBytes + nwBytes, asnCapacity, sizeof(asn_count_t));
     shmTableInit(&repudiator_state.conns, base + reqBytes + nwBytes + asnBytes, connCapacity, sizeof(conn_count_t));
+    repudiator_state.backend = (backend_state_t *) (base + reqBytes + nwBytes + asnBytes + connBytes);
+    memset(repudiator_state.backend, 0, sizeof(backend_state_t));
 
     if ((rv = createStateMutex(&repudiator_state.requests, "requests", pconf, s)) != APR_SUCCESS
         || (rv = createStateMutex(&repudiator_state.networks, "networks", pconf, s)) != APR_SUCCESS
@@ -2143,6 +2170,80 @@ int doHeaders(const repudiator_config_t *cfg, request_rec *r, apr_table_t *heade
     return OK;
 }
 
+// Was the request (or one of its internal redirects) handled by mod_proxy as a reverse proxy, including handlers
+// like SetHandler "proxy:fcgi://..."?
+static int isProxied(const request_rec *r) {
+    for (const request_rec *x = r; x != NULL; x = x->next) {
+        if (x->proxyreq == PROXYREQ_REVERSE
+            || (x->filename != NULL && strncmp(x->filename, "proxy:", 6) == 0)
+            || (x->handler != NULL && strncmp(x->handler, "proxy:", 6) == 0)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Counts the response of a proxied request in the bucket of now. Lock-free: the bucket is reset by the thread that
+// moves it to a new time slot; increments racing with that reset may get lost, which the ratio tolerates.
+static void recordBackendResponse(const int failed, const time_t now) {
+    backend_state_t *b = repudiator_state.backend;
+    if (b == NULL) {
+        return;
+    }
+
+    const int64_t epoch = (int64_t) now / OUTAGE_BUCKET_SECONDS;
+    outage_bucket_t *bucket = &b->buckets[epoch % OUTAGE_BUCKETS];
+
+    int64_t seen = __atomic_load_n(&bucket->epoch, __ATOMIC_ACQUIRE);
+    if (seen > epoch) {
+        return; // the clock went back; the bucket belongs to a later slot
+    }
+    if (seen < epoch
+        && __atomic_compare_exchange_n(&bucket->epoch, &seen, epoch, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&bucket->total, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&bucket->failed, 0, __ATOMIC_RELAXED);
+    }
+
+    __atomic_fetch_add(&bucket->total, 1, __ATOMIC_RELAXED);
+    if (failed) {
+        __atomic_fetch_add(&bucket->failed, 1, __ATOMIC_RELAXED);
+    }
+}
+
+// Is a backend outage going on, i.e. do more than RepudiatorBackendOutageRatio of the proxied requests of all clients
+// fail with 502/503/504 within the last OUTAGE_BUCKETS buckets? Changes of the state are logged.
+static int backendOutage(const time_t now) {
+    backend_state_t *b = repudiator_state.backend;
+    if (b == NULL || repudiator_outage_ratio <= 0.0) {
+        return 0;
+    }
+
+    const int64_t epoch = (int64_t) now / OUTAGE_BUCKET_SECONDS;
+    unsigned long total = 0;
+    unsigned long failed = 0;
+    for (int i = 0; i < OUTAGE_BUCKETS; ++i) {
+        const outage_bucket_t *bucket = &b->buckets[i];
+        const int64_t age = epoch - __atomic_load_n(&bucket->epoch, __ATOMIC_ACQUIRE);
+        if (age >= 0 && age < OUTAGE_BUCKETS) {
+            total += __atomic_load_n(&bucket->total, __ATOMIC_RELAXED);
+            failed += __atomic_load_n(&bucket->failed, __ATOMIC_RELAXED);
+        }
+    }
+
+    const int outage = total >= (unsigned long) repudiator_outage_min_responses
+                       && (double) failed > repudiator_outage_ratio * (double) total;
+
+    if (__atomic_exchange_n(&b->outage, outage, __ATOMIC_RELAXED) != outage) {
+        ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, ap_server_conf,
+                     outage
+                         ? "backend outage detected (%lu/%lu proxied responses failed), 5xx penalties suspended"
+                         : "backend outage over (%lu/%lu proxied responses failed), 5xx penalties resumed",
+                     failed, total);
+    }
+
+    return outage;
+}
+
 // Evaluates the status of a finished request: status code based reputation and error ratio. r is the initial request
 // of the transaction; the final status is the one of the last internal redirect (as logged by %>s).
 static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *r) {
@@ -2156,9 +2257,27 @@ static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *
     }
 
     const int status = last->status;
-    const double reputation = calcStatusReputation(&cfg->statusReputation, status);
+
+    // During a backend outage the clients are not to blame for 5xx responses, so neither the status code based
+    // reputation nor the error ratio count them.
+    int outage = 0;
+    if (repudiator_outage_ratio > 0.0) {
+        const time_t now = stateNow();
+        const int proxied = isProxied(r);
+        if (proxied) {
+            recordBackendResponse(status == HTTP_BAD_GATEWAY || status == HTTP_SERVICE_UNAVAILABLE
+                                  || status == HTTP_GATEWAY_TIME_OUT, now);
+        }
+        if (proxied || status >= 500) {
+            outage = backendOutage(now);
+        }
+    }
+    const int suspended = outage && status >= 500;
+
+    const double reputation = suspended ? 0.0 : calcStatusReputation(&cfg->statusReputation, status);
     // The module's own warn/block replies are no errors of the client; counting them would escalate a warning
-    const int countError = status >= 400 && status < 600 && apr_table_get(r->notes, NOTE_REJECTED) == NULL;
+    const int countError = !suspended && status >= 400 && status < 600
+                           && apr_table_get(r->notes, NOTE_REJECTED) == NULL;
 
     if (reputation == 0.0 && !countError) {
         return;
@@ -2785,6 +2904,8 @@ static int counterStats(request_rec *r) {
 
 static int preConfigHook(apr_pool_t *mp, apr_pool_t *mp_log, apr_pool_t *mp_temp) {
     repudiator_max_entries = DEFAULT_MAX_ENTRIES;
+    repudiator_outage_ratio = 0.0;
+    repudiator_outage_min_responses = DEFAULT_OUTAGE_MIN_RESPONSES;
 
     // Must be registered in pre_config, so the "Mutex" directive accepts the type
     const apr_status_t rv = ap_mutex_register(mp, REP_SHM_MUTEX, NULL, APR_LOCK_DEFAULT, 0);
@@ -3789,6 +3910,42 @@ static const char *setErrorRatio(cmd_parms *cmd, __attribute__((unused)) void *d
     return NULL;
 }
 
+static const char *setBackendOutageRatio(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *ratio,
+                                        const char *minResponses) {
+    // The backend counters are shared by all virtual hosts
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+
+    char *endptr;
+
+    errno = 0;
+    const double r = strtod(ratio, &endptr);
+    if (errno || *endptr != '\0' || !(r > 0.0 && r <= 1.0)) {
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                     "Invalid RepudiatorBackendOutageRatio value '%s', outage detection disabled.", ratio);
+        repudiator_outage_ratio = 0.0;
+    } else {
+        repudiator_outage_ratio = r;
+    }
+
+    repudiator_outage_min_responses = DEFAULT_OUTAGE_MIN_RESPONSES;
+    if (minResponses != NULL) {
+        errno = 0;
+        const long n = strtol(minResponses, &endptr, 0);
+        if (errno || *endptr != '\0' || n < 1) {
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                         "Invalid RepudiatorBackendOutageRatio minimum responses '%s', using default %d.",
+                         minResponses, DEFAULT_OUTAGE_MIN_RESPONSES);
+        } else {
+            repudiator_outage_min_responses = n;
+        }
+    }
+
+    return NULL;
+}
+
 static const char *setErrorReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
     return setPenalty(cmd, value, &cfg->errorReputation, REP_SET_ERROR_REPUTATION);
@@ -3888,6 +4045,10 @@ static const command_rec configCmds[] = {
 
     AP_INIT_TAKE1("RepudiatorErrorReputation", setErrorReputation, NULL, RSRC_CONF,
                   "Reputation added for each error response while the error ratio is exceeded"),
+
+    AP_INIT_TAKE12("RepudiatorBackendOutageRatio", setBackendOutageRatio, NULL, RSRC_CONF,
+                   "Share of failed (502/503/504) proxied responses of all clients above which 5xx penalties are "
+                   "suspended, and the minimum number of responses"),
 
     {NULL, {NULL}, NULL, 0, RAW_ARGS, NULL}
 };
