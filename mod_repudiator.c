@@ -2457,6 +2457,11 @@ static void handleStatusCode(const repudiator_config_t *cfg, const request_rec *
     }
     const int suspended = outage && status >= 500;
 
+    const char *tokenId = apr_table_get(r->notes, NOTE_TOKEN);
+    if (tokenId != NULL) {
+        recordTokenResponse(r, tokenId, status, outage, cfg->scanTime);
+    }
+
     const double reputation = suspended ? 0.0 : calcStatusReputation(&cfg->statusReputation, status);
     // The module's own warn/block replies are no errors of the client; counting them would escalate a warning
     const int countError = !suspended && status >= 400 && status < 600
@@ -4275,6 +4280,14 @@ static const command_rec configCmds[] = {
 
     AP_INIT_TAKE1("RepudiatorTokenRevokeFile", setTokenRevokeFile, NULL, RSRC_CONF,
                   "File with the ids of revoked tokens, one per line; reread when it changes"),
+
+    AP_INIT_TAKE123("RepudiatorTokenSuspend", setTokenSuspend, NULL, RSRC_CONF,
+                    "Minutes a token is suspended when the share of its responses with a status of "
+                    "RepudiatorTokenSuspendStatus exceeds the ratio (default 0.5), from a minimum of responses "
+                    "(default 100)"),
+
+    AP_INIT_ITERATE("RepudiatorTokenSuspendStatus", setTokenSuspendStatus, NULL, RSRC_CONF,
+                    "Status codes that count for the suspension of a token (default 401 403 429)"),
 
     AP_INIT_TAKE1("RepudiatorTokenInvalidReputation", setTokenInvalidReputation, NULL, RSRC_CONF,
                   "Penalty for a request with an invalid token"),

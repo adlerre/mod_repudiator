@@ -1158,7 +1158,21 @@ of a token there and revoke it when a quota is used up.
 | Token                                                               | Handling                                                     |
 |---------------------------------------------------------------------|--------------------------------------------------------------|
 | Malformed, unknown key, wrong signature, client not in `nets`       | Penalty `RepudiatorTokenInvalidReputation`, logged at `notice` |
-| Expired or revoked                                                  | Treated as a request without token, logged at `info`         |
+| Expired, revoked or suspended                                       | Treated as a request without token, logged at `info`         |
+
+### Automatic suspension
+
+A token whose responses show signs of abuse can be suspended automatically:
+when the share of responses with a status of `RepudiatorTokenSuspendStatus`
+(default `401`, `403`, `429`) within the scan window exceeds the ratio, the
+token is suspended for the configured minutes and logged at level `notice`.
+`429` includes the module's own replies for exceeded limits, so a partner that
+ignores `Retry-After` is suspended as well. A suspended token counts as no
+token; it is not penalized. The suspension is kept per proxy server and ends on
+a restart of httpd; to block a token permanently, use the revoke file. During a
+backend outage, `5xx` responses don't count.
+
+The suspension is **disabled by default**.
 
 #### `RepudiatorTokenSecret`
 
@@ -1187,6 +1201,26 @@ servers, the file has to be distributed to all of them. Global only.
 RepudiatorTokenRevokeFile /etc/httpd/repudiator-revoked.txt
 ```
 
+#### `RepudiatorTokenSuspend`
+
+Minutes a token is suspended, optionally followed by the ratio (more than `0` up
+to `1`, default `0.5`) and the minimum number of responses within the scan
+window before the ratio is evaluated (default `100`). `0` minutes disables the
+suspension. Global only.
+
+```apache
+RepudiatorTokenSuspend 15 0.5 100
+```
+
+#### `RepudiatorTokenSuspendStatus`
+
+Status codes that count for the suspension. Replaces the default `401 403 429`;
+can take several codes and be repeated. Global only.
+
+```apache
+RepudiatorTokenSuspendStatus 401 403 429
+```
+
 #### `RepudiatorTokenInvalidReputation`
 
 Penalty for a request with an invalid token, added to the reputation of the
@@ -1213,7 +1247,7 @@ override it. The effective configuration of a virtual host is built as follows:
 | `RepudiatorStateTemplateFile`, `RepudiatorPOWTemplateFile` | Inherited unless a template was loaded successfully in the virtual host. |
 | `RepudiatorPOWCookiePassphrase` | The virtual-host value if set, otherwise the global value. |
 | `RepudiatorASNDatabase`, `RepudiatorCountryDatabase` | Global only. Always taken from the global configuration; settings in a virtual host are ignored. |
-| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio`, `RepudiatorPeer*`, `RepudiatorTokenSecret`, `RepudiatorTokenHeader`, `RepudiatorTokenRevokeFile` | Global only. Rejected inside a virtual host (configuration error). |
+| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio`, `RepudiatorPeer*`, `RepudiatorTokenSecret`, `RepudiatorTokenHeader`, `RepudiatorTokenRevokeFile`, `RepudiatorTokenSuspend`, `RepudiatorTokenSuspendStatus` | Global only. Rejected inside a virtual host (configuration error). |
 | `RepudiatorEarlyReject`, `RepudiatorMaxConnsPerIP`, `RepudiatorConnLimitReputation`, `RepudiatorSlowReputation` | Inherited unless set in the virtual host. Only effective in the server that accepts the connection (global or first virtual host of an address), see [Connection level protection](#connection-level-protection). |
 | `RepudiatorConnExempt` | Additive: global and virtual-host entries all apply. |
 | `RepudiatorErrorRatio`, `RepudiatorErrorReputation`, `RepudiatorPerBackendSecondReputation` | Inherited unless set in the virtual host. The counters are kept per IP across all virtual hosts. |
@@ -1495,8 +1529,9 @@ shared with the peers` at level `warning`.
 Tokens: `invalid token (<reason>)` is logged at level `notice`; an expired or
 revoked token (`token <id> expired, ignored`), a valid token in the POW range
 (`token <id> in the POW range`), an exceeded limit (`token <id> rate limit
-exceeded`, `concurrency limit`) and the reload of the revoke file at level
-`info`.
+exceeded`, `concurrency limit`), a suspended token and the reload of the
+revoke file at level `info`. The suspension of a token (`token <id> suspended
+for <minutes> minutes`) is logged at level `notice`.
 
 ## fail2ban integration
 
