@@ -12,7 +12,8 @@ set -eu
 
 usage() {
     cat >&2 <<EOF
-Usage: $(basename "$0") -k KID -i ID (-d DAYS | -e EXPIRES) [-n NET]... [-D DAMP] [-S SECRETFILE]
+Usage: $(basename "$0") -k KID -i ID (-d DAYS | -e EXPIRES) [-n NET]... [-D DAMP] [-r RATE [-b BURST]] [-c CONC]
+       [-S SECRETFILE]
 
   -k KID         key id of the secret (RepudiatorTokenSecret KID ...)
   -i ID          token id, used in logs and in RepudiatorTokenRevokeFile (letters, digits, '.', '-', '_')
@@ -20,6 +21,9 @@ Usage: $(basename "$0") -k KID -i ID (-d DAYS | -e EXPIRES) [-n NET]... [-D DAMP
   -e EXPIRES     valid until the Unix timestamp EXPIRES
   -n NET         client network (CIDR), repeatable; without -n the token is valid from any address
   -D DAMP        factor for the reputation, 0 to 1 (default in the module: 0.1)
+  -r RATE        requests per second on average (default: unlimited)
+  -b BURST       requests at once (default: RATE)
+  -c CONC        concurrent requests (default: unlimited)
   -S SECRETFILE  file with the secret; default: environment variable REPUDIATOR_TOKEN_SECRET
 EOF
     exit 2
@@ -31,9 +35,12 @@ days=
 expires=
 nets=
 damp=
+rate=
+burst=
+conc=
 secretFile=
 
-while getopts "k:i:d:e:n:D:S:h" opt; do
+while getopts "k:i:d:e:n:D:r:b:c:S:h" opt; do
     case "$opt" in
         k) kid=$OPTARG ;;
         i) id=$OPTARG ;;
@@ -41,6 +48,9 @@ while getopts "k:i:d:e:n:D:S:h" opt; do
         e) expires=$OPTARG ;;
         n) nets="${nets:+$nets,}\"$OPTARG\"" ;;
         D) damp=$OPTARG ;;
+        r) rate=$OPTARG ;;
+        b) burst=$OPTARG ;;
+        c) conc=$OPTARG ;;
         S) secretFile=$OPTARG ;;
         *) usage ;;
     esac
@@ -68,6 +78,13 @@ if [ "${#secret}" -lt 32 ]; then
     exit 1
 fi
 
+for value in "$damp" "$rate" "$burst" "$conc"; do
+    if [ -n "$value" ] && ! printf '%s' "$value" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+        echo "invalid number '$value'" >&2
+        exit 1
+    fi
+done
+
 if [ -z "$expires" ]; then
     expires=$(( $(date +%s) + days * 86400 ))
 fi
@@ -75,6 +92,9 @@ fi
 json="{\"id\":\"$id\",\"exp\":$expires"
 [ -n "$nets" ] && json="$json,\"nets\":[$nets]"
 [ -n "$damp" ] && json="$json,\"damp\":$damp"
+[ -n "$rate" ] && json="$json,\"rate\":$rate"
+[ -n "$burst" ] && json="$json,\"burst\":$burst"
+[ -n "$conc" ] && json="$json,\"conc\":$conc"
 json="$json}"
 
 payload=$(printf '%s' "$json" | openssl base64 -A | tr '+/' '-_' | tr -d '=')
