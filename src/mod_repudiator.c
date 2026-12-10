@@ -4382,6 +4382,15 @@ static const command_rec configCmds[] = {
     AP_INIT_TAKE1("RepudiatorStatsBuffer", setStatsBuffer, NULL, RSRC_CONF,
                   "Events the shared memory holds until the daemon sends them (default 16384)"),
 
+    AP_INIT_FLAG("RepudiatorStatsQuery", setStatsQuery, NULL, RSRC_CONF,
+                 "Export the query string of the URI (default Off)"),
+
+    AP_INIT_TAKE1("RepudiatorStatsAnonymize", setStatsAnonymize, NULL, RSRC_CONF,
+                  "Export the client IP as is (Off), truncated to /24 or /48 (truncate) or as HMAC (hmac)"),
+
+    AP_INIT_TAKE1("RepudiatorStatsAnonymizeSecret", setStatsAnonymizeSecret, NULL, RSRC_CONF,
+                  "Key of RepudiatorStatsAnonymize hmac, at least 32 characters"),
+
     {NULL, {NULL}, NULL, 0, RAW_ARGS, NULL}
 };
 

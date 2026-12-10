@@ -1623,7 +1623,7 @@ The request processing never waits for the network:
 
 Events are exported for the requests the module evaluated and for the requests
 of the POW challenge; requests of virtual hosts without `RepudiatorEnabled`
-are not exported. The query string is never sent.
+are not exported. The query string is sent only with `RepudiatorStatsQuery On`.
 
 The connection is plain TCP without TLS and without authentication: use it in
 a private network, over WireGuard or through a local `stunnel`. A signed binary
@@ -1647,7 +1647,7 @@ One JSON object per line:
 | `node`          | Host name of the node                                                                                    |
 | `kind`          | `request` or `connection`                                                                                |
 | `state`         | Requests: `OK`, `WARN`, `BLOCK`, `POW`, `429`. Connections: `REJECT`, `CONNLIMIT`, `SLOW`                |
-| `ip`            | Client address                                                                                           |
+| `ip`            | Client address, anonymized with `RepudiatorStatsAnonymize`                                               |
 | `asn`           | Autonomous system (`0` if unknown)                                                                       |
 | `country`       | Country code, `null` if unknown                                                                          |
 | `vhost`         | `ServerName` of the virtual host (connections: of the base server of the address)                        |
@@ -1655,7 +1655,7 @@ One JSON object per line:
 | `host`          | `Host` header                                                                                            |
 | `token`         | ID of a valid token                                                                                      |
 | `backend`       | Balancer member or `scheme://host:port` of a proxied request; `null` if the module rejected the request   |
-| `method`, `uri` | Method and path, without the query string (truncated to 255 bytes)                                      |
+| `method`, `uri` | Method and path, with the query string only with `RepudiatorStatsQuery On` (truncated to 255 bytes)     |
 | `ua`            | User-Agent (truncated to 255 bytes)                                                                      |
 | `status`        | Final status after internal redirects                                                                    |
 | `duration`      | Seconds until the response was sent                                                                      |
@@ -1668,8 +1668,24 @@ One JSON object per line:
 Strings are truncated without cutting a UTF-8 sequence; invalid UTF-8 is
 replaced by U+FFFD, so every line is valid JSON.
 
+### Data protection
+
 The events contain personal data (IP addresses, user agents, URIs). Keep the
 statistics server and its retention in line with your data protection rules.
+Two directives reduce what leaves the node:
+
+- The query string, which often holds search terms, session IDs or e-mail
+  addresses, is cut off unless `RepudiatorStatsQuery On` is set.
+- `RepudiatorStatsAnonymize truncate` cuts the address to its network (IPv4
+  `/24`, IPv6 `/48`). `RepudiatorStatsAnonymize hmac` replaces it by a keyed
+  hash (32 hex digits); the same address gives the same value on all nodes with
+  the same `RepudiatorStatsAnonymizeSecret`, so top lists still work, but the
+  address can't be read from it without the key. Both are pseudonymization, not
+  anonymization in the legal sense: ASN, country, user agent and the time remain.
+
+The daemon anonymizes when it formats the events; the address never leaves the
+node in clear text. IPv4-mapped IPv6 addresses are treated as IPv4, and an
+address that can't be parsed is exported as `null`.
 
 ### SELinux
 
@@ -1711,6 +1727,28 @@ requests during an attack. Default: `1`.
 
 Events the shared memory holds until the daemon takes them (`1024` to
 `1048576`, about 1 KB each). Default: `16384` (16 MB).
+
+#### `RepudiatorStatsQuery`
+
+`On` exports the URI with its query string. Default: `Off`.
+
+#### `RepudiatorStatsAnonymize`
+
+How the client address is exported: `Off` (as is), `truncate` (IPv4 `/24`,
+IPv6 `/48`) or `hmac` (HMAC-SHA256 with `RepudiatorStatsAnonymizeSecret`, the
+first 16 bytes as hex). See [Data protection](#data-protection). Default: `Off`.
+
+```apache
+RepudiatorStatsAnonymize        hmac
+RepudiatorStatsAnonymizeSecret  ${REPUDIATOR_STATS_ANON_SECRET}
+```
+
+#### `RepudiatorStatsAnonymizeSecret`
+
+Key for `RepudiatorStatsAnonymize hmac`, at least 32 characters; httpd doesn't
+start without it. Use the same key on all nodes and a different one than for
+the peers and tokens. Changing it changes all hashes, which also breaks the
+continuity of the statistics.
 
 ## Logging
 
