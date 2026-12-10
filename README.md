@@ -50,6 +50,8 @@ Runtime (APR), libmaxminddb and, optionally, PCRE2.
   signed UDP packets
 - optional signed tokens for external services (partners) that dampen their
   reputation
+- optional export of request and connection events to a statistics server
+  (JSON lines over TCP)
 - HMAC-SHA256 signed POW challenge tokens and cookies
 - MaxMind database integration for ASN and country lookups
 - optional PCRE2 regex engine
@@ -983,8 +985,8 @@ The exchange is **disabled by default**. It is enabled by `RepudiatorPeer`.
 ### How it works
 
 The request processing never waits for the network. A separate process,
-`repudiatord`, is started by the httpd parent process when peers are
-configured:
+`repudiatord`, is started by the httpd parent process when peers (or a
+[statistics server](#statistics-export)) are configured:
 
 - The children queue the addresses of clients worth sharing in a lock-free ring
   in shared memory. If the ring is full or the daemon is not running, the entry
@@ -1028,7 +1030,8 @@ accepted by the others; a warning is logged).
 ### SELinux
 
 The daemon runs in the domain of httpd (`httpd_t`), which may bind only the TCP
-ports of `http_port_t`. Without a policy change, binding the UDP port fails and
+ports of `http_port_t`. For the port of the statistics export, see
+[Statistics export](#statistics-export). Without a policy change, binding the UDP port fails and
 the daemon logs the error and exits. The module `packaging/selinux/repudiator.te` adds the
 port type `repudiator_port_t` and allows httpd to bind UDP sockets to it. It is
 packaged as `mod_repudiator-selinux`; label the port after the installation:
@@ -1511,6 +1514,26 @@ With the peer exchange enabled, the response contains a `peers` object as well:
 }
 ```
 
+With the statistics export enabled, it contains an `export` object:
+
+```json
+"export": {
+  "daemonAlive": true,
+  "connected": true,
+  "eventsSent": 182000,
+  "eventsDropped": 0,
+  "eventsDiscarded": 0,
+  "connects": 1,
+  "connectErrors": 0,
+  "sendErrors": 0
+}
+```
+
+`eventsSent` counts the events handed to the network stack; events in flight
+are lost when the server closes the connection. `eventsDropped` counts the
+events that did not fit into the ring, `eventsDiscarded` those dropped from the
+send buffer (it was full, or a line was cut by a lost connection).
+
 `packetsSent` and `entriesSent` count each peer separately. `packetsRejected`
 counts packets that failed a check (unknown sender, format, signature, clock,
 replay); `outboxDropped` counts clients that could not be queued because the
@@ -1567,6 +1590,127 @@ exchange it also checks the daemon:
 
 The peer counters are added to the performance data as counters (`c`), so the
 monitoring can graph their rates.
+
+With the statistics export it reports:
+
+- `CRITICAL` if the daemon is not running.
+- `WARNING` if the daemon is not connected to the statistics server.
+
+The event counters of the export are added to the performance data as well.
+
+## Statistics export
+
+The module can send one event per request and per rejected or penalized
+connection to a statistics server, which aggregates them into time series and
+top lists (sources, targets, URIs, user agents). The export is **disabled by
+default**. It is enabled by `RepudiatorStatsServer`.
+
+### How it works
+
+The request processing never waits for the network:
+
+- After the response was sent (`log_transaction`), the child puts the event of
+  the request into a lock-free ring in shared memory. The connection level
+  checks add an event when they close or penalize a connection. If the ring is
+  full, the event is dropped and counted.
+- The daemon `repudiatord` (see [Peer exchange](#how-it-works)) drains the ring
+  every 100 ms, formats the events as JSON lines (ndjson) and sends them over
+  TCP. It reconnects with a backoff of 1 to 60 seconds.
+- While the server is slow or not reachable, the events wait in a send buffer
+  of 4 MiB. Once it is three quarters full, `OK` and `POW` events are discarded
+  first; once it is full, the ring fills up and new events are dropped. `WARN`,
+  `BLOCK`, `429` and connection events are kept as long as possible.
+
+Events are exported for the requests the module evaluated and for the requests
+of the POW challenge; requests of virtual hosts without `RepudiatorEnabled`
+are not exported. The query string is never sent.
+
+The connection is plain TCP without TLS and without authentication: use it in
+a private network, over WireGuard or through a local `stunnel`. A signed binary
+format for the statistics server `repudiator-statd` will follow.
+
+To look at the events, any TCP listener will do, e.g. `nc -lk 9600`, or a
+collector like Vector or Fluent Bit with a TCP source and a JSON decoder.
+
+### Events
+
+One JSON object per line:
+
+```json
+{"time": "2026-12-10T11:25:33.766658Z", "node": "proxy1", "kind": "request", "state": "BLOCK", "ip": "192.0.2.10", "asn": 64500, "country": "DE", "vhost": "www.example.org", "local": "198.51.100.1:443", "host": "www.example.org", "token": null, "backend": "http://10.0.0.5:8080", "method": "GET", "uri": "/wp-login.php", "ua": "Mozilla/5.0", "status": 403, "duration": 0.000412, "bytesSent": 1532, "requestLength": 0, "reputation": -1234.50, "abuse": 0.00}
+{"time": "2026-12-10T11:25:34.120004Z", "node": "proxy1", "kind": "connection", "state": "SLOW", "ip": "192.0.2.11", "asn": 64501, "country": "NL", "vhost": "www.example.org", "local": "198.51.100.1:443", "abuse": -50.00}
+```
+
+| Field           | Description                                                                                              |
+|-----------------|----------------------------------------------------------------------------------------------------------|
+| `time`          | Start of the request or time of the connection event (UTC)                                               |
+| `node`          | Host name of the node                                                                                    |
+| `kind`          | `request` or `connection`                                                                                |
+| `state`         | Requests: `OK`, `WARN`, `BLOCK`, `POW`, `429`. Connections: `REJECT`, `CONNLIMIT`, `SLOW`                |
+| `ip`            | Client address                                                                                           |
+| `asn`           | Autonomous system (`0` if unknown)                                                                       |
+| `country`       | Country code, `null` if unknown                                                                          |
+| `vhost`         | `ServerName` of the virtual host (connections: of the base server of the address)                        |
+| `local`         | Local address and port                                                                                   |
+| `host`          | `Host` header                                                                                            |
+| `token`         | ID of a valid token                                                                                      |
+| `backend`       | Balancer member or `scheme://host:port` of a proxied request; `null` if the module rejected the request   |
+| `method`, `uri` | Method and path, without the query string (truncated to 255 bytes)                                      |
+| `ua`            | User-Agent (truncated to 255 bytes)                                                                      |
+| `status`        | Final status after internal redirects                                                                    |
+| `duration`      | Seconds until the response was sent                                                                      |
+| `bytesSent`     | Bytes of the response body                                                                               |
+| `requestLength` | `Content-Length` of the request                                                                          |
+| `reputation`    | Reputation used for the decision, `null` for requests of the POW challenge and token limits              |
+| `abuse`         | Abuse reputation of the client; connections: the penalty of the event                                    |
+| `flags`         | Only if set: `token`, `powPassed` (passed the challenge), `powSolved`, `powFailed` (client check failed)  |
+
+Strings are truncated without cutting a UTF-8 sequence; invalid UTF-8 is
+replaced by U+FFFD, so every line is valid JSON.
+
+The events contain personal data (IP addresses, user agents, URIs). Keep the
+statistics server and its retention in line with your data protection rules.
+
+### SELinux
+
+`httpd_t` may connect only to a few port types unless the boolean
+`httpd_can_network_connect` is on. The module of `mod_repudiator-selinux`
+adds the port type `repudiator_stats_port_t` instead; label the port of the
+statistics server:
+
+```sh
+semanage port -a -t repudiator_stats_port_t -p tcp 9600
+```
+
+Without it, the daemon logs `couldn't connect to stats server ... Permission
+denied` and keeps retrying.
+
+All directives are global only.
+
+#### `RepudiatorStatsServer`
+
+Address and port of the statistics server (`host:port`, IPv6 as
+`[addr]:port`). The name is resolved when the configuration is read.
+
+```apache
+RepudiatorStatsServer 10.0.0.10:9600
+```
+
+#### `RepudiatorStatsSample`
+
+Share of the `OK` requests that are exported (`0` to `1`). Requests with an
+abuse reputation are always exported. Default: `1`.
+
+#### `RepudiatorStatsSamplePOW`
+
+Share of the `POW` requests that are exported (`0` to `1`): redirects to the
+challenge and requests of the challenge itself. They can be the majority of all
+requests during an attack. Default: `1`.
+
+#### `RepudiatorStatsBuffer`
+
+Events the shared memory holds until the daemon takes them (`1024` to
+`1048576`, about 1 KB each). Default: `16384` (16 MB).
 
 ## Logging
 
@@ -1646,7 +1790,8 @@ Adjust `logpath` for systems where Apache uses a different error-log location.
 .
 ├── src/                        # C sources of the module
 │   ├── mod_repudiator.c        # module; includes the other files (single translation unit)
-│   ├── repudiatord.c           # peer exchange daemon
+│   ├── repudiatord.c           # daemon: peer exchange, sends the statistics export
+│   ├── stats_export.c          # events for the statistics export
 │   ├── token.c                 # tokens for external services
 │   ├── shm_table.c             # hash tables in shared memory
 │   ├── shm_ring.c              # ring buffer in shared memory
@@ -1659,7 +1804,7 @@ Adjust `logpath` for systems where Apache uses a different error-log location.
 ├── packaging/
 │   ├── rpm/                    # mod_repudiator.spec, mod_repudiator-selinux.spec
 │   └── selinux/
-│       └── repudiator.te       # SELinux policy module for the peer port
+│       └── repudiator.te       # SELinux policy module for the daemon's ports
 ├── tools/
 │   ├── repudiator-token        # creates tokens
 │   └── check_repudiator_stats  # Nagios/Icinga plugin
