@@ -1533,6 +1533,37 @@ returns `404`.
 > aggregate traffic information is intentionally public. Restrict the location with
 > your normal Apache access-control mechanisms when necessary.
 
+### Monitoring
+
+`check_repudiator_stats` is a Nagios/Icinga plugin that reads the statistics
+handler (needs `curl` and `jq`):
+
+```sh
+check_repudiator_stats -h proxy.example.org -s
+```
+
+| Option | Meaning                                                                   |
+|--------|---------------------------------------------------------------------------|
+| `-h`   | Host name (default `localhost`)                                           |
+| `-s`   | Use HTTPS                                                                 |
+| `-p`   | Port                                                                      |
+| `-t`   | Path of the handler (default `repudiator-stats`)                          |
+| `-4`   | IPv4 only                                                                 |
+| `-v`   | Print the statistics                                                      |
+| `-r`   | Share of rejected peer packets above which the check warns (default `5`) |
+| `-n`   | Sent peer packets after which no received packet warns (default `100`)   |
+
+It reports the shares of blocked, warned and POW requests. With the peer
+exchange it also checks the daemon:
+
+- `CRITICAL` if the daemon is not running.
+- `WARNING` if no packet was received from the peers after `-n` sent packets
+  (firewall, SELinux, peers down), or if more than `-r` percent of the received
+  packets were rejected (different `RepudiatorPeerSecret`, clocks out of sync).
+
+The peer counters are added to the performance data as counters (`c`), so the
+monitoring can graph their rates.
+
 ## Logging
 
 The module logs reputation decisions through the Apache error log.

@@ -26,8 +26,12 @@ PROTOCOL="http"
 PORT=""
 VERBOSE=0
 ONLY_IPV4=""
+# WARNING if no packet was received from the peers after this many sent packets
+PEER_MIN_SENT=100
+# WARNING above this share of rejected peer packets (percent)
+PEER_MAX_REJECTED=5
 
-while getopts "sh:p:t:v4" opt; do
+while getopts "sh:p:t:v4r:n:" opt; do
   case "$opt" in
   s)
     PROTOCOL="https"
@@ -46,6 +50,12 @@ while getopts "sh:p:t:v4" opt; do
     ;;
   4)
     ONLY_IPV4="-4"
+    ;;
+  r)
+    PEER_MAX_REJECTED=$OPTARG
+    ;;
+  n)
+    PEER_MIN_SENT=$OPTARG
     ;;
   esac
 done
@@ -72,14 +82,59 @@ if [[ -n "$HOSTNAME" ]]; then
 
     [ $VERBOSE -gt 0 ] && echo $stats
 
-    [ -n "$version" ] && status="OK ($version)" || status="OK"
+    state="OK"
+    exitCode=0
+    output="PercentBlocked:$perBlocked% PercentWarned:$perWarned% PercentPOWRequests:$perPOWRequests% PercentPOWCIFailed:$perPOWCIFailed% PercentPOWCompleted:$perPOWCompleted%"
+    perfData="PercentBlocked=$perBlocked%;; PercentWarned=$perWarned%;; PercentPOWRequests=$perPOWRequests%;; PercentPOWCIFailed=$perPOWCIFailed%;; PercentPOWCompleted=$perPOWCompleted%;;"
 
-    echo "$status - PercentBlocked:$perBlocked% PercentWarned:$perWarned% PercentPOWRequests:$perPOWRequests% PercentPOWCIFailed:$perPOWCIFailed% PercentPOWCompleted:$perPOWCompleted% | PercentBlocked=$perBlocked%;; PercentWarned=$perWarned%;; PercentPOWRequests=$perPOWRequests%;; PercentPOWCIFailed=$perPOWCIFailed%;; PercentPOWCompleted=$perPOWCompleted%;;"
+    # Peer exchange, only present if RepudiatorPeer is configured. The counters add up since the start of httpd: they
+    # go into the performance data as counters, the monitoring derives the rates.
+    daemonAlive=$(echo "$stats" | jq -r '.peers.daemonAlive | select(. != null)')
+    if [[ -n "$daemonAlive" ]]; then
+      packetsSent=$(echo "$stats" | jq '.peers.packetsSent')
+      packetsReceived=$(echo "$stats" | jq '.peers.packetsReceived')
+      packetsRejected=$(echo "$stats" | jq '.peers.packetsRejected')
+      sendErrors=$(echo "$stats" | jq '.peers.sendErrors')
+      entriesSent=$(echo "$stats" | jq '.peers.entriesSent')
+      entriesReceived=$(echo "$stats" | jq '.peers.entriesReceived')
+      outboxDropped=$(echo "$stats" | jq '.peers.outboxDropped')
+
+      totalReceived=$((packetsReceived + packetsRejected))
+      [ $packetsRejected -ne 0 ] && perRejected=$(awk -v x="$totalReceived" -v y="$packetsRejected" 'BEGIN {printf "%.2f", 100 / x * y}') || perRejected=0
+
+      problems=""
+      if [[ "$daemonAlive" != "true" ]]; then
+        problems="daemon not running"
+        state="CRITICAL"
+        exitCode=2
+      else
+        # No packet from the peers although this node has been sending for a while: firewall, SELinux or peer down
+        if [ $packetsSent -ge $PEER_MIN_SENT ] && [ $packetsReceived -eq 0 ]; then
+          problems="no packets received"
+        fi
+        # Rejected packets: different RepudiatorPeerSecret, clocks out of sync or unknown senders
+        if awk -v x="$perRejected" -v y="$PEER_MAX_REJECTED" 'BEGIN {exit !(x > y)}'; then
+          problems="${problems:+$problems, }$perRejected% packets rejected"
+        fi
+        if [[ -n "$problems" ]]; then
+          state="WARNING"
+          exitCode=1
+        fi
+      fi
+
+      output="$output Peers:${problems:-ok} PeerPacketsSent:$packetsSent PeerPacketsReceived:$packetsReceived PercentPeerPacketsRejected:$perRejected% PeerSendErrors:$sendErrors PeerOutboxDropped:$outboxDropped"
+      perfData="$perfData PeerDaemonAlive=$([[ "$daemonAlive" == "true" ]] && echo 1 || echo 0);;;0;1 PeerPacketsSent=${packetsSent}c PeerPacketsReceived=${packetsReceived}c PeerPacketsRejected=${packetsRejected}c PeerSendErrors=${sendErrors}c PeerEntriesSent=${entriesSent}c PeerEntriesReceived=${entriesReceived}c PeerOutboxDropped=${outboxDropped}c"
+    fi
+
+    [ -n "$version" ] && status="$state ($version)" || status="$state"
+
+    echo "$status - $output | $perfData"
+    exit $exitCode
   else
     echo "WARNING: No Data"
     exit 1
   fi
 else
-  echo "$0 {-s Secure} -{h [HOSTNAME]} {-t [HANDLER]} {-p [PORT]} {-v Verbose} {-4 IPv4 only}"
+  echo "$0 {-s Secure} -{h [HOSTNAME]} {-t [HANDLER]} {-p [PORT]} {-v Verbose} {-4 IPv4 only} {-r [MAX % REJECTED PEER PACKETS, default 5]} {-n [MIN SENT PEER PACKETS BEFORE NONE RECEIVED WARNS, default 100]}"
   exit 3
 fi
