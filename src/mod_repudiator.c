@@ -257,15 +257,19 @@ typedef struct {
 // Runtime table entries, stored in shared memory (see shm_table.c): they start with a shm_entry_t and hold no
 // pointers.
 
+// Requests of an ASN or a network within the scan window that started at windowStart
+
 typedef struct {
     shm_entry_t e;
     uint32_t asn;
+    time_t windowStart;
     size_t count;
 } asn_count_t;
 
 typedef struct {
     shm_entry_t e;
     ip_node_t addr;
+    time_t windowStart;
     size_t count;
 } nw_count_t;
 
@@ -301,6 +305,9 @@ typedef struct {
     char countryCode[COUNTRY_CODE_SIZE];
     ip_node_t addr;
 
+    // Start of the scan window: the counters and reputations below cover the requests since then and start over once
+    // it is RepudiatorScanTime seconds old, even if the client never paused
+    time_t windowStart;
     size_t count;
     // Error responses (4xx/5xx) within the scan window, without the module's own warn/block replies
     uint32_t err4xx;
@@ -1560,16 +1567,18 @@ int addRequest(const repudiator_config_t *cfg, const ip_node_t *ip, const uint32
     int created;
     req_node_t *node = shmTableUpsert(t, hashRequestKey(ip), ip, matchRequest, timestamp, &created);
 
-    const int inWindow = !created && node->e.lastSeen > timestamp - cfg->scanTime;
+    const int inWindow = !created && timestamp - node->windowStart < cfg->scanTime;
 
     if (!inWindow || node->count == 0) {
         // New entry, expired scan window (start over, including the status code based reputation) or an entry
-        // created by a connection level penalty (count 0), whose penalty stays within the scan window.
+        // created by a connection level penalty (count 0), whose penalty and window stay.
         const shm_entry_t e = node->e;
         const double abuseRep = inWindow ? node->abuseReputation : 0.0;
+        const time_t windowStart = inWindow ? node->windowStart : timestamp;
 
         memset(node, 0, sizeof(*node));
         node->e = e;
+        node->windowStart = windowStart;
         node->asn = asn;
         node->addr = *ip;
         node->count = 1;
@@ -1738,8 +1747,10 @@ int incNetworkCount(const ip_node_t *addr, const time_t update, const time_t sca
 
     if (created) {
         node->addr = *addr;
+        node->windowStart = update;
         node->count = 1;
-    } else if (node->e.lastSeen < update - scanTime) {
+    } else if (update - node->windowStart >= scanTime) {
+        node->windowStart = update;
         node->count = 1;
     } else {
         node->count++;
@@ -1786,8 +1797,10 @@ int incASNCount(const uint32_t asn, const time_t update, const time_t scanTime) 
 
     if (created) {
         node->asn = asn;
+        node->windowStart = update;
         node->count = 1;
-    } else if (node->e.lastSeen < update - scanTime) {
+    } else if (update - node->windowStart >= scanTime) {
+        node->windowStart = update;
         node->count = 1;
     } else {
         node->count++;
@@ -1827,11 +1840,12 @@ static void addAbuseReputation(const ip_node_t *ip, const double penalty, const 
     int created;
     req_node_t *node = shmTableUpsert(t, hashRequestKey(ip), ip, matchRequest, now, &created);
 
-    if (created || node->e.lastSeen <= now - scanTime) {
+    if (created || now - node->windowStart >= scanTime) {
         const shm_entry_t e = node->e;
         memset(node, 0, sizeof(*node));
         node->e = e;
         node->addr = *ip;
+        node->windowStart = now;
     }
     node->abuseReputation += penalty;
     node->reputation += penalty;

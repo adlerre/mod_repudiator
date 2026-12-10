@@ -359,7 +359,11 @@ RepudiatorPerASNReputation -0.00033
 
 #### `RepudiatorScanTime`
 
-Defines the request counting interval in seconds.
+Defines the request counting interval in seconds. Each client IP, network and
+ASN counts its requests in a window that starts with its first request and ends
+after the scan time; the next request then starts a new window. The frequency
+penalties, the error ratio, the backend time and the abuse penalties cover the
+current window only, also for clients, networks and ASNs that never pause.
 
 Default:
 
@@ -860,7 +864,7 @@ for this:
   limit or a slow request is closed, the other connections of the IP continue;
 - a penalty (`RepudiatorConnLimitReputation`, `RepudiatorSlowReputation`) is
   optional and moves the reputation of the IP only gradually; it ends with the
-  scan interval once the behaviour stops;
+  scan window;
 - the early reject only applies the BLOCK state the request based rules have
   already reached for the IP, and not in the POW range: users who solve the
   challenge still get through;
@@ -1782,6 +1786,11 @@ When changing reputation rules, test at least:
   must be set (globally or per virtual host) for the module to be active.
 - **MaxMind databases are global only.** Database directives inside a
   `<VirtualHost>` have no effect.
+- **Counters cover one scan window.** The request, network and ASN counters
+  start over after `RepudiatorScanTime` seconds. Up to 1.26.1 they were only
+  reset after a pause of that length, so the counters of busy networks and ASNs
+  (e.g. a research network) grew without bound and blocked their clients.
+  Frequency penalties that were lowered to work around this can be raised again.
 - **Counters are shared by all child processes.** Request, network and ASN
   counters used to be kept per child process, so with several children a client
   was counted only partially. They now live in shared memory, which can make
