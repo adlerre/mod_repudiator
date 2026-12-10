@@ -151,22 +151,9 @@ The following development packages are required:
 - MaxMind GeoLite2 Country database when country reputation is used
 - PCRE2 development headers when PCRE2 support is enabled
 
-The source also includes the following implementation files directly:
-
-```text
-json.c
-sha256.c
-shm_table.c
-shm_ring.c
-repudiatord.c
-token.c
-pow_template.c
-state_template.c
-...
-```
-
-Therefore these files must be available in the source directory when building
-`mod_repudiator.c`.
+`src/mod_repudiator.c` includes the other source files in `src/` directly,
+including the templates `pow_template.c` and `state_template.c`, which are
+generated from `templates/` with Node.js (see [Build](#build)).
 
 ### RHEL / Fedora based systems
 
@@ -208,16 +195,29 @@ inheritance](#virtual-hosts-and-configuration-inheritance)).
 
 ## Build
 
+### Templates
+
+The POW and state pages are built from `templates/` and embedded into the
+module as `src/pow_template.c` and `src/state_template.c`:
+
+```bash
+npm install
+npm run build
+npm run pow_template && npm run state_template
+```
+
 ### Standard build
 
 ```bash
-apxs -c -lmaxminddb mod_repudiator.c
+apxs -c -lmaxminddb src/mod_repudiator.c
 ```
+
+The module is written to `src/.libs/mod_repudiator.so`.
 
 ### Build with PCRE2
 
 ```bash
-apxs -c -DPCRE2 -lmaxminddb -lpcre2-8 mod_repudiator.c
+apxs -c -DPCRE2 -lmaxminddb -lpcre2-8 src/mod_repudiator.c
 ```
 
 PCRE2 is used instead of the POSIX `regex.h` implementation when the
@@ -226,7 +226,7 @@ PCRE2 is used instead of the POSIX `regex.h` implementation when the
 ### Debug build
 
 ```bash
-apxs -c -DPCRE2 -DREP_DEBUG -lmaxminddb -lpcre2-8 mod_repudiator.c
+apxs -c -DPCRE2 -DREP_DEBUG -lmaxminddb -lpcre2-8 src/mod_repudiator.c
 ```
 
 With `REP_DEBUG`, the module emits extended reputation information to the
@@ -1025,7 +1025,7 @@ accepted by the others; a warning is logged).
 
 The daemon runs in the domain of httpd (`httpd_t`), which may bind only the TCP
 ports of `http_port_t`. Without a policy change, binding the UDP port fails and
-the daemon logs the error and exits. The module `selinux/repudiator.te` adds the
+the daemon logs the error and exits. The module `packaging/selinux/repudiator.te` adds the
 port type `repudiator_port_t` and allows httpd to bind UDP sockets to it. It is
 packaged as `mod_repudiator-selinux`; label the port after the installation:
 
@@ -1038,7 +1038,7 @@ Use the port of `RepudiatorPeerListen`; a port listed by `semanage port -l`
 must be changed with `-m` instead of `-a`. Avoid ports below 1024. Removing the
 package also removes the port labels of `repudiator_port_t`.
 
-Without the package, build and load the module by hand:
+Without the package, build and load the module by hand (in `packaging/selinux/`):
 
 ```sh
 dnf install selinux-policy-devel
@@ -1535,7 +1535,7 @@ returns `404`.
 
 ### Monitoring
 
-`check_repudiator_stats` is a Nagios/Icinga plugin that reads the statistics
+`tools/check_repudiator_stats` is a Nagios/Icinga plugin that reads the statistics
 handler (needs `curl` and `jq`):
 
 ```sh
@@ -1611,7 +1611,7 @@ reported by the Apache module.
 Install the supplied filter:
 
 ```bash
-cp fail2ban/filter.d/apache-mod_repudiator.conf /etc/fail2ban/filter.d/
+cp contrib/fail2ban/filter.d/apache-mod_repudiator.conf /etc/fail2ban/filter.d/
 ```
 
 Then add a jail to `/etc/fail2ban/jail.local`:
@@ -1638,48 +1638,32 @@ Adjust `logpath` for systems where Apache uses a different error-log location.
 
 ## Source layout
 
-The main implementation is contained in:
-
-```text
-mod_repudiator.c
-```
-
-The module directly includes several source files:
-
-```text
-json.c
-sha256.c
-shm_table.c
-shm_ring.c
-repudiatord.c
-token.c
-pow_template.c
-state_template.c
-...
-```
-
-A typical repository layout is:
-
 ```text
 .
-├── mod_repudiator.c
-├── json.c
-├── sha256.c
-├── shm_table.c
-├── shm_ring.c
-├── repudiatord.c
-├── token.c
-├── pow_template.c
-├── state_template.c
-├── templates/
-├── selinux/
-│   └── repudiator.te
+├── src/                        # C sources of the module
+│   ├── mod_repudiator.c        # module; includes the other files (single translation unit)
+│   ├── repudiatord.c           # peer exchange daemon
+│   ├── token.c                 # tokens for external services
+│   ├── shm_table.c             # hash tables in shared memory
+│   ├── shm_ring.c              # ring buffer in shared memory
+│   ├── json.c
+│   ├── sha256.c
+│   └── pow_template.c, state_template.c   # generated, not in the repository
+├── templates/                  # POW and state pages (TypeScript, SCSS), hexembed.js
+├── conf/
+│   └── mod_repudiator.conf     # example configuration
+├── packaging/
+│   ├── rpm/                    # mod_repudiator.spec, mod_repudiator-selinux.spec
+│   └── selinux/
+│       └── repudiator.te       # SELinux policy module for the peer port
 ├── tools/
-│   └── repudiator-token
-├── fail2ban/
-│   └── filter.d/
+│   ├── repudiator-token        # creates tokens
+│   └── check_repudiator_stats  # Nagios/Icinga plugin
+├── contrib/
+│   └── fail2ban/filter.d/
 │       └── apache-mod_repudiator.conf
-└── README.md
+├── CMakeLists.txt              # for IDEs (CLion); the module is built with apxs
+└── package.json                # template build
 ```
 
 ## Memory and lifetime considerations
@@ -1751,7 +1735,7 @@ connection uses TLS.
 A useful development build is:
 
 ```bash
-apxs -c -DPCRE2 -DREP_DEBUG -lmaxminddb -lpcre2-8 mod_repudiator.c
+apxs -c -DPCRE2 -DREP_DEBUG -lmaxminddb -lpcre2-8 src/mod_repudiator.c
 ```
 
 After installation, verify:

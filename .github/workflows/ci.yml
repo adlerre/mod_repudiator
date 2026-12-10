@@ -37,17 +37,17 @@ jobs:
 
       - if: ${{ matrix.build == 'regex' }}
         name: Build module
-        run: apxs -c -DREP_VERSION='"${{ steps.vars.outputs.branch }} (${{ steps.vars.outputs.sha_short }})"' -lmaxminddb mod_repudiator.c
+        run: apxs -c -DREP_VERSION='"${{ steps.vars.outputs.branch }} (${{ steps.vars.outputs.sha_short }})"' -lmaxminddb src/mod_repudiator.c
 
       - if: ${{ matrix.build == 'pcre2' }}
         name: Build module
-        run: apxs -c -DPCRE2 -DREP_VERSION='"${{ steps.vars.outputs.branch }} (${{ steps.vars.outputs.sha_short }})"' -lmaxminddb -lpcre2-8 mod_repudiator.c
+        run: apxs -c -DPCRE2 -DREP_VERSION='"${{ steps.vars.outputs.branch }} (${{ steps.vars.outputs.sha_short }})"' -lmaxminddb -lpcre2-8 src/mod_repudiator.c
 
       - name: Update generated-files cache on every commit
         uses: actions/cache@v5
         with:
           path: |
-            .libs/mod_repudiator.so
+            src/.libs/mod_repudiator.so
           key: generated-files-${{ github.run_id }}-ubuntu-${{ matrix.build }}
           restore-keys: generated-files
 
@@ -94,17 +94,17 @@ jobs:
 
       - if: ${{ matrix.build == 'regex' }}
         name: Build module
-        run: apxs -c -DREP_VERSION='"${{ steps.vars.outputs.branch }} (${{ steps.vars.outputs.sha_short }})"' -lmaxminddb mod_repudiator.c
+        run: apxs -c -DREP_VERSION='"${{ steps.vars.outputs.branch }} (${{ steps.vars.outputs.sha_short }})"' -lmaxminddb src/mod_repudiator.c
 
       - if: ${{ matrix.build == 'pcre2' }}
         name: Build module
-        run: apxs -c -DPCRE2 -DREP_VERSION='"${{ steps.vars.outputs.branch }} (${{ steps.vars.outputs.sha_short }})"' -lmaxminddb -lpcre2-8 mod_repudiator.c
+        run: apxs -c -DPCRE2 -DREP_VERSION='"${{ steps.vars.outputs.branch }} (${{ steps.vars.outputs.sha_short }})"' -lmaxminddb -lpcre2-8 src/mod_repudiator.c
 
       - name: Update generated-files cache on every commit
         uses: actions/cache@v5
         with:
           path: |
-            .libs/mod_repudiator.so
+            src/.libs/mod_repudiator.so
           key: generated-files-${{ github.run_id }}-rl${{ matrix.version }}-${{ matrix.build }}
           restore-keys: generated-files
 
@@ -206,7 +206,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: |
-            .libs/mod_repudiator.so
+            src/.libs/mod_repudiator.so
           key: generated-files-${{ github.run_id }}-ubuntu-${{ matrix.build }}
           restore-keys: generated-files
 
@@ -228,8 +228,8 @@ jobs:
           rm -rf package
           mkdir -p package
           rm -rf package/*.zip
-          cp -f ".libs/mod_repudiator.so" "package/mod_repudiator.so"
-          cp -f "mod_repudiator.conf" "package/mod_repudiator.conf"
+          cp -f "src/.libs/mod_repudiator.so" "package/mod_repudiator.so"
+          cp -f "conf/mod_repudiator.conf" "package/mod_repudiator.conf"
           cd ./package
 
       - name: Upload package.zip artifact
@@ -252,7 +252,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: |
-            .libs/mod_repudiator.so
+            src/.libs/mod_repudiator.so
           key: generated-files-${{ github.run_id }}-rl${{ matrix.version }}-${{ matrix.build }}
           restore-keys: generated-files
 
@@ -274,8 +274,8 @@ jobs:
           rm -rf package
           mkdir -p package
           rm -rf package/*.zip
-          cp -f ".libs/mod_repudiator.so" "package/mod_repudiator.so"
-          cp -f "mod_repudiator.conf" "package/mod_repudiator.conf"
+          cp -f "src/.libs/mod_repudiator.so" "package/mod_repudiator.so"
+          cp -f "conf/mod_repudiator.conf" "package/mod_repudiator.conf"
           cd ./package
 
       - name: Upload package.zip artifact
