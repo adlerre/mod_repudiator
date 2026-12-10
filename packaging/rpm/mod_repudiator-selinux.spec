@@ -8,7 +8,8 @@ Summary:        SELinux policy module for the peer exchange of mod_repudiator
 
 License:        GPLv2+
 URL:            https://github.com/adlerre/mod_repudiator
-Source0:        %{modulename}.te
+# The source tarball of mod_repudiator, created by the workflow
+Source0:        mod_repudiator-%{version}.tar.gz
 BuildArch:      noarch
 
 BuildRequires:  selinux-policy-devel
@@ -27,14 +28,15 @@ after the installation:
   semanage port -a -t repudiator_port_t -p udp <port>
 
 %prep
-cp -p %{SOURCE0} .
+%autosetup -n mod_repudiator-%{version}
 
 %build
+cd packaging/selinux
 make -f %{_datadir}/selinux/devel/Makefile %{modulename}.pp
 bzip2 -9 %{modulename}.pp
 
 %install
-install -D -pm 644 %{modulename}.pp.bz2 \
+install -D -pm 644 packaging/selinux/%{modulename}.pp.bz2 \
     %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
 
 %pre

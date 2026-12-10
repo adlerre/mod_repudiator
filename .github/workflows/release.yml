@@ -203,15 +203,20 @@ jobs:
 
       - name: Build RPM
         run: |
-          sed -i "s/0.0.0/${{ needs.semantic-release.outputs.new_release_version }}/g" mod_repudiator/mod_repudiator.spec
-          mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md mod_repudiator/mod_repudiator.spec
-          sed -i "s/0.0.0/${{ needs.semantic-release.outputs.new_release_version }}/g" mod_repudiator/mod_repudiator-selinux.spec
-          mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md mod_repudiator/mod_repudiator-selinux.spec
-          cp mod_repudiator/tools/repudiator-token mod_repudiator/
-          cat mod_repudiator/mod_repudiator.spec
+          VERSION="${{ needs.semantic-release.outputs.new_release_version }}"
+          SPECS=mod_repudiator/packaging/rpm
+          sed -i "s/0.0.0/$VERSION/g" $SPECS/mod_repudiator.spec $SPECS/mod_repudiator-selinux.spec
+          mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md $SPECS/mod_repudiator.spec
+          mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md $SPECS/mod_repudiator-selinux.spec
+          cat $SPECS/mod_repudiator.spec
+          # Source tarball for both specs: the files of the repository and the generated templates
+          mkdir -p rpm-sources rpm-stage
+          git -C mod_repudiator archive --prefix=mod_repudiator-$VERSION/ HEAD | tar -x -C rpm-stage
+          cp mod_repudiator/src/pow_template.c mod_repudiator/src/state_template.c rpm-stage/mod_repudiator-$VERSION/src/
+          tar -czf rpm-sources/mod_repudiator-$VERSION.tar.gz -C rpm-stage mod_repudiator-$VERSION
           mkdir mock
-          docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/module --spec /root/mod_repudiator/mod_repudiator.spec --sources /root/mod_repudiator"
-          docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/selinux --spec /root/mod_repudiator/mod_repudiator-selinux.spec --sources /root/mod_repudiator/selinux"
+          docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/rpm-sources:/root/rpm-sources -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/module --spec /root/mod_repudiator/packaging/rpm/mod_repudiator.spec --sources /root/rpm-sources"
+          docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/rpm-sources:/root/rpm-sources -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/selinux --spec /root/mod_repudiator/packaging/rpm/mod_repudiator-selinux.spec --sources /root/rpm-sources"
 
       - name: Update package cache on every commit
         uses: actions/cache@v5
