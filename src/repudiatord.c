@@ -92,8 +92,13 @@ static int peersEnabled(void) {
     return repudiator_peer.numPeers > 0;
 }
 
+// The daemon runs for the peer exchange, the statistics export or both
+static int daemonEnabled(void) {
+    return peersEnabled() || exportEnabled();
+}
+
 // --------------------------------------------------------------------------------------------------------------------
-// Shared state: daemon header, outbox and peer table
+// Shared state: daemon header, outbox and peer table (peers only), counters and event ring (statistics export only)
 // --------------------------------------------------------------------------------------------------------------------
 
 // Written by the daemon, read by the children and the statistics handler (declared in mod_repudiator.c)
@@ -145,19 +150,41 @@ static apr_size_t peerStateBytes(void) {
     if (outbox == 0 || table == 0) {
         return 0;
     }
-    return daemonHdrBytes() + outbox + table;
+    return outbox + table;
 }
 
-// Lays out the daemon header, the outbox and the peer table at base (peerStateBytes() bytes)
-static void peerStateInit(char *base) {
+// Bytes of the shared memory needed for the daemon, 0 if it is disabled or on overflow
+static apr_size_t daemonStateBytes(void) {
+    if (!daemonEnabled()) {
+        return 0;
+    }
+
+    const apr_size_t peers = peerStateBytes();
+    const apr_size_t stats = statsStateBytes();
+    if ((peersEnabled() && peers == 0) || (exportEnabled() && stats == 0)) {
+        return 0;
+    }
+    return daemonHdrBytes() + peers + stats;
+}
+
+// Lays out the daemon header, the outbox and the peer table, the counters and the event ring at base
+// (daemonStateBytes() bytes)
+static void daemonStateInit(char *base) {
     repudiator_state.daemon = (daemon_hdr_t *) base;
     memset(repudiator_state.daemon, 0, sizeof(daemon_hdr_t));
     base += daemonHdrBytes();
 
-    shmRingInit(&repudiator_state.outbox, base, outboxCapacity(), sizeof(ip_node_t));
-    base += shmRingBytes(outboxCapacity(), sizeof(ip_node_t));
+    if (peersEnabled()) {
+        shmRingInit(&repudiator_state.outbox, base, outboxCapacity(), sizeof(ip_node_t));
+        base += shmRingBytes(outboxCapacity(), sizeof(ip_node_t));
 
-    shmTableInit(&repudiator_state.peers, base, peerTableCapacity(), sizeof(peer_node_t));
+        shmTableInit(&repudiator_state.peers, base, peerTableCapacity(), sizeof(peer_node_t));
+        base += shmTableBytes(peerTableCapacity(), sizeof(peer_node_t));
+    }
+
+    if (exportEnabled()) {
+        statsStateInit(base);
+    }
 }
 
 static int daemonAlive(const time_t now) {
@@ -657,9 +684,6 @@ static void receivePackets(daemon_ctx_t *ctx, const time_t now) {
 }
 
 static void daemonLoop(daemon_ctx_t *ctx) {
-    apr_pollfd_t pfd = {ctx->pool, APR_POLL_SOCKET, APR_POLLIN, 0, {NULL}, NULL};
-    pfd.desc.s = repudiator_peer_socket;
-
     const apr_interval_time_t interval = apr_time_from_msec(repudiator_peer.interval);
     apr_time_t nextFlush = apr_time_now() + interval;
     const pid_t parent = getppid();
@@ -673,21 +697,52 @@ static void daemonLoop(daemon_ctx_t *ctx) {
         const apr_time_t now = apr_time_now();
         __atomic_store_n(&repudiator_state.daemon->heartbeat, (time_t) apr_time_sec(now), __ATOMIC_RELAXED);
 
-        apr_interval_time_t timeout = nextFlush - now;
-        if (timeout > apr_time_from_sec(1)) {
-            timeout = apr_time_from_sec(1);
+        apr_interval_time_t timeout = apr_time_from_sec(1);
+        if (peersEnabled() && nextFlush - now < timeout) {
+            timeout = nextFlush - now;
+        }
+        if (exportEnabled() && timeout > apr_time_from_msec(STATS_DRAIN_INTERVAL)) {
+            timeout = apr_time_from_msec(STATS_DRAIN_INTERVAL);
         }
         if (timeout < 0) {
             timeout = 0;
         }
 
+        // The peer socket and the connection to the stats server, as far as they exist
+        apr_pollfd_t pfds[2];
+        int numFds = 0;
+        int peerFd = -1;
+        int statsFd = -1;
+        if (repudiator_peer_socket != NULL) {
+            memset(&pfds[numFds], 0, sizeof(pfds[numFds]));
+            pfds[numFds].p = ctx->pool;
+            pfds[numFds].desc_type = APR_POLL_SOCKET;
+            pfds[numFds].desc.s = repudiator_peer_socket;
+            pfds[numFds].reqevents = APR_POLLIN;
+            peerFd = numFds++;
+        }
+        if (exportEnabled() && statsDaemonPollfd(&pfds[numFds])) {
+            statsFd = numFds++;
+        }
+
         apr_int32_t num = 0;
-        const apr_status_t rv = apr_poll(&pfd, 1, &num, timeout);
-        if (rv == APR_SUCCESS && num > 0) {
+        apr_status_t rv = APR_TIMEUP;
+        if (numFds > 0) {
+            rv = apr_poll(pfds, numFds, &num, timeout);
+        } else {
+            apr_sleep(timeout);
+        }
+        const int polled = rv == APR_SUCCESS && num > 0;
+
+        if (polled && peerFd >= 0 && (pfds[peerFd].rtnevents & APR_POLLIN)) {
             receivePackets(ctx, stateNow());
         }
 
-        if (apr_time_now() >= nextFlush) {
+        if (exportEnabled()) {
+            statsDaemonWork(polled && statsFd >= 0 ? pfds[statsFd].rtnevents : 0);
+        }
+
+        if (peersEnabled() && apr_time_now() >= nextFlush) {
             flushOutbox(ctx, stateNow());
             nextFlush = apr_time_now() + interval;
         }
@@ -730,8 +785,13 @@ static void daemonMain(apr_pool_t *pconf, server_rec *s) {
         _exit(1);
     }
 
-    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s, "repudiatord started (pid %d, %d peers)", (int) getpid(),
-                 repudiator_peer.numPeers);
+    if (exportEnabled()) {
+        statsDaemonInit(pool, s);
+    }
+
+    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s, "repudiatord started (pid %d, %d peers, stats server %s)",
+                 (int) getpid(), repudiator_peer.numPeers,
+                 exportEnabled() ? repudiator_stats.serverName : "none");
 
     daemonLoop(&ctx);
     _exit(0);
@@ -823,8 +883,7 @@ static apr_status_t startDaemon(void) {
     return APR_SUCCESS;
 }
 
-// Validates the peer configuration, binds the socket and starts the daemon. Called in post_config after the shared
-// state was created. Returns OK or an HTTP error that aborts the startup.
+// Validates the peer configuration and binds the peer socket. Returns OK or an HTTP error that aborts the startup.
 static int initPeers(apr_pool_t *pconf, server_rec *s) {
     if (!peersEnabled()) {
         return OK;
@@ -864,6 +923,21 @@ static int initPeers(apr_pool_t *pconf, server_rec *s) {
         return HTTP_INTERNAL_SERVER_ERROR;
     }
     repudiator_peer_socket = sock;
+
+    return OK;
+}
+
+// Sets up the peer exchange and starts the daemon, if peers or a stats server are configured. Called in post_config
+// after the shared state was created. Returns OK or an HTTP error that aborts the startup.
+static int initDaemon(apr_pool_t *pconf, server_rec *s) {
+    if (!daemonEnabled()) {
+        return OK;
+    }
+
+    const int rv = initPeers(pconf, s);
+    if (rv != OK) {
+        return rv;
+    }
 
     repudiator_daemon_pconf = pconf;
     repudiator_daemon_server = s;

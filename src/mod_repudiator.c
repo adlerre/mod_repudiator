@@ -345,6 +345,8 @@ typedef struct {
     struct daemon_hdr_s *daemon;
     shm_ring_t outbox;
     shm_table_t peers;
+    // Statistics export (stats_export.c); only set up if a stats server is configured
+    shm_ring_t events;
     // Limits per token (token.c); only set up if tokens are configured
     shm_table_t tokens;
 } repudiator_state_t;
@@ -575,9 +577,11 @@ static void resetPeerConfig(void);
 
 static int peersEnabled(void);
 
-static apr_size_t peerStateBytes(void);
+static int daemonEnabled(void);
 
-static void peerStateInit(char *base);
+static apr_size_t daemonStateBytes(void);
+
+static void daemonStateInit(char *base);
 
 static void markDirty(const ip_node_t *ip);
 
@@ -585,11 +589,25 @@ static int shareworthy(const repudiator_config_t *cfg, const req_node_t *req);
 
 static double peerReputation(const repudiator_config_t *cfg, const ip_node_t *ip, double own, int powPassed);
 
-static int initPeers(apr_pool_t *pconf, server_rec *s);
+static int initDaemon(apr_pool_t *pconf, server_rec *s);
 
 static void childInitPeers(void);
 
 static const char *peerStatsJson(apr_pool_t *p);
+
+// Statistics export (stats_export.c)
+static void resetStatsConfig(void);
+
+static int exportEnabled(void);
+
+static void statsDecide(request_rec *r, int state, unsigned int flags, const req_node_t *req, int located,
+                        uint32_t asn, const char *country);
+
+static int statsLogTransaction(request_rec *r);
+
+static void statsConnectionEvent(const conn_rec *c, int state, double abuse);
+
+static const char *statsExportJson(apr_pool_t *p);
 
 static const char *setPenalty(cmd_parms *cmd, const char *value, double *field, unsigned int flag);
 
@@ -1949,8 +1967,8 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
     }
 
     const apr_size_t backendBytes = APR_ALIGN(sizeof(backend_state_t), SHM_TABLE_ALIGN);
-    const apr_size_t peerBytes = peerStateBytes();
-    if (peersEnabled() && peerBytes == 0) {
+    const apr_size_t peerBytes = daemonStateBytes();
+    if (daemonEnabled() && peerBytes == 0) {
         ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s, "RepudiatorMaxEntries %lu is too large",
                      (unsigned long) repudiator_max_entries);
         return APR_ENOMEM;
@@ -1984,7 +2002,7 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
     repudiator_state.backend = (backend_state_t *) (base + reqBytes + nwBytes + asnBytes + connBytes);
     memset(repudiator_state.backend, 0, sizeof(backend_state_t));
     if (peerBytes > 0) {
-        peerStateInit(base + reqBytes + nwBytes + asnBytes + connBytes + backendBytes);
+        daemonStateInit(base + reqBytes + nwBytes + asnBytes + connBytes + backendBytes);
     }
     if (tokenBytes > 0) {
         tokenStateInit(base + reqBytes + nwBytes + asnBytes + connBytes + backendBytes + peerBytes);
@@ -1994,7 +2012,7 @@ static apr_status_t createState(apr_pool_t *pconf, server_rec *s) {
         || (rv = createStateMutex(&repudiator_state.networks, "networks", pconf, s)) != APR_SUCCESS
         || (rv = createStateMutex(&repudiator_state.asns, "asns", pconf, s)) != APR_SUCCESS
         || (rv = createStateMutex(&repudiator_state.conns, "conns", pconf, s)) != APR_SUCCESS
-        || (peerBytes > 0
+        || (peersEnabled()
             && (rv = createStateMutex(&repudiator_state.peers, "peers", pconf, s)) != APR_SUCCESS)
         || (tokenBytes > 0
             && (rv = createStateMutex(&repudiator_state.tokens, "tokens", pconf, s)) != APR_SUCCESS)) {
@@ -2085,6 +2103,7 @@ double calcReputation(const repudiator_config_t *cfg, const req_node_t *reqNode,
 }
 
 #include "token.c"
+#include "stats_export.c"
 
 static int accessChecker(request_rec *r) {
     repudiator_config_t *cfg = (repudiator_config_t *) ap_get_module_config(
@@ -2122,11 +2141,13 @@ static int accessChecker(request_rec *r) {
                 ap_log_rerror(APLOG_MARK, APLOG_INFO, 0, r, "%s - token %s %s limit exceeded, 429", getClientIp(r),
                               tok->id, which);
                 apr_table_setn(r->err_headers_out, "Retry-After", apr_psprintf(r->pool, "%ld", retryAfter));
+                statsDecide(r, STATS_STATE_LIMIT, STATS_FLAG_TOKEN, NULL, 0, 0, NULL);
                 return HTTP_TOO_MANY_REQUESTS;
             }
         }
         const double damp = tok != NULL ? tok->damp : 1.0;
         const double statusDamp = tok != NULL ? cfg->tokenStatusDamp : 1.0;
+        unsigned int statsFlags = tok != NULL ? STATS_FLAG_TOKEN : 0;
 
         const uint32_t asn = lookupIPInfo(cfg->mmdbASN, &addr);
         const char *countryCode = lookupCountryInfo(r->pool, cfg->mmdbCountry, &addr);
@@ -2161,6 +2182,7 @@ static int accessChecker(request_rec *r) {
             ap_log_rerror(APLOG_MARK, APLOG_INFO, 0, r, "%s - token %s in the POW range (%4.2f), 429",
                           getClientIp(r), tok->id, req->reputation);
             apr_table_setn(r->err_headers_out, "Retry-After", apr_psprintf(r->pool, "%ld", cfg->scanTime));
+            statsDecide(r, STATS_STATE_LIMIT, STATS_FLAG_TOKEN, req, 1, asn, countryCode);
             return HTTP_TOO_MANY_REQUESTS;
         }
 
@@ -2172,6 +2194,7 @@ static int accessChecker(request_rec *r) {
                 apr_table_set(r->headers_out, "Location",
                               apr_psprintf(r->pool, "%s?%s=%s", cfg->powURI, POW_REDIRECT_URI,
                                            apr_pescape_urlencoded(r->pool, r->unparsed_uri)));
+                statsDecide(r, STATS_STATE_POW, 0, req, 1, asn, countryCode);
                 return r->method_number == M_POST || r->method_number == M_PUT
                            ? HTTP_SEE_OTHER
                            : HTTP_MOVED_TEMPORARILY;
@@ -2195,7 +2218,15 @@ static int accessChecker(request_rec *r) {
             storeRequestReputation(&addr, req->reputation, req->ownReputation, 1);
 
             repState = reputationState(cfg, req->reputation);
+            statsFlags |= STATS_FLAG_POW_PASSED;
         }
+
+        const int statsState = repState == REP_WARN
+                                   ? STATS_STATE_WARN
+                                   : repState == REP_BLOCK
+                                         ? STATS_STATE_BLOCK
+                                         : STATS_STATE_OK;
+        statsDecide(r, statsState, statsFlags, req, 1, asn, countryCode);
 
         // Queue the client for the peers if its own reputation is worth sharing, or to clear it at the peers
         if (req->peerShared || shareworthy(cfg, req)) {
@@ -2793,6 +2824,7 @@ static int powChallenge(request_rec *r) {
             writeTemplate(r, cfg->powTemplate, ap_pbase64encode(r->pool, json));
 
             incNumPOWRequests();
+            statsDecide(r, STATS_STATE_POW, 0, NULL, 0, 0, NULL);
 
             return DONE;
         }
@@ -2807,6 +2839,7 @@ static int powChallenge(request_rec *r) {
             if (et != NULL && ps != NULL && ci != NULL) {
                 if (powValidateClientInfo(ci) != OK) {
                     incNumPOWCIFailed();
+                    statsDecide(r, STATS_STATE_POW, STATS_FLAG_POW_FAILED, NULL, 0, 0, NULL);
                     return (DECLINED);
                 }
 
@@ -2882,6 +2915,7 @@ static int powChallenge(request_rec *r) {
                         // apr_table_set() copies the value; the header must not reference a stack buffer
                         apr_table_set(r->headers_out, "Location", location);
                         ret = HTTP_MOVED_TEMPORARILY;
+                        statsDecide(r, STATS_STATE_POW, solved ? STATS_FLAG_POW_SOLVED : 0, NULL, 0, 0, NULL);
                     }
                 }
                 freeJsonValue(tjson);
@@ -3102,12 +3136,14 @@ static int counterStats(request_rec *r) {
 
     char *version = strReplace(STR(REP_VERSION), "\"", "");
     const char *peers = peerStatsJson(r->pool);
+    const char *export = statsExportJson(r->pool);
 
     ap_rprintf(r,
-               "{\"version\": \"%s\", \"requests\": %lu, \"blocked\": %lu, \"warned\": %lu, \"powRequests\": %lu, \"powCIFailed\": %lu, \"powCompleted\": %lu, \"updated\": %lu%s%s}\n",
+               "{\"version\": \"%s\", \"requests\": %lu, \"blocked\": %lu, \"warned\": %lu, \"powRequests\": %lu, \"powCIFailed\": %lu, \"powCompleted\": %lu, \"updated\": %lu%s%s%s%s}\n",
                version != NULL ? version : "", counters->requests, counters->blocked, counters->warned,
                counters->powRequests, counters->powCIFailed, counters->powCompleted, (unsigned long) counters->updated,
-               peers != NULL ? ", \"peers\": " : "", peers != NULL ? peers : ""
+               peers != NULL ? ", \"peers\": " : "", peers != NULL ? peers : "",
+               export != NULL ? ", \"export\": " : "", export != NULL ? export : ""
     );
 
     free(version);
@@ -3124,6 +3160,7 @@ static int preConfigHook(apr_pool_t *mp, apr_pool_t *mp_log, apr_pool_t *mp_temp
     repudiator_outage_ratio = 0.0;
     repudiator_outage_min_responses = DEFAULT_OUTAGE_MIN_RESPONSES;
     resetPeerConfig();
+    resetStatsConfig();
     resetTokenConfig();
 
     // Must be registered in pre_config, so the "Mutex" directive accepts the type
@@ -3251,8 +3288,8 @@ static int postConfigHook(apr_pool_t *pconf, apr_pool_t *plog, apr_pool_t *ptemp
         return HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    // Peer exchange: binds the socket and starts repudiatord, if peers are configured
-    return initPeers(pconf, s);
+    // Peer exchange and statistics export: binds the peer socket and starts repudiatord, if either is configured
+    return initDaemon(pconf, s);
 }
 
 static void headersInsertOutputFilter(request_rec *r) {
@@ -4333,6 +4370,18 @@ static const command_rec configCmds[] = {
     AP_INIT_TAKE1("RepudiatorPeerMaxPackets", setPeerMaxPackets, NULL, RSRC_CONF,
                   "Maximum packets per send to each peer (default 64)"),
 
+    AP_INIT_TAKE1("RepudiatorStatsServer", setStatsServer, NULL, RSRC_CONF,
+                  "host:port of the statistics server the events are sent to (JSON lines over TCP)"),
+
+    AP_INIT_TAKE1("RepudiatorStatsSample", setStatsSample, NULL, RSRC_CONF,
+                  "Share of the OK requests that are exported, 0 to 1 (default 1)"),
+
+    AP_INIT_TAKE1("RepudiatorStatsSamplePOW", setStatsSamplePOW, NULL, RSRC_CONF,
+                  "Share of the POW requests that are exported, 0 to 1 (default 1)"),
+
+    AP_INIT_TAKE1("RepudiatorStatsBuffer", setStatsBuffer, NULL, RSRC_CONF,
+                  "Events the shared memory holds until the daemon sends them (default 16384)"),
+
     {NULL, {NULL}, NULL, 0, RAW_ARGS, NULL}
 };
 
@@ -4399,6 +4448,7 @@ static int preConnectionHook(conn_rec *c, void *csd) {
 
     if (cfg->earlyReject > 0 && isRejectedEarly(cfg, &addr, now)) {
         ap_log_cerror(APLOG_MARK, APLOG_INFO, 0, c, "%s - connection rejected (BLOCK)", c->client_ip);
+        statsConnectionEvent(c, STATS_STATE_REJECT, 0.0);
         return rejectConnection(c, csd);
     }
 
@@ -4423,6 +4473,7 @@ static int preConnectionHook(conn_rec *c, void *csd) {
                 addAbuseReputation(&addr, cfg->connLimitReputation, now, cfg->scanTime);
                 markDirty(&addr);
             }
+            statsConnectionEvent(c, STATS_STATE_CONNLIMIT, cfg->connLimitReputation);
             return rejectConnection(c, csd);
         }
     }
@@ -4469,6 +4520,7 @@ static apr_status_t connInputFilter(ap_filter_t *f, apr_bucket_brigade *bb, cons
         markDirty(&ctx->addr);
         ap_log_cerror(APLOG_MARK, APLOG_NOTICE, 0, f->c, "%s - slow request %s (%4.2f)", f->c->client_ip,
                       ctx->phase == CONN_PHASE_HEADER ? "header" : "body", ctx->cfg->slowReputation);
+        statsConnectionEvent(f->c, STATS_STATE_SLOW, ctx->cfg->slowReputation);
     }
 
     return rv;
@@ -4546,6 +4598,7 @@ static void registerHooks(apr_pool_t *p) {
 
     ap_hook_fixups(backendTimingFixup, NULL, NULL, APR_HOOK_REALLY_LAST);
     ap_hook_log_transaction(logTransactionHook, NULL, NULL, APR_HOOK_MIDDLE);
+    ap_hook_log_transaction(statsLogTransaction, NULL, NULL, APR_HOOK_LAST);
 }
 
 AP_DECLARE_MODULE(repudiator) = {

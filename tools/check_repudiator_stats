@@ -126,6 +126,35 @@ if [[ -n "$HOSTNAME" ]]; then
       perfData="$perfData PeerDaemonAlive=$([[ "$daemonAlive" == "true" ]] && echo 1 || echo 0);;;0;1 PeerPacketsSent=${packetsSent}c PeerPacketsReceived=${packetsReceived}c PeerPacketsRejected=${packetsRejected}c PeerSendErrors=${sendErrors}c PeerEntriesSent=${entriesSent}c PeerEntriesReceived=${entriesReceived}c PeerOutboxDropped=${outboxDropped}c"
     fi
 
+    # Statistics export, only present if RepudiatorStatsServer is configured. The event counters add up since the start
+    # of httpd, like those of the peers.
+    exportAlive=$(echo "$stats" | jq -r '.export.daemonAlive | select(. != null)')
+    if [[ -n "$exportAlive" ]]; then
+      exportConnected=$(echo "$stats" | jq -r '.export.connected')
+      eventsSent=$(echo "$stats" | jq '.export.eventsSent')
+      eventsDropped=$(echo "$stats" | jq '.export.eventsDropped')
+      eventsDiscarded=$(echo "$stats" | jq '.export.eventsDiscarded')
+      connectErrors=$(echo "$stats" | jq '.export.connectErrors')
+      exportSendErrors=$(echo "$stats" | jq '.export.sendErrors')
+
+      exportState="ok"
+      if [[ "$exportAlive" != "true" ]]; then
+        exportState="daemon not running"
+        state="CRITICAL"
+        exitCode=2
+      elif [[ "$exportConnected" != "true" ]]; then
+        # The events wait in the buffer until the server is back; it overflows after a while
+        exportState="not connected"
+        if [ $exitCode -lt 1 ]; then
+          state="WARNING"
+          exitCode=1
+        fi
+      fi
+
+      output="$output Export:$exportState ExportEventsSent:$eventsSent ExportEventsDropped:$eventsDropped ExportEventsDiscarded:$eventsDiscarded"
+      perfData="$perfData ExportConnected=$([[ "$exportConnected" == "true" ]] && echo 1 || echo 0);;;0;1 ExportEventsSent=${eventsSent}c ExportEventsDropped=${eventsDropped}c ExportEventsDiscarded=${eventsDiscarded}c ExportConnectErrors=${connectErrors}c ExportSendErrors=${exportSendErrors}c"
+    fi
+
     [ -n "$version" ] && status="$state ($version)" || status="$state"
 
     echo "$status - $output | $perfData"

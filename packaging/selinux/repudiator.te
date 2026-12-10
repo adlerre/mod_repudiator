@@ -6,15 +6,20 @@
 #
 # Sending to the peers needs no rule: UDP has no name_connect check.
 #
+# The statistics export (RepudiatorStatsServer) connects to a TCP port. httpd_t may connect only to a few port types
+# unless the boolean httpd_can_network_connect is on; instead of that boolean, this module adds the port type
+# repudiator_stats_port_t and allows httpd_t to connect to it.
+#
 # Build and install (needs selinux-policy-devel):
 #
 #   make -f /usr/share/selinux/devel/Makefile repudiator.pp
 #   semodule -i repudiator.pp
 #   semanage port -a -t repudiator_port_t -p udp <port of RepudiatorPeerListen>
+#   semanage port -a -t repudiator_stats_port_t -p tcp <port of RepudiatorStatsServer>
 #
 # A port that is already labeled (semanage port -l) must be changed with -m instead of -a.
 
-policy_module(repudiator, 1.0.0)
+policy_module(repudiator, 1.1.0)
 
 require {
     type httpd_t;
@@ -25,3 +30,8 @@ corenet_port(repudiator_port_t)
 
 allow httpd_t repudiator_port_t:udp_socket name_bind;
 corenet_udp_bind_generic_node(httpd_t)
+
+type repudiator_stats_port_t;
+corenet_port(repudiator_stats_port_t)
+
+allow httpd_t repudiator_stats_port_t:tcp_socket name_connect;
