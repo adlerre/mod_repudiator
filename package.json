@@ -5,8 +5,8 @@
   "scripts": {
     "build": "webpack --config ./templates/webpack-config.js --mode production",
     "watch": "webpack --config ./templates/webpack-config.js --mode development --watch",
-    "pow_template": "node ./hexembed.js ./dist/pow.html pow_template.c",
-    "state_template": "node ./hexembed.js ./dist/state.html state_template.c"
+    "pow_template": "node ./templates/hexembed.js ./dist/pow.html src/pow_template.c",
+    "state_template": "node ./templates/hexembed.js ./dist/state.html src/state_template.c"
   },
   "private": true,
   "browser": [

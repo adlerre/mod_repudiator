@@ -21,7 +21,7 @@ set_property(TARGET libpcre2 PROPERTY IMPORTED_LOCATION ${libpcre2_path})
 message(">>>>>> libmaxminddb_path = ${libmaxminddb_path}")
 set_property(TARGET libmaxminddb PROPERTY IMPORTED_LOCATION ${libmaxminddb_path})
 
-add_library(mod_repudiator SHARED mod_repudiator.c)
+add_library(mod_repudiator SHARED src/mod_repudiator.c)
 
 target_link_libraries(mod_repudiator
         PRIVATE libpcre2
