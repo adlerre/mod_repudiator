@@ -82,6 +82,16 @@ static const char *const stats_state_names[] = {"OK", "WARN", "BLOCK", "POW", "4
 #define STATS_FLAG_POW_SOLVED       0x04 // the challenge was solved with this request
 #define STATS_FLAG_POW_FAILED       0x08 // a solution was sent, but the client information was rejected
 
+// How the client IP is exported
+enum {
+    STATS_ANONYMIZE_OFF = 0,
+    STATS_ANONYMIZE_TRUNCATE, // IPv4 to /24, IPv6 to /48
+    STATS_ANONYMIZE_HMAC,     // HMAC-SHA256 of the address, the first 16 bytes as hex
+};
+
+#define STATS_MIN_SECRET            32
+#define STATS_HMAC_BYTES            16
+
 // --------------------------------------------------------------------------------------------------------------------
 // Configuration (global only, reset in pre_config)
 // --------------------------------------------------------------------------------------------------------------------
@@ -92,6 +102,9 @@ typedef struct {
     double sample;    // share of OK requests that are exported
     double samplePOW; // share of POW requests that are exported
     long buffer;      // events in the ring
+    int query;        // export the query string of the URI
+    int anonymize;    // STATS_ANONYMIZE_*
+    const char *anonymizeSecret;
 } stats_config_t;
 
 static stats_config_t repudiator_stats;
@@ -371,8 +384,8 @@ static int statsLogTransaction(request_rec *r) {
         statsBackend(r, ev.backend, sizeof(ev.backend));
     }
     statsCopy(ev.method, sizeof(ev.method), r->method, '\0');
-    // The path as the client sent it, without the query string
-    statsCopy(ev.uri, sizeof(ev.uri), r->unparsed_uri, '?');
+    // The path as the client sent it, the query string only with RepudiatorStatsQuery On
+    statsCopy(ev.uri, sizeof(ev.uri), r->unparsed_uri, repudiator_stats.query ? '\0' : '?');
     statsCopy(ev.ua, sizeof(ev.ua), apr_table_get(r->headers_in, "User-Agent"), '\0');
 
     statsPush(&ev);
@@ -511,8 +524,56 @@ static void statsPutField(stats_writer_t *w, const char *name, const char *value
 }
 
 // Formats ev as one JSON line into buf; returns its length, 0 if it doesn't fit
+// Writes the client IP as configured by RepudiatorStatsAnonymize. An address that can't be parsed is left empty when
+// anonymizing, so it is exported as null.
+static void statsAnonymizeIp(const char *ip, char *out, const size_t size) {
+    if (repudiator_stats.anonymize == STATS_ANONYMIZE_OFF) {
+        statsCopy(out, size, ip, '\0');
+        return;
+    }
+
+    out[0] = '\0';
+    unsigned char addr[16];
+    int family;
+    size_t len;
+    if (inet_pton(AF_INET, ip, addr) == 1) {
+        family = AF_INET;
+        len = 4;
+    } else if (inet_pton(AF_INET6, ip, addr) == 1) {
+        static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (memcmp(addr, mapped, sizeof(mapped)) == 0) {
+            // IPv4-mapped: treated like the IPv4 address
+            memmove(addr, addr + 12, 4);
+            family = AF_INET;
+            len = 4;
+        } else {
+            family = AF_INET6;
+            len = 16;
+        }
+    } else {
+        return;
+    }
+
+    if (repudiator_stats.anonymize == STATS_ANONYMIZE_TRUNCATE) {
+        memset(addr + (family == AF_INET ? 3 : 6), 0, family == AF_INET ? 1 : 10);
+        if (inet_ntop(family, addr, out, (socklen_t) size) == NULL) {
+            out[0] = '\0';
+        }
+        return;
+    }
+
+    unsigned char mac[32];
+    hmacSha256((const unsigned char *) repudiator_stats.anonymizeSecret, strlen(repudiator_stats.anonymizeSecret),
+               addr, len, mac);
+    if (size > STATS_HMAC_BYTES * 2) {
+        hexEncode(mac, STATS_HMAC_BYTES, out);
+    }
+}
+
 static size_t statsFormat(const stats_event_t *ev, const char *node, char *buf, const size_t size) {
     stats_writer_t w = {buf, size, 0};
+    char ip[INET6_ADDRSTRLEN > STATS_HMAC_BYTES * 2 + 1 ? INET6_ADDRSTRLEN : STATS_HMAC_BYTES * 2 + 1];
+    statsAnonymizeIp(ev->ip, ip, sizeof(ip));
 
     apr_time_exp_t tm;
     apr_time_exp_gmt(&tm, ev->time);
@@ -523,7 +584,7 @@ static size_t statsFormat(const stats_event_t *ev, const char *node, char *buf, 
     statsPutField(&w, "state", ev->state < sizeof(stats_state_names) / sizeof(stats_state_names[0])
                                    ? stats_state_names[ev->state]
                                    : "");
-    statsPutField(&w, "ip", ev->ip);
+    statsPutField(&w, "ip", ip);
     statsPrintf(&w, ", \"asn\": %u", (unsigned int) ev->asn);
     statsPutField(&w, "country", ev->country);
     statsPutField(&w, "vhost", ev->vhost);
@@ -887,4 +948,57 @@ static const char *setStatsSamplePOW(cmd_parms *cmd, __attribute__((unused)) voi
 
 static const char *setStatsBuffer(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     return parsePeerLong(cmd, value, STATS_MIN_BUFFER, STATS_MAX_BUFFER, &repudiator_stats.buffer);
+}
+
+static const char *setStatsQuery(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const int flag) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err == NULL) {
+        repudiator_stats.query = flag;
+    }
+    return err;
+}
+
+static const char *setStatsAnonymize(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+
+    if (strcasecmp(value, "off") == 0) {
+        repudiator_stats.anonymize = STATS_ANONYMIZE_OFF;
+    } else if (strcasecmp(value, "truncate") == 0) {
+        repudiator_stats.anonymize = STATS_ANONYMIZE_TRUNCATE;
+    } else if (strcasecmp(value, "hmac") == 0) {
+        repudiator_stats.anonymize = STATS_ANONYMIZE_HMAC;
+    } else {
+        return apr_psprintf(cmd->pool, "%s: invalid value '%s', expected Off, truncate or hmac", cmd->cmd->name,
+                            value);
+    }
+
+    return NULL;
+}
+
+static const char *setStatsAnonymizeSecret(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err == NULL) {
+        repudiator_stats.anonymizeSecret = value;
+    }
+    return err;
+}
+
+// Checks the export configuration in post_config. Returns OK or an HTTP error that aborts the startup.
+static int checkStatsConfig(server_rec *s) {
+    if (!exportEnabled()) {
+        return OK;
+    }
+
+    if (repudiator_stats.anonymize == STATS_ANONYMIZE_HMAC
+        && (repudiator_stats.anonymizeSecret == NULL || strlen(repudiator_stats.anonymizeSecret) < STATS_MIN_SECRET)) {
+        ap_log_error(APLOG_MARK, APLOG_EMERG, 0, s,
+                     "RepudiatorStatsAnonymize hmac needs RepudiatorStatsAnonymizeSecret with at least %d characters",
+                     STATS_MIN_SECRET);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    return OK;
 }

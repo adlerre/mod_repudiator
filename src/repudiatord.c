@@ -934,7 +934,10 @@ static int initDaemon(apr_pool_t *pconf, server_rec *s) {
         return OK;
     }
 
-    const int rv = initPeers(pconf, s);
+    int rv = checkStatsConfig(s);
+    if (rv == OK) {
+        rv = initPeers(pconf, s);
+    }
     if (rv != OK) {
         return rv;
     }
