@@ -1,3 +1,15 @@
+# [1.27.0](https://github.com/adlerre/mod_repudiator/compare/v1.26.1...v1.27.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* count requests per scan window instead of until a pause ([055ea67](https://github.com/adlerre/mod_repudiator/commit/055ea675209e32c5d22acb6fe5c74e37dde4e1ca))
+
+
+### Features
+
+* check the peer exchange in check_repudiator_stats ([7ae9569](https://github.com/adlerre/mod_repudiator/commit/7ae956915179fea6d72c76dcc3f76bc298311041))
+
 ## [1.26.1](https://github.com/adlerre/mod_repudiator/compare/v1.26.0...v1.26.1) (2026-12-09)
 
 
