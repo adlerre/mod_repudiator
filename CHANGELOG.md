@@ -1,3 +1,10 @@
+## [1.27.1](https://github.com/adlerre/mod_repudiator/compare/v1.27.0...v1.27.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* send the state page with the WARN or BLOCK status ([ddcc917](https://github.com/adlerre/mod_repudiator/commit/ddcc9175abcd20cf27743f3105b968ca122590d0))
+
 # [1.27.0](https://github.com/adlerre/mod_repudiator/compare/v1.26.1...v1.27.0) (2026-12-10)
 
 
