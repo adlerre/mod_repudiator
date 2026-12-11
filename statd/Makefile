@@ -1,4 +1,5 @@
-# Builds repudiator-statd. Needs the development files of APR and SQLite (apr-devel, sqlite-devel).
+# Builds repudiator-statd. Needs the development files of APR, SQLite and libmicrohttpd (apr-devel,
+# sqlite-devel, libmicrohttpd-devel).
 #
 #   make                    build
 #   make VERSION=1.28.0     build with a version string
@@ -7,10 +8,10 @@ VERSION ?= dev
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -Wall -Wextra -Wno-unused-function
-CPPFLAGS += $(shell $(PKG_CONFIG) --cflags apr-1 sqlite3) -DSTATD_VERSION='"$(VERSION)"'
-LDLIBS += $(shell $(PKG_CONFIG) --libs apr-1 sqlite3)
+CPPFLAGS += $(shell $(PKG_CONFIG) --cflags apr-1 sqlite3 libmicrohttpd) -DSTATD_VERSION='"$(VERSION)"'
+LDLIBS += $(shell $(PKG_CONFIG) --libs apr-1 sqlite3 libmicrohttpd)
 
-SOURCES = repudiator-statd.c config.c store.c topk.c aggregate.c receive.c \
+SOURCES = repudiator-statd.c config.c store.c topk.c aggregate.c receive.c api.c \
           ../src/sha256.c ../src/hmac.c ../src/stats_batch.c ../src/json.c
 
 repudiator-statd: $(SOURCES)

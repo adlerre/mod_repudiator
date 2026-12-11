@@ -1778,13 +1778,14 @@ RepudiatorStatsSecret ${REPUDIATOR_STATS_SECRET}
 `repudiator-statd` receives the events of all nodes and stores them in SQLite.
 It is a standalone service and can run on any host the nodes can reach.
 
-> **Status:** receiving, raw events and aggregates. The API and the dashboard
-> are in progress.
+> **Status:** receiving, raw events, aggregates and the HTTP API. The
+> dashboard is in progress.
 
 ### Building
 
-Needs the development files of APR and SQLite 3.25 or later (`apr-devel`,
-`sqlite-devel`; Rocky Linux 8 has 3.26):
+Needs the development files of APR, SQLite 3.25 or later and libmicrohttpd
+(`apr-devel`, `sqlite-devel`, `libmicrohttpd-devel`; on Rocky Linux in the CRB
+repository; Rocky Linux 8 has SQLite 3.26):
 
 ```sh
 make -C statd
@@ -1804,6 +1805,7 @@ One directive per line, `#` starts a comment (see
 | Directive             | Default                              | Description                                                         |
 |-----------------------|--------------------------------------|---------------------------------------------------------------------|
 | `Listen host:port`    | `0.0.0.0:9600`                       | Address the nodes connect to                                        |
+| `ApiListen host:port` | `127.0.0.1:9601`                     | Address of the HTTP API (see [API](#api))                           |
 | `Database path`       | `/var/lib/repudiator-statd/stats.db` | SQLite database, created if missing (WAL mode)                      |
 | `Node name secret`    | –                                    | A node that may send: its host name and `RepudiatorStatsSecret`     |
 | `RawRetention days`   | `7`                                  | Days the raw events are kept                                        |
@@ -1890,6 +1892,44 @@ sqlite3 /var/lib/repudiator-statd/stats.db \
 sqlite3 /var/lib/repudiator-statd/stats.db \
   "SELECT key, round(sum(count)), round(sum(acted)) FROM top_minute WHERE dim = 'ip'
    AND time >= strftime('%s', 'now') - 3600 GROUP BY key ORDER BY 2 DESC LIMIT 20"
+```
+
+### API
+
+The API answers `GET` requests on `ApiListen` with JSON (`/metrics` with the
+Prometheus text format). It has no login of its own: keep it on localhost and
+let a web server in front of it handle TLS and authentication, e.g.:
+
+```apache
+<Location /stats/api/>
+    ProxyPass http://127.0.0.1:9601/api/
+    AuthType Basic
+    AuthName "Statistics"
+    AuthUserFile /etc/httpd/stats.htpasswd
+    Require valid-user
+</Location>
+```
+
+It runs in a thread of its own with a read-only connection to the database:
+queries don't hold up the receiving. Times are seconds since 1970 (UTC). `from`
+and `to` default to the last hour; ranges longer than 6 hours are answered from
+the hours unless `step` is given. The counters are current within a second;
+the top lists of a minute appear 5 seconds after it ended.
+
+| Endpoint | Parameters | Answer |
+|----------|------------|--------|
+| `/api/nodes` | – | The configured nodes: `address`, `lastSeen`, `epoch`, `seq`, `batches`, `events`, `rejected`, `connected` (a batch within the last 90 seconds) |
+| `/api/timeseries` | `from`, `to`, `step` (`minute`, `hour`), `by` (`state` (default), `node`, `vhost`, `backend`, `token`, `kind`, `status`, `none`), filters `node`, `vhost`, `backend`, `token`, `kind`, `state`, `status` | `series`: per key the `points` `[time, count, events, bytes, duration]` (count, bytes and duration scaled up for sampled requests) |
+| `/api/top` | `dim` (`ip`, `asn`, `country`, `path`, `ua`), `from`, `to`, `step`, `limit` (default 20, at most 1000) | `entries` with `key`, `count`, `acted`, `error`, largest first |
+| `/api/events` | `from`, `to`, `limit` (default 100, at most 1000), filters `ip`, `node`, `kind`, `state`, `vhost`, `status` | Raw events, newest first, with the fields of the [events](#events) (`flags` comma separated) |
+| `/metrics` | – | Per node `repudiator_statd_node_connected`, `_last_seen_seconds`, `_batches_total`, `_events_total`, `_rejected_total`; `repudiator_statd_events_last_minute{kind, state}` |
+
+Invalid parameters give `400` with `{"error": "..."}`.
+
+```sh
+curl -s 'http://127.0.0.1:9601/api/top?dim=ip&limit=10' | jq
+curl -s "http://127.0.0.1:9601/api/timeseries?from=$(($(date +%s) - 86400))&by=node" | jq
+curl -s 'http://127.0.0.1:9601/api/events?state=BLOCK&limit=20' | jq
 ```
 
 ## Logging
