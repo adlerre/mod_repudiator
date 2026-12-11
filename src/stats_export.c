@@ -46,6 +46,8 @@ static const char *parsePeerLong(cmd_parms *cmd, const char *value, long min, lo
 #define STATS_BACKOFF_MAX           60
 #define STATS_CONNECT_TIMEOUT       5                 // seconds
 #define STATS_STUCK_TIMEOUT         2                 // seconds before an unpublished slot is skipped
+#define STATS_STABLE_AFTER          30                // seconds a connection must last to reset the backoff
+#define STATS_HEARTBEAT             30                // seconds without a batch before an empty one is sent
 
 #define STATS_IP_SIZE               48
 #define STATS_LOCAL_SIZE            56
@@ -105,6 +107,7 @@ typedef struct {
     int query;        // export the query string of the URI
     int anonymize;    // STATS_ANONYMIZE_*
     const char *anonymizeSecret;
+    const char *secret; // key of the node at repudiator-statd: signed batches instead of plain JSON lines
 } stats_config_t;
 
 static stats_config_t repudiator_stats;
@@ -645,6 +648,9 @@ typedef struct {
     int connecting;
     int connected;
     apr_time_t connectStarted;
+    apr_time_t connectedSince;
+    int stable; // the connection lasted STATS_STABLE_AFTER: the server accepts it
+    apr_time_t lastBatch; // signed batches: when the last one was sealed (0: send a heartbeat now)
     apr_time_t nextConnect;
     apr_interval_time_t backoff;
     int failureLogged;
@@ -652,6 +658,11 @@ typedef struct {
     char *buf;
     size_t off;
     size_t len;
+    // Signed batches: buf[batchStart, ...) is the first batch not sent completely
+    size_t batchStart;
+    size_t nodeLen;
+    uint64_t epoch;
+    uint64_t seq;
     // Ring slot claimed but not published
     uint64_t stuckPos;
     time_t stuckSince;
@@ -667,9 +678,11 @@ static void statsDaemonInit(apr_pool_t *pool, server_rec *s) {
     repudiator_statsd.backoff = apr_time_from_sec(STATS_BACKOFF_MIN);
 
     char hostname[APRMAXHOSTLEN + 1];
-    repudiator_statsd.node = apr_gethostname(hostname, sizeof(hostname), pool) == APR_SUCCESS
-                                 ? apr_pstrdup(pool, hostname)
-                                 : "";
+    repudiator_statsd.node = apr_gethostname(hostname, sizeof(hostname), pool) == APR_SUCCESS && hostname[0] != '\0'
+                                 ? apr_pstrndup(pool, hostname, STATS_BATCH_MAX_NODE)
+                                 : "unknown";
+    repudiator_statsd.nodeLen = strlen(repudiator_statsd.node);
+    repudiator_statsd.epoch = (uint64_t) apr_time_now();
 }
 
 // Events that are discarded first when the send buffer fills up
@@ -678,17 +691,12 @@ static int statsDiscardable(const stats_event_t *ev) {
            && (ev->state == STATS_STATE_OK || ev->state == STATS_STATE_POW);
 }
 
-// Moves the events of the ring into the send buffer
-static void statsDrain(stats_daemon_t *d, const time_t now) {
-    if (d->off > 0) {
-        memmove(d->buf, d->buf + d->off, d->len - d->off);
-        d->len -= d->off;
-        d->off = 0;
-    }
-
+// Formats events of the ring into buf[len, limit). Returns the last result of shmRingPop: 1 if it stopped because the
+// space ran out, 0 if the ring is empty, -1 if the next slot is not published yet.
+static int statsFill(stats_daemon_t *d, const size_t limit, uint32_t *count) {
     stats_event_t ev;
-    int rc = 0;
-    while (STATS_SEND_BUFFER - d->len >= STATS_LINE_MAX) {
+    int rc = 1;
+    while (limit - d->len >= STATS_LINE_MAX) {
         if ((rc = shmRingPop(&repudiator_state.events, &ev)) != 1) {
             break;
         }
@@ -696,13 +704,84 @@ static void statsDrain(stats_daemon_t *d, const time_t now) {
             repudiator_stats_hdr->eventsDiscarded++;
             continue;
         }
-        const size_t n = statsFormat(&ev, d->node, d->buf + d->len, STATS_SEND_BUFFER - d->len);
+        const size_t n = statsFormat(&ev, d->node, d->buf + d->len, limit - d->len);
         if (n == 0) {
             repudiator_stats_hdr->eventsDiscarded++;
             continue;
         }
         d->len += n;
+        ++*count;
     }
+    return rc;
+}
+
+// Writes header and node of the batch at buf[start] whose payload ends at len, and signs it
+static void statsSealBatch(stats_daemon_t *d, const size_t start, const uint32_t count) {
+    const size_t payload = start + STATS_BATCH_HEADER + d->nodeLen;
+    const stats_batch_t b = {d->epoch, ++d->seq, count, (uint32_t) (d->len - payload), (uint16_t) d->nodeLen};
+    unsigned char *p = (unsigned char *) d->buf + start;
+    batchWriteHeader(p, &b);
+    memcpy(p + STATS_BATCH_HEADER, d->node, d->nodeLen);
+    batchSign(p, &b, repudiator_stats.secret);
+    d->len += STATS_BATCH_MAC;
+    d->lastBatch = apr_time_now();
+}
+
+// An empty batch right after connecting and after STATS_HEARTBEAT without one: it authenticates the connection at once
+// and shows the server that the node is alive
+static void statsHeartbeat(stats_daemon_t *d, const apr_time_t now) {
+    if (repudiator_stats.secret == NULL || !d->connected
+        || (d->lastBatch != 0 && now - d->lastBatch < apr_time_from_sec(STATS_HEARTBEAT))
+        || STATS_SEND_BUFFER - d->len < STATS_BATCH_HEADER + d->nodeLen + STATS_BATCH_MAC) {
+        return;
+    }
+    const size_t start = d->len;
+    d->len += STATS_BATCH_HEADER + d->nodeLen;
+    statsSealBatch(d, start, 0);
+}
+
+// Fills batches with the events of the ring and signs them
+static int statsFillBatches(stats_daemon_t *d) {
+    const size_t overhead = STATS_BATCH_HEADER + d->nodeLen + STATS_BATCH_MAC;
+    int rc = 1;
+    while (STATS_SEND_BUFFER - d->len >= overhead + STATS_LINE_MAX) {
+        const size_t start = d->len;
+        const size_t payload = start + STATS_BATCH_HEADER + d->nodeLen;
+        size_t limit = STATS_SEND_BUFFER - STATS_BATCH_MAC;
+        if (limit - payload > STATS_BATCH_MAX_PAYLOAD) {
+            limit = payload + STATS_BATCH_MAX_PAYLOAD;
+        }
+
+        d->len = payload;
+        uint32_t count = 0;
+        rc = statsFill(d, limit, &count);
+        if (count == 0) {
+            d->len = start;
+            break;
+        }
+
+        statsSealBatch(d, start, count);
+
+        if (rc != 1) {
+            break;
+        }
+    }
+    return rc;
+}
+
+// Moves the events of the ring into the send buffer
+static void statsDrain(stats_daemon_t *d, const time_t now) {
+    // Keep the batch that is being sent: its header is needed to skip it on a lost connection
+    const size_t keep = repudiator_stats.secret != NULL ? d->batchStart : d->off;
+    if (keep > 0) {
+        memmove(d->buf, d->buf + keep, d->len - keep);
+        d->len -= keep;
+        d->off -= keep;
+        d->batchStart = 0;
+    }
+
+    uint32_t count = 0;
+    const int rc = repudiator_stats.secret != NULL ? statsFillBatches(d) : statsFill(d, STATS_SEND_BUFFER, &count);
 
     // A producer that claimed a slot and never published it (it died) blocks the ring: skip the slot after a while
     if (rc == -1) {
@@ -736,6 +815,7 @@ static void statsDisconnect(stats_daemon_t *d, const apr_time_t now) {
     }
     d->connecting = 0;
     d->connected = 0;
+    d->stable = 0;
     repudiator_stats_hdr->connected = 0;
 
     d->nextConnect = now + d->backoff;
@@ -743,20 +823,39 @@ static void statsDisconnect(stats_daemon_t *d, const apr_time_t now) {
                      ? apr_time_from_sec(STATS_BACKOFF_MAX)
                      : d->backoff * 2;
 
-    // A line cut by the lost connection is not sent again: the server would get a broken line
-    if (d->off > 0 && d->buf[d->off - 1] != '\n') {
+    // A batch or line cut by the lost connection is not sent again: the server would get a broken one
+    if (repudiator_stats.secret != NULL) {
+        if (d->off > d->batchStart) {
+            stats_batch_t b;
+            batchReadHeader((const unsigned char *) d->buf + d->batchStart, &b);
+            d->batchStart += batchLength(&b);
+            d->off = d->batchStart;
+            repudiator_stats_hdr->eventsDiscarded += b.count;
+        }
+    } else if (d->off > 0 && d->buf[d->off - 1] != '\n') {
         const char *nl = memchr(d->buf + d->off, '\n', d->len - d->off);
         d->off = nl != NULL ? (size_t) (nl - d->buf) + 1 : d->len;
         repudiator_stats_hdr->eventsDiscarded++;
     }
 }
 
-static void statsConnected(stats_daemon_t *d) {
+// The backoff is reset only once the connection lasted a while: a server that accepts the connection and closes it at
+// once (it rejects the node) is retried with a growing backoff, and the failure is logged once
+static void statsConnected(stats_daemon_t *d, const apr_time_t now) {
     d->connecting = 0;
     d->connected = 1;
-    d->backoff = apr_time_from_sec(STATS_BACKOFF_MIN);
+    d->connectedSince = now;
+    d->lastBatch = 0;
     repudiator_stats_hdr->connected = 1;
     repudiator_stats_hdr->connects++;
+}
+
+static void statsCheckStable(stats_daemon_t *d, const apr_time_t now) {
+    if (!d->connected || d->stable || now - d->connectedSince < apr_time_from_sec(STATS_STABLE_AFTER)) {
+        return;
+    }
+    d->stable = 1;
+    d->backoff = apr_time_from_sec(STATS_BACKOFF_MIN);
     if (d->failureLogged) {
         d->failureLogged = 0;
         ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, d->server, "repudiatord: connected to stats server %s",
@@ -775,7 +874,7 @@ static void statsConnect(stats_daemon_t *d, const apr_time_t now) {
     }
 
     if (rv == APR_SUCCESS) {
-        statsConnected(d);
+        statsConnected(d, now);
     } else if (APR_STATUS_IS_EINPROGRESS(rv) || APR_STATUS_IS_EAGAIN(rv)) {
         d->connecting = 1;
         d->connectStarted = now;
@@ -796,7 +895,7 @@ static void statsFinishConnect(stats_daemon_t *d, const apr_time_t now) {
     }
 
     if (err == 0) {
-        statsConnected(d);
+        statsConnected(d, now);
     } else {
         repudiator_stats_hdr->connectErrors++;
         statsLogFailure(d, APR_FROM_OS_ERROR(err), "couldn't connect to");
@@ -809,11 +908,26 @@ static void statsSend(stats_daemon_t *d, const apr_time_t now) {
         apr_size_t n = d->len - d->off;
         const apr_status_t rv = apr_socket_send(d->sock, d->buf + d->off, &n);
 
-        // Events completed by this chunk
-        for (const char *p = d->buf + d->off, *end = p + n; (p = memchr(p, '\n', (size_t) (end - p))) != NULL; ++p) {
-            repudiator_stats_hdr->eventsSent++;
+        if (repudiator_stats.secret != NULL) {
+            d->off += n;
+            // Batches completed by this chunk
+            stats_batch_t b;
+            while (d->batchStart < d->off) {
+                batchReadHeader((const unsigned char *) d->buf + d->batchStart, &b);
+                if (d->batchStart + batchLength(&b) > d->off) {
+                    break;
+                }
+                d->batchStart += batchLength(&b);
+                repudiator_stats_hdr->eventsSent += b.count;
+            }
+        } else {
+            // Events completed by this chunk
+            for (const char *p = d->buf + d->off, *end = p + n; (p = memchr(p, '\n', (size_t) (end - p))) != NULL;
+                 ++p) {
+                repudiator_stats_hdr->eventsSent++;
+            }
+            d->off += n;
         }
-        d->off += n;
 
         if (rv == APR_SUCCESS) {
             continue;
@@ -828,6 +942,7 @@ static void statsSend(stats_daemon_t *d, const apr_time_t now) {
 
     d->off = 0;
     d->len = 0;
+    d->batchStart = 0;
 }
 
 // The server sends nothing: readable means it closed the connection (or reset it)
@@ -889,6 +1004,8 @@ static void statsDaemonWork(const apr_int16_t events) {
     }
 
     if (d->connected) {
+        statsCheckStable(d, now);
+        statsHeartbeat(d, now);
         statsSend(d, now);
     }
 }
@@ -978,6 +1095,14 @@ static const char *setStatsAnonymize(cmd_parms *cmd, __attribute__((unused)) voi
     return NULL;
 }
 
+static const char *setStatsSecret(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err == NULL) {
+        repudiator_stats.secret = value;
+    }
+    return err;
+}
+
 static const char *setStatsAnonymizeSecret(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
     if (err == NULL) {
@@ -996,6 +1121,11 @@ static int checkStatsConfig(server_rec *s) {
         && (repudiator_stats.anonymizeSecret == NULL || strlen(repudiator_stats.anonymizeSecret) < STATS_MIN_SECRET)) {
         ap_log_error(APLOG_MARK, APLOG_EMERG, 0, s,
                      "RepudiatorStatsAnonymize hmac needs RepudiatorStatsAnonymizeSecret with at least %d characters",
+                     STATS_MIN_SECRET);
+        return HTTP_INTERNAL_SERVER_ERROR;
+    }
+    if (repudiator_stats.secret != NULL && strlen(repudiator_stats.secret) < STATS_MIN_SECRET) {
+        ap_log_error(APLOG_MARK, APLOG_EMERG, 0, s, "RepudiatorStatsSecret needs at least %d characters",
                      STATS_MIN_SECRET);
         return HTTP_INTERNAL_SERVER_ERROR;
     }

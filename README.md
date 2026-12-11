@@ -1615,7 +1615,10 @@ The request processing never waits for the network:
   full, the event is dropped and counted.
 - The daemon `repudiatord` (see [Peer exchange](#how-it-works)) drains the ring
   every 100 ms, formats the events as JSON lines (ndjson) and sends them over
-  TCP. It reconnects with a backoff of 1 to 60 seconds.
+  TCP, as signed batches if `RepudiatorStatsSecret` is set. It reconnects with
+  a backoff of 1 to 60 seconds; the backoff is reset only after a connection
+  lasted 30 seconds, so a server that closes the connection at once (e.g. it
+  rejects the node) is retried at most once a minute.
 - While the server is slow or not reachable, the events wait in a send buffer
   of 4 MiB. Once it is three quarters full, `OK` and `POW` events are discarded
   first; once it is full, the ring fills up and new events are dropped. `WARN`,
@@ -1625,12 +1628,18 @@ Events are exported for the requests the module evaluated and for the requests
 of the POW challenge; requests of virtual hosts without `RepudiatorEnabled`
 are not exported. The query string is sent only with `RepudiatorStatsQuery On`.
 
-The connection is plain TCP without TLS and without authentication: use it in
-a private network, over WireGuard or through a local `stunnel`. A signed binary
-format for the statistics server `repudiator-statd` will follow.
+There are two formats:
 
-To look at the events, any TCP listener will do, e.g. `nc -lk 9600`, or a
-collector like Vector or Fluent Bit with a TCP source and a JSON decoder.
+- **Signed batches** (with `RepudiatorStatsSecret`), for the statistics server
+  [`repudiator-statd`](#statistics-server-repudiator-statd). Each batch carries
+  the node name, a sequence number and an HMAC-SHA256 with the node's key, so
+  the server accepts only events of known nodes and no replayed batches.
+- **Plain JSON lines** (without `RepudiatorStatsSecret`), unauthenticated. To
+  look at the events, any TCP listener will do, e.g. `nc -lk 9600`, or a
+  collector like Vector or Fluent Bit with a TCP source and a JSON decoder.
+
+Neither format is encrypted: use the export in a private network, over
+WireGuard or through a local `stunnel`.
 
 ### Events
 
@@ -1750,6 +1759,94 @@ start without it. Use the same key on all nodes and a different one than for
 the peers and tokens. Changing it changes all hashes, which also breaks the
 continuity of the statistics.
 
+#### `RepudiatorStatsSecret`
+
+Key of this node at `repudiator-statd`, at least 32 characters. With it, the
+events are sent as signed batches instead of plain JSON lines. The server
+configuration lists the same key with the host name of the node; use a
+different key for each node and not the one of `RepudiatorStatsAnonymizeSecret`
+(the server could otherwise compute the hashed addresses).
+
+```apache
+RepudiatorStatsSecret ${REPUDIATOR_STATS_SECRET}
+```
+
+## Statistics server (repudiator-statd)
+
+`repudiator-statd` receives the events of all nodes and stores them in SQLite.
+It is a standalone service and can run on any host the nodes can reach.
+
+> **Status:** receiving and storing raw events. Aggregation, the API and the
+> dashboard are in progress.
+
+### Building
+
+Needs the development files of APR and SQLite (`apr-devel`, `sqlite-devel`):
+
+```sh
+make -C statd
+statd/repudiator-statd -c conf/repudiator-statd.conf -t   # check the configuration
+statd/repudiator-statd -c conf/repudiator-statd.conf      # runs in the foreground, logs to stderr
+```
+
+Options: `-c` configuration file (default `/etc/repudiator-statd.conf`), `-t`
+check the configuration, `-d` debug log, `-v` version. It stops on `SIGTERM`
+or `SIGINT` after committing the pending events.
+
+### Configuration
+
+One directive per line, `#` starts a comment (see
+[`conf/repudiator-statd.conf`](conf/repudiator-statd.conf)):
+
+| Directive             | Default                              | Description                                                         |
+|-----------------------|--------------------------------------|---------------------------------------------------------------------|
+| `Listen host:port`    | `0.0.0.0:9600`                       | Address the nodes connect to                                        |
+| `Database path`       | `/var/lib/repudiator-statd/stats.db` | SQLite database, created if missing (WAL mode)                      |
+| `Node name secret`    | –                                    | A node that may send: its host name and `RepudiatorStatsSecret`     |
+| `RawRetention days`   | `7`                                  | Days the raw events are kept                                        |
+| `RawSample share`     | `0.01`                               | Share of the `OK` and `POW` events without abuse kept as raw events |
+| `MaxConnections n`    | `64`                                 | Connections at the same time                                        |
+
+At least one `Node` is required. The node name is the host name of the node
+(`hostname`), as it appears in the `node` field of the events.
+
+### Receiving
+
+For every batch, the server checks the header, looks up the key by the node
+name, verifies the HMAC and accepts the batch only if its epoch (start of the
+node's daemon) and sequence number are greater than those of the last batch of
+that node. Otherwise it logs the reason (`unknown node`, `invalid HMAC`,
+`replayed or old batch`, `invalid batch header`) and closes the connection;
+the node reconnects with its backoff. A connection that sends no valid batch
+within 10 seconds is closed.
+
+Right after connecting and after 30 seconds without events, the node sends an
+empty batch as heartbeat: it authenticates the connection at once and updates
+`last_seen`. A connection of a node that sent nothing for 120 seconds is
+closed (half-open connections).
+
+There is no acknowledgement: a batch counts as sent at the node once the
+kernel took it. The events of rejected batches (e.g. a wrong key) are lost;
+watch the statd log, the `rejected` column of `nodes` and a growing `connects`
+counter in the module's statistics.
+
+The node name of the batch is stored with the events, not the `node` field of
+the JSON lines. The stream state of each node (epoch, sequence, last batch,
+address, counters) is kept in the table `nodes` and survives a restart.
+
+### Raw events
+
+The table `events` holds one row per kept event; `time` is in microseconds
+since 1970 (UTC), `flags` a comma separated list. Kept are all events the
+module acted on (`WARN`, `BLOCK`, `429`, connection events, events with an
+abuse reputation or `powFailed`) and a sample (`RawSample`) of the others.
+Raw events older than `RawRetention` days are deleted once an hour.
+
+```sh
+sqlite3 /var/lib/repudiator-statd/stats.db \
+  "SELECT datetime(time / 1000000, 'unixepoch'), node, state, ip, uri FROM events ORDER BY time DESC LIMIT 20"
+```
+
 ## Logging
 
 The module logs reputation decisions through the Apache error log.
@@ -1833,12 +1930,16 @@ Adjust `logpath` for systems where Apache uses a different error-log location.
 │   ├── token.c                 # tokens for external services
 │   ├── shm_table.c             # hash tables in shared memory
 │   ├── shm_ring.c              # ring buffer in shared memory
+│   ├── stats_batch.c           # signed batches of the export (module and statd)
+│   ├── hmac.c                  # HMAC-SHA256 (module and statd)
 │   ├── json.c
 │   ├── sha256.c
 │   └── pow_template.c, state_template.c   # generated, not in the repository
+├── statd/                      # statistics server repudiator-statd (make -C statd)
 ├── templates/                  # POW and state pages (TypeScript, SCSS), hexembed.js
 ├── conf/
-│   └── mod_repudiator.conf     # example configuration
+│   ├── mod_repudiator.conf     # example configuration
+│   └── repudiator-statd.conf   # example configuration of the statistics server
 ├── packaging/
 │   ├── rpm/                    # mod_repudiator.spec, mod_repudiator-selinux.spec
 │   └── selinux/
