@@ -27,6 +27,7 @@ DB=/var/lib/repudiator-statd/stats.db
 SECRET_FILE=/etc/repudiator-stats-test.secret
 LOAD=/tmp/repudiator-load.py
 HANDLER=http://127.0.0.1/repudiator-stats
+API=http://127.0.0.1:9601
 NODE=$(hostname)
 
 PASSED=0
@@ -74,7 +75,7 @@ cmd_setup() {
   dnf -y install epel-release > /dev/null
   crb enable > /dev/null 2>&1
   dnf -y install gcc httpd-devel httpd libmaxminddb-devel pcre2-devel redhat-rpm-config procps-ng netcat jq \
-    sqlite sqlite-devel apr-devel python3 > /dev/null || die "dnf failed"
+    sqlite sqlite-devel apr-devel libmicrohttpd-devel python3 > /dev/null || die "dnf failed"
   info "packages installed (sqlite $(sqlite3 --version | cut -d' ' -f1))"
   if [[ ! -s $SECRET_FILE ]]; then
     head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SECRET_FILE"
@@ -346,6 +347,9 @@ declare -A TESTS=(
   [ST-19]="Backlog: statd down for a minute, the events arrive afterwards"
   [ST-20]="SIGTERM within a minute: top lists of the open minute written, database consistent"
   [ST-21]="Schema version 2 and the aggregate tables (check only)"
+  [ST-22]="API: nodes, timeseries, top and events agree with the database"
+  [ST-23]="API: /metrics in the Prometheus format"
+  [ST-24]="API: invalid requests, and queries during load don't disturb the receiving"
 )
 
 test_ST-14() {
@@ -491,6 +495,105 @@ test_ST-21() {
     "$(sql "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name" | tr '\n' ' ')"
 }
 
+# api path: body of a GET request to the API
+api() { curl -s "$API$1"; }
+
+# api_status path [curl options]: HTTP status of a request to the API
+api_status() { curl -s -o /dev/null -w '%{http_code}' "${@:2}" "$API$1"; }
+
+test_ST-22() {
+  reset_all
+  load < <(ips 127.22 3 100 '/user/{i}'; ips 127.23 2 500)
+  wait_events "$LOAD_TOTAL"
+  wait_settled
+  wait_minute_written
+
+  local nodes
+  nodes=$(api /api/nodes)
+  check_eq "nodes: name" "$NODE" "$(jq -r '.nodes[0].name' <<< "$nodes")"
+  check_eq "nodes: connected" true "$(jq -r '.nodes[0].connected' <<< "$nodes")"
+  check_eq "nodes: events = nodes table" "$(sql "SELECT events FROM nodes")" "$(jq '.nodes[0].events' <<< "$nodes")"
+
+  local ts dbStates apiStates
+  ts=$(api "/api/timeseries?from=$(($(date +%s) - 600))")
+  dbStates=$(sql "SELECT state || '=' || CAST(round(sum(count)) AS INTEGER) FROM counts_minute GROUP BY state
+                  ORDER BY state" | tr '\n' ' ')
+  apiStates=$(jq -r '.series[] | "\(.key)=\([.points[][1]] | add | round)"' <<< "$ts" | tr '\n' ' ')
+  check_eq "timeseries by state = counts_minute" "$dbStates" "$apiStates"
+  check_eq "timeseries step" 60 "$(jq '.step' <<< "$ts")"
+  local hourly
+  hourly=$(api "/api/timeseries?from=$(($(date +%s) - 86400))&by=none")
+  check_eq "timeseries over a day: hours (current hour from the minutes)" "3600 $LOAD_TOTAL" \
+    "$(jq -r '"\(.step) \([.series[].points[][1]] | add | round)"' <<< "$hourly")"
+  check_eq "timeseries filtered by state=BLOCK" "$(sql "SELECT coalesce(CAST(round(sum(count)) AS INTEGER), 0) FROM counts_minute
+    WHERE state = 'BLOCK'")" "$(api "/api/timeseries?state=BLOCK&by=none&from=$(($(date +%s) - 600))" \
+    | jq '[.series[].points[][1]] | add // 0 | round')"
+
+  local top
+  top=$(api "/api/top?dim=ip&limit=2&from=$(($(date +%s) - 600))")
+  check_eq "top ip: the two heavy addresses" "127.23.0.1 127.23.0.2" \
+    "$(jq -r '[.entries[].key] | sort | join(" ")' <<< "$top")"
+  check_eq "top path /user/{id} (ids normalized)" 300 "$(api "/api/top?dim=path&from=$(($(date +%s) - 600))" \
+    | jq '[.entries[] | select(.key == "/user/{id}") | .count] | add // 0')"
+
+  local events
+  events=$(api "/api/events?state=BLOCK&limit=1000&from=$(($(date +%s) - 600))")
+  check_true "events state=BLOCK = raw events (> 0)" \
+    "$(( $(jq '.events | length' <<< "$events") == $(sql "SELECT count(*) FROM events WHERE state = 'BLOCK'") \
+      && $(jq '.events | length' <<< "$events") > 0 ))" "$(jq '.events | length' <<< "$events")"
+  check_eq "events: newest first" true "$(jq '[.events[].time] | . == (sort | reverse)' <<< "$events")"
+  check_eq "events ip filter" "127.23.0.1" "$(api "/api/events?ip=127.23.0.1&limit=5&from=$(($(date +%s) - 600))" \
+    | jq -r '[.events[].ip] | unique | join(" ")')"
+  check_statd_log_clean
+}
+
+test_ST-23() {
+  reset_all
+  load < <(ips 127.24 2 50)
+  wait_events "$LOAD_TOTAL"
+  wait_minute_written
+  local metrics
+  metrics=$(api /metrics)
+  check_eq "content type" "text/plain; version=0.0.4" \
+    "$(curl -s -o /dev/null -w '%{content_type}' "$API/metrics")"
+  check_eq "node connected" 1 "$(awk -v n="repudiator_statd_node_connected{node=\"$NODE\"}" '$1 == n {print $2}' \
+    <<< "$metrics")"
+  check_eq "node events_total = nodes table" "$(sql "SELECT events FROM nodes")" \
+    "$(awk -v n="repudiator_statd_node_events_total{node=\"$NODE\"}" '$1 == n {print $2}' <<< "$metrics")"
+  check_true "events_last_minute present" "$(grep -c '^repudiator_statd_events_last_minute{kind="request",state="OK"}' \
+    <<< "$metrics")" "$(grep '^repudiator_statd_events_last_minute' <<< "$metrics" | tr '\n' ' ')"
+  if command -v promtool > /dev/null; then
+    check_eq "promtool check metrics" 0 "$(promtool check metrics <<< "$metrics" > /dev/null 2>&1; echo $?)"
+  fi
+}
+
+test_ST-24() {
+  reset_all
+  local u
+  for u in "/api/top 400" "/api/top?dim=x 400" "/api/timeseries?by=foo 400" "/api/timeseries?from=abc 400" \
+    "/api/timeseries?from=2000000000&to=1 400" "/api/events?limit=5000 400" "/nope 404"; do
+    check_eq "GET ${u% *}" "${u#* }" "$(api_status "${u% *}")"
+  done
+  check_eq "POST /api/nodes" 405 "$(api_status /api/nodes -X POST)"
+  check_eq "error body is JSON" "dim must be ip, asn, country, path or ua" "$(api /api/top | jq -r '.error')"
+
+  info "load with API queries in parallel"
+  (for _ in $(seq 200); do
+    api "/api/timeseries?by=node" > /dev/null
+    api "/api/top?dim=ip&step=hour" > /dev/null
+    api /metrics > /dev/null
+  done) &
+  local queries=$!
+  load < <(ips 127.25 20 100)
+  wait $queries
+  wait_events "$LOAD_TOTAL"
+  wait_settled
+  check_status_counts
+  check_event_totals
+  check_eq "API still answers" 200 "$(api_status /api/nodes)"
+  check_statd_log_clean
+}
+
 # --------------------------------------------------------------------------------------------------------------------
 
 cmd_summary() {
@@ -512,6 +615,7 @@ cmd_run() {
   [[ $# -gt 0 ]] || die "which test? (list shows them)"
   local list=("$@")
   [[ $1 == all ]] && mapfile -t list < <(printf '%s\n' "${!TESTS[@]}" | grep -v -e ST-18 -e ST-21 | sort -V)
+  command -v curl > /dev/null || die "curl missing"
   for t in "${list[@]}"; do
     t=${t^^}
     [[ -n ${TESTS[$t]:-} ]] || die "unknown test $t"
