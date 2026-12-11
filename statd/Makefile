@@ -10,7 +10,7 @@ CFLAGS += -std=gnu11 -Wall -Wextra -Wno-unused-function
 CPPFLAGS += $(shell $(PKG_CONFIG) --cflags apr-1 sqlite3) -DSTATD_VERSION='"$(VERSION)"'
 LDLIBS += $(shell $(PKG_CONFIG) --libs apr-1 sqlite3)
 
-SOURCES = repudiator-statd.c config.c store.c receive.c \
+SOURCES = repudiator-statd.c config.c store.c topk.c aggregate.c receive.c \
           ../src/sha256.c ../src/hmac.c ../src/stats_batch.c ../src/json.c
 
 repudiator-statd: $(SOURCES)

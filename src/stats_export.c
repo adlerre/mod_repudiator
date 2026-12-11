@@ -133,6 +133,7 @@ typedef struct {
     apr_time_t duration; // microseconds until the response was sent
     double reputation;
     double abuse;
+    double sample;          // share of the events of this kind that were exported (0: not sampled)
     uint64_t bytesSent;
     uint64_t requestLength; // Content-Length of the request
     uint32_t asn;
@@ -252,24 +253,16 @@ static void statsDecide(request_rec *r, const int state, const unsigned int flag
     apr_pool_userdata_setn(d, STATS_DECISION_KEY, NULL, r->pool);
 }
 
-// Should an event of this state be exported? OK and POW requests are sampled, all others are always exported.
-static int statsSampled(const int state, const double abuse) {
-    double rate;
+// Share of the requests of this state that are exported: OK and POW requests are sampled, all others are always
+// exported
+static double statsSampleRate(const int state, const double abuse) {
     if (state == STATS_STATE_OK && abuse == 0.0) {
-        rate = repudiator_stats.sample;
-    } else if (state == STATS_STATE_POW) {
-        rate = repudiator_stats.samplePOW;
-    } else {
-        return 1;
+        return repudiator_stats.sample;
     }
-
-    if (rate >= 1.0) {
-        return 1;
+    if (state == STATS_STATE_POW) {
+        return repudiator_stats.samplePOW;
     }
-    if (rate <= 0.0) {
-        return 0;
-    }
-    return (double) rand() < rate * ((double) RAND_MAX + 1.0);
+    return 1.0;
 }
 
 // "addr:port" of the local end of c, IPv6 in brackets
@@ -340,7 +333,11 @@ static int statsLogTransaction(request_rec *r) {
 
     const stats_decision_t *d = NULL;
     apr_pool_userdata_get((void **) &d, STATS_DECISION_KEY, r->pool);
-    if (d == NULL || !statsSampled(d->state, d->abuse)) {
+    if (d == NULL) {
+        return DECLINED;
+    }
+    const double rate = statsSampleRate(d->state, d->abuse);
+    if (rate <= 0.0 || (rate < 1.0 && (double) rand() >= rate * ((double) RAND_MAX + 1.0))) {
         return DECLINED;
     }
 
@@ -360,6 +357,7 @@ static int statsLogTransaction(request_rec *r) {
     ev.hasReputation = (uint8_t) d->hasReputation;
     ev.reputation = d->reputation;
     ev.abuse = d->abuse;
+    ev.sample = rate;
     ev.status = (uint16_t) (last->status > 0 && last->status <= UINT16_MAX ? last->status : 0);
     ev.bytesSent = last->bytes_sent > 0 ? (uint64_t) last->bytes_sent : 0;
 
@@ -611,6 +609,10 @@ static size_t statsFormat(const stats_event_t *ev, const char *node, char *buf, 
     }
 
     statsPrintf(&w, ", \"abuse\": %.2f", ev->abuse);
+    // Lets the receiver scale the sampled requests up
+    if (ev->sample > 0.0 && ev->sample < 1.0) {
+        statsPrintf(&w, ", \"sample\": %.6g", ev->sample);
+    }
 
     if (ev->flags != 0) {
         statsPut(&w, ", \"flags\": [", 12);

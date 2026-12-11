@@ -8,10 +8,10 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 // GNU General Public License for more details.
 
-// SQLite storage: raw events and the state of the nodes. Inserts are collected in a transaction that is committed
-// once a second.
+// SQLite storage: raw events, aggregates (see aggregate.c) and the state of the nodes. Inserts are collected in a
+// transaction that is committed once a second.
 
-#define STORE_SCHEMA_VERSION        1
+#define STORE_SCHEMA_VERSION        2
 #define STORE_COMMIT_INTERVAL       apr_time_from_sec(1)
 #define STORE_PRUNE_INTERVAL        apr_time_from_sec(3600)
 
@@ -30,7 +30,30 @@ static const char *const store_schema =
     " name TEXT PRIMARY KEY,"
     " epoch INTEGER NOT NULL, seq INTEGER NOT NULL,"
     " last_seen INTEGER, address TEXT,"
-    " batches INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0, rejected INTEGER NOT NULL DEFAULT 0);";
+    " batches INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0, rejected INTEGER NOT NULL DEFAULT 0);"
+    // Schema version 2: aggregates. time is the start of the minute or hour in seconds since 1970 (UTC); count, bytes
+    // and duration are scaled up by the sample rate of the module, events is the number of events received.
+    "CREATE TABLE IF NOT EXISTS counts_minute ("
+    " time INTEGER NOT NULL, node TEXT NOT NULL, vhost TEXT NOT NULL, backend TEXT NOT NULL, token TEXT NOT NULL,"
+    " kind TEXT NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL,"
+    " count REAL NOT NULL, events INTEGER NOT NULL, bytes REAL NOT NULL, duration REAL NOT NULL,"
+    " PRIMARY KEY (time, node, vhost, backend, token, kind, state, status)) WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS counts_hour ("
+    " time INTEGER NOT NULL, node TEXT NOT NULL, vhost TEXT NOT NULL, backend TEXT NOT NULL, token TEXT NOT NULL,"
+    " kind TEXT NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL,"
+    " count REAL NOT NULL, events INTEGER NOT NULL, bytes REAL NOT NULL, duration REAL NOT NULL,"
+    " PRIMARY KEY (time, node, vhost, backend, token, kind, state, status)) WITHOUT ROWID;"
+    // Top lists: dim is ip, asn, country, path or ua
+    "CREATE TABLE IF NOT EXISTS top_minute ("
+    " time INTEGER NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL,"
+    " count REAL NOT NULL, acted REAL NOT NULL, error REAL NOT NULL,"
+    " PRIMARY KEY (time, dim, key)) WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS top_hour ("
+    " time INTEGER NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL,"
+    " count REAL NOT NULL, acted REAL NOT NULL, error REAL NOT NULL,"
+    " PRIMARY KEY (time, dim, key)) WITHOUT ROWID;"
+    // Hours whose minutes changed and that have to be summed up (again)
+    "CREATE TABLE IF NOT EXISTS rollup_pending (hour INTEGER PRIMARY KEY);";
 
 // Columns of the events table in the order of the insert statement
 enum {
@@ -67,6 +90,9 @@ static const struct {
     {"bytesSent", COL_BYTES_SENT, FIELD_INT}, {"requestLength", COL_REQUEST_LENGTH, FIELD_INT},
     {"reputation", COL_REPUTATION, FIELD_REAL}, {"abuse", COL_ABUSE, FIELD_REAL},
 };
+
+static void aggregateFlushCounters(void);
+static void aggregateFinalize(void);
 
 static sqlite3 *store_db = NULL;
 static sqlite3_stmt *store_insert_stmt = NULL;
@@ -186,6 +212,7 @@ static void storeCommit(void) {
             storeSaveNode(node);
         }
     }
+    aggregateFlushCounters();
     if (storeExec("COMMIT") != 0) {
         storeExec("ROLLBACK");
     }
@@ -305,6 +332,7 @@ static void storeTick(const apr_time_t now) {
 
 static void storeClose(void) {
     storeCommit();
+    aggregateFinalize();
     sqlite3_finalize(store_insert_stmt);
     sqlite3_finalize(store_node_stmt);
     sqlite3_close(store_db);
