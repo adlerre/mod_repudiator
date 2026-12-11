@@ -1,0 +1,533 @@
+#!/bin/bash
+# Tests of the statistics export and repudiator-statd in a Rocky Linux container (run as root).
+#
+# Every test starts from a clean state: httpd and repudiator-statd are stopped, the database and the logs are emptied,
+# the configuration is written anew and both are started again. The load comes from 127.x.y.z source addresses (the
+# whole 127.0.0.0/8 network is local on Linux), so each test uses its own clients.
+#
+#   tests/stats-test.sh setup        install packages, build module and statd (once)
+#   tests/stats-test.sh build        build module and statd again
+#   tests/stats-test.sh list         list the tests
+#   tests/stats-test.sh run ST-15    run tests (several possible, or "all")
+#   tests/stats-test.sh reset        clean state with the default configuration
+#   tests/stats-test.sh summary      what is in the database, and the export counters
+#
+# Overrides as environment variables, e.g. REPO=/src/mod_repudiator tests/stats-test.sh run ST-14
+
+set -u
+
+REPO=${REPO:-/root/mod_repudiator}
+MOD_CONF=/etc/httpd/conf.d/mod_repudiator.conf
+MOD_CONF_BACKUP=/root/mod_repudiator.conf.before-stats-test
+STATD=$REPO/statd/repudiator-statd
+STATD_CONF=/etc/repudiator-statd.conf
+STATD_LOG=/var/log/repudiator-statd.log
+STATD_PID=/run/repudiator-statd.pid
+DB=/var/lib/repudiator-statd/stats.db
+SECRET_FILE=/etc/repudiator-stats-test.secret
+LOAD=/tmp/repudiator-load.py
+HANDLER=http://127.0.0.1/repudiator-stats
+NODE=$(hostname)
+
+PASSED=0
+FAILED=0
+
+# --------------------------------------------------------------------------------------------------------------------
+# Output and checks
+# --------------------------------------------------------------------------------------------------------------------
+
+title() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+info() { printf '   %s\n' "$*"; }
+pass() { printf '   \033[32mPASS\033[0m %s\n' "$*"; PASSED=$((PASSED + 1)); }
+fail() { printf '   \033[31mFAIL\033[0m %s\n' "$*"; FAILED=$((FAILED + 1)); }
+die() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
+
+# check_eq what expected actual
+check_eq() {
+  if [[ "$2" == "$3" ]]; then pass "$1: $3"; else fail "$1: expected $2, got $3"; fi
+}
+
+# check_true what condition-result(0/1) detail
+check_true() {
+  if [[ "$2" == 1 ]]; then pass "$1 ($3)"; else fail "$1 ($3)"; fi
+}
+
+sql() { sqlite3 -batch "$DB" "$@"; }
+
+# --------------------------------------------------------------------------------------------------------------------
+# Setup and build
+# --------------------------------------------------------------------------------------------------------------------
+
+cmd_build() {
+  title "Build"
+  cd "$REPO" || die "$REPO not found (set REPO)"
+  apxs -ic -DPCRE2 -lmaxminddb -lpcre2-8 src/mod_repudiator.c > /tmp/stats-test-build.log 2>&1 \
+    || { tail -20 /tmp/stats-test-build.log; die "module build failed (log: /tmp/stats-test-build.log)"; }
+  info "module installed"
+  make -B -C statd > /tmp/stats-test-statd.log 2>&1 \
+    || { tail -20 /tmp/stats-test-statd.log; die "statd build failed"; }
+  info "statd built: $STATD"
+}
+
+cmd_setup() {
+  title "Setup"
+  dnf -y install epel-release > /dev/null
+  crb enable > /dev/null 2>&1
+  dnf -y install gcc httpd-devel httpd libmaxminddb-devel pcre2-devel redhat-rpm-config procps-ng netcat jq \
+    sqlite sqlite-devel apr-devel python3 > /dev/null || die "dnf failed"
+  info "packages installed (sqlite $(sqlite3 --version | cut -d' ' -f1))"
+  if [[ ! -s $SECRET_FILE ]]; then
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SECRET_FILE"
+    chmod 600 "$SECRET_FILE"
+  fi
+  [[ -f /var/www/html/index.html ]] || echo "stats test" > /var/www/html/index.html
+  if [[ -f $MOD_CONF && ! -f $MOD_CONF_BACKUP ]]; then
+    cp "$MOD_CONF" "$MOD_CONF_BACKUP"
+    info "previous $MOD_CONF saved as $MOD_CONF_BACKUP"
+  fi
+  cmd_build
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+# Configuration, start and stop
+# --------------------------------------------------------------------------------------------------------------------
+
+# Writes the configurations. Variables: SAMPLE, SAMPLE_POW, PER_IP, QUERY, ANONYMIZE, RAW_SAMPLE
+write_config() {
+  [[ -s $SECRET_FILE ]] || die "no secret, run setup first"
+  local secret
+  secret=$(cat "$SECRET_FILE")
+  if [[ -f $MOD_CONF && ! -f $MOD_CONF_BACKUP ]]; then
+    cp "$MOD_CONF" "$MOD_CONF_BACKUP"
+  fi
+  cat > "$MOD_CONF" <<EOF
+# Written by tests/stats-test.sh, the previous file is $MOD_CONF_BACKUP
+LoadModule repudiator_module modules/mod_repudiator.so
+
+<IfModule mod_repudiator.c>
+    <Location /repudiator-stats>
+        SetHandler repudiator-stats
+        Require local
+    </Location>
+
+    RepudiatorEnabled               true
+    RepudiatorWarnReputation        -200
+    RepudiatorBlockReputation       -400
+    # -1 per request: POW from 150, BLOCK from 300 requests of an address in the scan window
+    RepudiatorPerIPReputation       ${PER_IP:--1}
+    RepudiatorPOWBelowReputation    -300
+    RepudiatorPerNetReputation      0
+    RepudiatorPerASNReputation      0
+    RepudiatorScanTime              60
+    RepudiatorWarnHttpReply         429
+    RepudiatorBlockHttpReply        403
+
+    RepudiatorStatsServer           127.0.0.1:9600
+    RepudiatorStatsSecret           $secret
+    RepudiatorStatsSample           ${SAMPLE:-1}
+    RepudiatorStatsSamplePOW        ${SAMPLE_POW:-1}
+    RepudiatorStatsQuery            ${QUERY:-Off}
+    RepudiatorStatsAnonymize        ${ANONYMIZE:-Off}
+</IfModule>
+EOF
+  cat > "$STATD_CONF" <<EOF
+# Written by tests/stats-test.sh
+Listen 127.0.0.1:9600
+Database $DB
+Node $NODE $secret
+RawSample ${RAW_SAMPLE:-0.01}
+EOF
+}
+
+statd_running() { pgrep -f "$STATD( |\$)" > /dev/null; }
+
+stop_statd() {
+  local pids
+  pids=$(pgrep -f "$STATD( |\$)")
+  [[ -z $pids ]] && return 0
+  kill -TERM $pids
+  for _ in $(seq 50); do statd_running || break; sleep 0.2; done
+  statd_running && { kill -9 $pids; info "statd killed (did not stop within 10 s)"; }
+  rm -f "$STATD_PID"
+}
+
+start_statd() {
+  mkdir -p "$(dirname "$DB")"
+  nohup "$STATD" -c "$STATD_CONF" >> "$STATD_LOG" 2>&1 &
+  echo $! > "$STATD_PID"
+  sleep 0.5
+  statd_running || { tail -5 "$STATD_LOG"; die "statd did not start"; }
+}
+
+stop_httpd() {
+  pgrep -x httpd > /dev/null || return 0
+  httpd -k stop 2> /dev/null
+  for _ in $(seq 75); do pgrep -x httpd > /dev/null || return 0; sleep 0.2; done
+  pkill -9 -x httpd
+  sleep 0.5
+}
+
+start_httpd() {
+  httpd -t > /tmp/stats-test-httpd.log 2>&1 || { cat /tmp/stats-test-httpd.log; die "httpd configuration invalid"; }
+  httpd > /tmp/stats-test-httpd.log 2>&1 || { cat /tmp/stats-test-httpd.log; die "httpd did not start"; }
+}
+
+# Waits until the node's first batch (heartbeat) is in the database
+wait_connected() {
+  for _ in $(seq 60); do
+    [[ "$(sql "SELECT count(*) FROM nodes" 2> /dev/null)" == 1 ]] && return 0
+    sleep 0.5
+  done
+  tail -5 "$STATD_LOG"
+  die "node did not connect within 30 s"
+}
+
+# Clean state: stop everything, empty database and logs, write the configuration, start
+reset_all() {
+  stop_httpd
+  stop_statd
+  rm -f "$DB" "$DB-wal" "$DB-shm"
+  : > /var/log/httpd/access_log
+  : > /var/log/httpd/error_log
+  : > "$STATD_LOG"
+  write_config
+  start_statd
+  start_httpd
+  wait_connected
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+# Load and measurements
+# --------------------------------------------------------------------------------------------------------------------
+
+write_load() {
+  cat > "$LOAD" <<'EOF'
+#!/usr/bin/env python3
+# Reads "ip count [path]" lines from stdin and sends count GET requests from source address ip (keep-alive).
+# {i} in path is replaced by the request number. Prints the status codes received as JSON.
+import collections, http.client, json, sys
+status = collections.Counter()
+errors = 0
+for line in sys.stdin:
+    parts = line.split()
+    if not parts:
+        continue
+    ip, n, path = parts[0], int(parts[1]), parts[2] if len(parts) > 2 else '/'
+    conn = None
+    for i in range(n):
+        try:
+            if conn is None:
+                conn = http.client.HTTPConnection('127.0.0.1', 80, source_address=(ip, 0), timeout=10)
+            conn.request('GET', path.replace('{i}', str(i)), headers={'User-Agent': 'repudiator-stats-test'})
+            r = conn.getresponse()
+            r.read()
+            status[str(r.status)] += 1
+            if r.will_close:
+                conn.close()
+                conn = None
+        except Exception:
+            errors += 1
+            if conn is not None:
+                conn.close()
+            conn = None
+    if conn is not None:
+        conn.close()
+print(json.dumps({'status': status, 'errors': errors, 'total': sum(status.values())}))
+EOF
+}
+
+# load < specs (not in a pipe, the results are variables): runs the load, sets LOAD_RESULT (JSON) and LOAD_TOTAL
+load() {
+  write_load
+  LOAD_RESULT=$(python3 "$LOAD")
+  LOAD_TOTAL=$(jq '.total' <<< "$LOAD_RESULT")
+  info "load: $(jq -c '.status' <<< "$LOAD_RESULT"), errors $(jq '.errors' <<< "$LOAD_RESULT")"
+}
+
+# ips prefix n count [path]: n addresses prefix.a.b with count requests each
+ips() {
+  local prefix=$1 n=$2 count=$3 path=${4:-/}
+  for ((k = 0; k < n; ++k)); do
+    echo "$prefix.$((k / 250)).$((k % 250 + 1)) $count $path"
+  done
+}
+
+# Waits until the database has at least n events (every request of an unsampled load is one), at most 120 s: after
+# an outage of statd the node reconnects with its backoff (up to 60 s)
+wait_events() {
+  local n=$1 now
+  for _ in $(seq 240); do
+    now=$(sql "SELECT coalesce(sum(events), 0) FROM counts_minute")
+    ((now >= n)) && return 0
+    sleep 0.5
+  done
+  info "only $now of $n events after 120 s"
+}
+
+# Waits until the events in the database stop growing (3 s unchanged, not 0), at most 60 s
+wait_settled() {
+  local last=-1 same=0 now
+  for _ in $(seq 120); do
+    now=$(sql "SELECT coalesce(sum(events), 0) FROM counts_minute")
+    if [[ $now == "$last" && $now != 0 ]]; then
+      same=$((same + 1))
+      [[ $same -ge 6 ]] && return 0
+    else
+      same=0
+      last=$now
+    fi
+    sleep 0.5
+  done
+  info "events still growing after 60 s"
+}
+
+# Waits until the top lists of the current minute are written (5 s after its end)
+wait_minute_written() {
+  local s
+  s=$(date +%S)
+  s=${s#0}
+  info "waiting $((67 - s)) s for the top lists of this minute"
+  sleep $((67 - s))
+}
+
+# Export counters of the module (the handler request itself becomes an event afterwards)
+export_json() { curl -s -H 'Accept: application/x-rep-stats' "$HANDLER" | jq -c '.export'; }
+
+# Compares the status codes the load received with the requests counted in counts_minute (scaled)
+check_status_counts() {
+  local st expected actual
+  for st in $(jq -r '(.status | keys[])' <<< "$LOAD_RESULT"); do
+    expected=$(jq ".status[\"$st\"]" <<< "$LOAD_RESULT")
+    actual=$(sql "SELECT coalesce(CAST(round(sum(count)) AS INTEGER), 0) FROM counts_minute
+                  WHERE kind = 'request' AND status = $st")
+    check_eq "requests with status $st (counts_minute)" "$expected" "$actual"
+  done
+  for st in $(sql "SELECT DISTINCT status FROM counts_minute WHERE kind = 'request'"); do
+    jq -e ".status[\"$st\"]" <<< "$LOAD_RESULT" > /dev/null || fail "status $st in counts_minute, not sent by the load"
+  done
+}
+
+# sum(events) of counts_minute = nodes.events = eventsSent of the module, nothing lost
+check_event_totals() {
+  local events nodeEvents ex
+  events=$(sql "SELECT coalesce(sum(events), 0) FROM counts_minute")
+  nodeEvents=$(sql "SELECT events FROM nodes WHERE name = '$NODE'")
+  ex=$(export_json)
+  check_eq "sum(events) = nodes.events" "$nodeEvents" "$events"
+  check_eq "nodes.events = eventsSent" "$(jq '.eventsSent' <<< "$ex")" "$nodeEvents"
+  check_eq "eventsDropped" 0 "$(jq '.eventsDropped' <<< "$ex")"
+  check_eq "eventsDiscarded" 0 "$(jq '.eventsDiscarded' <<< "$ex")"
+}
+
+show_states() {
+  info "counts_minute by state (count, events):"
+  sql "SELECT kind, state, round(sum(count)), sum(events) FROM counts_minute GROUP BY kind, state" | sed 's/^/      /'
+}
+
+check_statd_log_clean() {
+  local errors
+  errors=$(grep -cE '\[(error|warning)\]|^<[0-4]>' "$STATD_LOG")
+  if [[ $errors == 0 ]]; then pass "statd log without errors or warnings"; else
+    fail "statd log has $errors errors/warnings:"
+    grep -E '\[(error|warning)\]|^<[0-4]>' "$STATD_LOG" | head -5 | sed 's/^/      /'
+  fi
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+# Tests
+# --------------------------------------------------------------------------------------------------------------------
+
+declare -A TESTS=(
+  [ST-14]="RepudiatorStatsSample 0.1: OK requests are scaled up"
+  [ST-15]="Load: counts_minute per status = responses, totals = nodes.events = eventsSent"
+  [ST-16]="Top lists with 3000 addresses: <= 50 rows per minute, the heavy addresses on top"
+  [ST-17]="Paths with ids are normalized, no query string"
+  [ST-18]="Hours summed up (check only: needs data of a full hour, 2 minutes after it ended)"
+  [ST-19]="Backlog: statd down for a minute, the events arrive afterwards"
+  [ST-20]="SIGTERM within a minute: top lists of the open minute written, database consistent"
+  [ST-21]="Schema version 2 and the aggregate tables (check only)"
+)
+
+test_ST-14() {
+  SAMPLE=0.1 reset_all
+  load < <(ips 127.14 20 100)
+  wait_settled
+  local count events
+  count=$(sql "SELECT round(sum(count)) FROM counts_minute WHERE kind = 'request' AND state = 'OK'")
+  events=$(sql "SELECT sum(events) FROM counts_minute WHERE kind = 'request' AND state = 'OK'")
+  count=${count%.0}
+  info "OK: count $count, events $events, responses $LOAD_TOTAL"
+  check_eq "count = 10 x events" "$((events * 10))" "$count"
+  check_true "count within 20 % of the responses" "$(( count >= LOAD_TOTAL * 8 / 10 && count <= LOAD_TOTAL * 12 / 10 ))" \
+    "$count of $LOAD_TOTAL"
+  check_statd_log_clean
+}
+
+test_ST-15() {
+  reset_all
+  load < <(ips 127.15 20 100; ips 127.16 2 600)
+  wait_events "$LOAD_TOTAL"
+  wait_settled
+  show_states
+  check_status_counts
+  check_event_totals
+  check_statd_log_clean
+}
+
+test_ST-16() {
+  reset_all
+  load < <(ips 127.17 3 300; ips 127.18 3000 1)
+  wait_events "$LOAD_TOTAL"
+  wait_minute_written
+  local maxRows top rss
+  maxRows=$(sql "SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM top_minute WHERE dim = 'ip' GROUP BY time)")
+  check_true "at most 50 addresses per minute in top_minute" "$((maxRows <= 50 && maxRows > 0))" "max $maxRows"
+  top=$(sql "SELECT key FROM top_minute WHERE dim = 'ip' GROUP BY key ORDER BY sum(count) DESC LIMIT 3" | sort | tr '\n' ' ')
+  check_eq "top 3 addresses" "127.17.0.1 127.17.0.2 127.17.0.3 " "$top"
+  info "top 5 (key, count, acted, error):"
+  sql "SELECT key, sum(count), sum(acted), sum(error) FROM top_minute WHERE dim = 'ip' GROUP BY key
+       ORDER BY sum(count) DESC LIMIT 5" | sed 's/^/      /'
+  rss=$(ps -o rss= -p "$(pgrep -f "$STATD( |\$)" | head -1)")
+  info "statd memory (RSS): $((rss / 1024)) MB"
+  check_event_totals
+  check_statd_log_clean
+}
+
+test_ST-17() {
+  RAW_SAMPLE=1 reset_all
+  load <<EOF
+127.19.0.1 5 /user/{i}
+127.19.0.1 5 /user/{i}/edit
+127.19.0.1 5 /api/items/550e8400-e29b-41d4-a716-44665544000{i}
+127.19.0.1 5 /static/0123456789abcdef012{i}
+127.19.0.1 5 /search?q=user{i}@example.org
+127.19.0.1 5 /blog/2026/12/post-{i}
+127.19.0.1 5 /accessibility/
+EOF
+  wait_minute_written
+  local paths
+  paths=$(sql "SELECT key FROM top_minute WHERE dim = 'path' GROUP BY key ORDER BY key" | tr '\n' ' ')
+  info "paths: $paths"
+  check_eq "normalized paths" \
+    "/accessibility/ /api/items/{id} /blog/{id}/{id}/post-0 /blog/{id}/{id}/post-1 /blog/{id}/{id}/post-2 /blog/{id}/{id}/post-3 /blog/{id}/{id}/post-4 /search /static/{id} /user/{id} /user/{id}/edit " \
+    "$paths"
+  check_eq "raw events with a query string" 0 "$(sql "SELECT count(*) FROM events WHERE uri LIKE '%?%'")"
+  check_statd_log_clean
+}
+
+test_ST-18() {
+  # No reset: needs data that spans a full hour
+  local hours pending
+  hours=$(sql "SELECT count(*) FROM counts_hour")
+  pending=$(sql "SELECT count(*) FROM rollup_pending WHERE hour <= strftime('%s', 'now') - 3600 - 120")
+  check_eq "overdue hours in rollup_pending" 0 "$pending"
+  if [[ $hours == 0 ]]; then
+    fail "counts_hour is empty: leave statd running across a full hour (until 2 minutes after it) and repeat"
+    return
+  fi
+  info "hour, count, sum of its minutes, top list rows:"
+  sql "SELECT datetime(h.time, 'unixepoch'), round(sum(h.count)),
+         (SELECT round(sum(m.count)) FROM counts_minute m WHERE m.time >= h.time AND m.time < h.time + 3600),
+         (SELECT count(*) FROM top_hour t WHERE t.time = h.time)
+       FROM counts_hour h GROUP BY h.time ORDER BY h.time" | sed 's/^/      /'
+  local diff
+  diff=$(sql "SELECT count(*) FROM (SELECT h.time, sum(h.count) AS c,
+                (SELECT sum(m.count) FROM counts_minute m WHERE m.time >= h.time AND m.time < h.time + 3600) AS mc
+              FROM counts_hour h GROUP BY h.time) WHERE abs(c - mc) > 0.001")
+  check_eq "hours whose sum differs from their minutes" 0 "$diff"
+}
+
+test_ST-19() {
+  reset_all
+  stop_statd
+  info "statd stopped, load while it is down"
+  load < <(ips 127.20 20 100)
+  local s
+  s=$(date +%S)
+  s=${s#0}
+  info "waiting $((65 - s)) s (into the next minute)"
+  sleep $((65 - s))
+  start_statd
+  info "statd started again, waiting for the node (backoff up to 60 s)"
+  wait_events "$LOAD_TOTAL"
+  wait_settled
+  show_states
+  check_status_counts
+  check_event_totals
+  info "rollup_pending: $(sql "SELECT group_concat(datetime(hour, 'unixepoch'), ', ') FROM rollup_pending")"
+  info "for the hour part: run this test so that the load falls into the hour before the restart of statd and"
+  info "check with ST-18 after the next full hour + 2 minutes"
+  check_statd_log_clean
+}
+
+test_ST-20() {
+  reset_all
+  local s
+  s=$(date +%S)
+  s=${s#0}
+  if ((s > 40)); then
+    info "waiting $((62 - s)) s for the next minute"
+    sleep $((62 - s))
+  fi
+  load < <(ips 127.21 20 25)
+  wait_events "$LOAD_TOTAL"
+  sleep 1
+  local minute
+  minute=$(sql "SELECT max(time) FROM counts_minute")
+  check_eq "top lists of the open minute before SIGTERM" 0 "$(sql "SELECT count(*) FROM top_minute WHERE time = $minute")"
+  stop_statd
+  check_true "statd stopped cleanly" "$(grep -cE 'repudiator-statd stopped' "$STATD_LOG")" "log"
+  local ipSum
+  ipSum=$(sql "SELECT round(sum(count)) FROM top_minute WHERE time = $minute AND dim = 'ip'")
+  check_eq "top_minute of the open minute written (sum over addresses)" "$LOAD_TOTAL" "${ipSum%.0}"
+  check_eq "integrity_check" ok "$(sql "PRAGMA integrity_check")"
+  start_statd
+  check_statd_log_clean
+}
+
+test_ST-21() {
+  check_eq "user_version" 2 "$(sql "PRAGMA user_version")"
+  check_eq "tables" "counts_hour counts_minute events nodes rollup_pending top_hour top_minute " \
+    "$(sql "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name" | tr '\n' ' ')"
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+
+cmd_summary() {
+  title "Database $DB"
+  sql "SELECT 'schema version', (SELECT user_version FROM pragma_user_version)"
+  sql "SELECT 'raw events', count(*) FROM events"
+  show_states
+  info "nodes (name, seq, batches, events, rejected, last seen):"
+  sql "SELECT name, seq, batches, events, rejected, datetime(last_seen / 1000000, 'unixepoch') FROM nodes" \
+    | sed 's/^/      /'
+  info "export: $(export_json)"
+}
+
+cmd_list() {
+  for t in $(printf '%s\n' "${!TESTS[@]}" | sort -V); do printf '%-6s %s\n' "$t" "${TESTS[$t]}"; done
+}
+
+cmd_run() {
+  [[ $# -gt 0 ]] || die "which test? (list shows them)"
+  local list=("$@")
+  [[ $1 == all ]] && mapfile -t list < <(printf '%s\n' "${!TESTS[@]}" | grep -v -e ST-18 -e ST-21 | sort -V)
+  for t in "${list[@]}"; do
+    t=${t^^}
+    [[ -n ${TESTS[$t]:-} ]] || die "unknown test $t"
+    title "$t: ${TESTS[$t]}"
+    "test_$t"
+  done
+  title "Result: $PASSED passed, $FAILED failed"
+  [[ $FAILED == 0 ]]
+}
+
+case "${1:-}" in
+  setup) cmd_setup ;;
+  build) cmd_build ;;
+  list) cmd_list ;;
+  run) shift; cmd_run "$@" ;;
+  reset) reset_all; info "clean state, configuration: $MOD_CONF, $STATD_CONF" ;;
+  summary) cmd_summary ;;
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
