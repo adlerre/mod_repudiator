@@ -12,6 +12,7 @@
 
 #define STATD_DEFAULT_CONFIG        "/etc/repudiator-statd.conf"
 #define STATD_DEFAULT_LISTEN        "0.0.0.0:9600"
+#define STATD_DEFAULT_API_LISTEN    "127.0.0.1:9601"
 #define STATD_DEFAULT_DATABASE      "/var/lib/repudiator-statd/stats.db"
 #define STATD_MIN_SECRET            32
 
@@ -34,6 +35,8 @@ typedef struct {
     const char *path;
     const char *listenName;
     apr_sockaddr_t *listen;
+    const char *apiListenName;
+    apr_sockaddr_t *apiListen;
     const char *database;
     int rawRetention;    // days
     int minuteRetention; // days
@@ -55,17 +58,17 @@ static statd_node_t *findNode(const char *name, const size_t len) {
     return NULL;
 }
 
-static const char *parseListen(apr_pool_t *p, const char *value) {
+static const char *parseListen(apr_pool_t *p, const char *value, apr_sockaddr_t **addr, const char **name) {
     char *host = NULL;
     char *scope = NULL;
     apr_port_t port = 0;
     if (apr_parse_addr_port(&host, &scope, &port, value, p) != APR_SUCCESS || host == NULL || port == 0) {
         return "expected host:port";
     }
-    if (apr_sockaddr_info_get(&statd_cfg.listen, host, APR_UNSPEC, port, 0, p) != APR_SUCCESS) {
+    if (apr_sockaddr_info_get(addr, host, APR_UNSPEC, port, 0, p) != APR_SUCCESS) {
         return "can't resolve the address";
     }
-    statd_cfg.listenName = apr_pstrdup(p, value);
+    *name = apr_pstrdup(p, value);
     return NULL;
 }
 
@@ -107,7 +110,10 @@ static const char *parseDirective(apr_pool_t *p, char **args, const int argc) {
     }
     const char *value = args[1];
     if (strcasecmp(key, "Listen") == 0) {
-        return parseListen(p, value);
+        return parseListen(p, value, &statd_cfg.listen, &statd_cfg.listenName);
+    }
+    if (strcasecmp(key, "ApiListen") == 0) {
+        return parseListen(p, value, &statd_cfg.apiListen, &statd_cfg.apiListenName);
     }
     if (strcasecmp(key, "Database") == 0) {
         statd_cfg.database = apr_pstrdup(p, value);
@@ -185,7 +191,10 @@ static const char *loadConfig(apr_pool_t *p, const char *path) {
     fclose(f);
 
     if (err == NULL && statd_cfg.listen == NULL) {
-        err = parseListen(p, STATD_DEFAULT_LISTEN);
+        err = parseListen(p, STATD_DEFAULT_LISTEN, &statd_cfg.listen, &statd_cfg.listenName);
+    }
+    if (err == NULL && statd_cfg.apiListen == NULL) {
+        err = parseListen(p, STATD_DEFAULT_API_LISTEN, &statd_cfg.apiListen, &statd_cfg.apiListenName);
     }
     if (err == NULL && statd_cfg.nodes->nelts == 0) {
         err = apr_psprintf(p, "%s: no Node configured", path);

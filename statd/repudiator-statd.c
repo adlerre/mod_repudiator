@@ -9,7 +9,7 @@
 // GNU General Public License for more details.
 
 // repudiator-statd: statistics server of mod_repudiator. Receives the signed event batches of the nodes and stores
-// them in SQLite as raw events and aggregates. Built as one translation unit from the files below.
+// them in SQLite as raw events and aggregates, and serves them over an HTTP API. Built as one translation unit from the files below.
 
 #include <errno.h>
 #include <signal.h>
@@ -22,6 +22,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <sys/socket.h>
+
+#include <microhttpd.h>
 #include <sqlite3.h>
 
 #include "apr.h"
@@ -75,6 +78,7 @@ static void logMsg(const int level, const char *fmt, ...) {
 #include "topk.c"
 #include "aggregate.c"
 #include "receive.c"
+#include "api.c"
 
 static void onSignal(__attribute__((unused)) int sig) {
     statd_stop = 1;
@@ -135,12 +139,12 @@ int main(int argc, const char *const argv[]) {
         return 1;
     }
     if (testOnly) {
-        printf("%s: OK (%d nodes, listen %s, database %s)\n", configPath, statd_cfg.nodes->nelts,
-               statd_cfg.listenName, statd_cfg.database);
+        printf("%s: OK (%d nodes, listen %s, api %s, database %s)\n", configPath, statd_cfg.nodes->nelts,
+               statd_cfg.listenName, statd_cfg.apiListenName, statd_cfg.database);
         return 0;
     }
 
-    if (storeOpen(statd_cfg.database) != 0 || aggregateOpen() != 0 || receiveOpen() != 0) {
+    if (storeOpen(statd_cfg.database) != 0 || aggregateOpen() != 0 || receiveOpen() != 0 || apiStart() != 0) {
         return 1;
     }
 
@@ -159,6 +163,7 @@ int main(int argc, const char *const argv[]) {
         storeTick(now);
     }
 
+    apiStop();
     receiveShutdown();
     aggregateShutdown(apr_time_now());
     storeClose();
