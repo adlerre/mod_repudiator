@@ -60,6 +60,8 @@
 #include "shm_table.c"
 #include "shm_ring.c"
 #include "sha256.c"
+#include "hmac.c"
+#include "stats_batch.c"
 
 #include "pow_template.c"
 #include "state_template.c"
@@ -667,12 +669,8 @@ static apr_status_t headersErrorFilter(ap_filter_t *f, apr_bucket_brigade *in);
 
 static int countLeadingZeroBits(const uint8_t *hash, size_t nbytes);
 
-static void hmacSha256(const unsigned char *key, size_t keyLen, const unsigned char *msg, size_t msgLen,
-                       uint8_t out[SHA256_BYTES_SIZE]);
-
 static int powHmacHex(const repudiator_config_t *cfg, const char *msg, char out[SHA256_HEX_SIZE]);
 
-static int constTimeEquals(const char *a, const char *b, size_t n);
 
 static void powGenerateRandomChallenge(char *challenge, size_t bytes);
 
@@ -2588,33 +2586,6 @@ int countLeadingZeroBits(const uint8_t *hash, size_t nbytes) {
     return zeroBits;
 }
 
-// HMAC-SHA256 (RFC 2104)
-static void hmacSha256(const unsigned char *key, size_t keyLen, const unsigned char *msg, const size_t msgLen,
-                       uint8_t out[SHA256_BYTES_SIZE]) {
-    uint8_t k[64] = {0};
-    uint8_t pad[64];
-    uint8_t inner[SHA256_BYTES_SIZE];
-    sha256 sha;
-
-    if (keyLen > sizeof(k)) {
-        sha256_bytes(key, keyLen, k);
-    } else if (keyLen > 0) {
-        memcpy(k, key, keyLen);
-    }
-
-    for (size_t i = 0; i < sizeof(pad); i++) pad[i] = k[i] ^ 0x36;
-    sha256_init(&sha);
-    sha256_append(&sha, pad, sizeof(pad));
-    sha256_append(&sha, msg, msgLen);
-    sha256_finalize_bytes(&sha, inner);
-
-    for (size_t i = 0; i < sizeof(pad); i++) pad[i] = k[i] ^ 0x5c;
-    sha256_init(&sha);
-    sha256_append(&sha, pad, sizeof(pad));
-    sha256_append(&sha, inner, sizeof(inner));
-    sha256_finalize_bytes(&sha, out);
-}
-
 // Hex encoded HMAC of msg. The key is the configured passphrase, otherwise the random per-start secret.
 // Returns 0 on success, -1 if no key is available.
 static int powHmacHex(const repudiator_config_t *cfg, const char *msg, char out[SHA256_HEX_SIZE]) {
@@ -2642,14 +2613,6 @@ static int powHmacHex(const repudiator_config_t *cfg, const char *msg, char out[
     out[SHA256_HEX_SIZE - 1] = '\0';
 
     return 0;
-}
-
-static int constTimeEquals(const char *a, const char *b, const size_t n) {
-    unsigned char diff = 0;
-    for (size_t i = 0; i < n; i++) {
-        diff |= (unsigned char) a[i] ^ (unsigned char) b[i];
-    }
-    return diff == 0;
 }
 
 // Signature over all security relevant parts of a challenge token. The difficulty is not part of it because the
@@ -4387,6 +4350,9 @@ static const command_rec configCmds[] = {
 
     AP_INIT_TAKE1("RepudiatorStatsAnonymize", setStatsAnonymize, NULL, RSRC_CONF,
                   "Export the client IP as is (Off), truncated to /24 or /48 (truncate) or as HMAC (hmac)"),
+
+    AP_INIT_TAKE1("RepudiatorStatsSecret", setStatsSecret, NULL, RSRC_CONF,
+                  "Key of this node at repudiator-statd, at least 32 characters: events are sent as signed batches"),
 
     AP_INIT_TAKE1("RepudiatorStatsAnonymizeSecret", setStatsAnonymizeSecret, NULL, RSRC_CONF,
                   "Key of RepudiatorStatsAnonymize hmac, at least 32 characters"),

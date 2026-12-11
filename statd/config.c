@@ -1,0 +1,184 @@
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+
+// Configuration file of repudiator-statd: one directive per line, "#" starts a comment
+
+#define STATD_DEFAULT_CONFIG        "/etc/repudiator-statd.conf"
+#define STATD_DEFAULT_LISTEN        "0.0.0.0:9600"
+#define STATD_DEFAULT_DATABASE      "/var/lib/repudiator-statd/stats.db"
+#define STATD_MIN_SECRET            32
+
+// A node that may send events, with the state of its stream
+typedef struct {
+    const char *name;
+    const char *secret;
+    // Last accepted batch: a batch is only accepted if (epoch, seq) is greater
+    uint64_t epoch;
+    uint64_t seq;
+    apr_time_t lastSeen;
+    char address[64];
+    uint64_t batches;
+    uint64_t events;
+    uint64_t rejected;
+    int dirty; // changed since the last commit
+} statd_node_t;
+
+typedef struct {
+    const char *path;
+    const char *listenName;
+    apr_sockaddr_t *listen;
+    const char *database;
+    int rawRetention;    // days
+    double rawSample;    // share of the unremarkable events that are kept as raw events
+    int maxConnections;
+    apr_array_header_t *nodes; // statd_node_t
+} statd_config_t;
+
+static statd_config_t statd_cfg;
+
+static statd_node_t *findNode(const char *name, const size_t len) {
+    for (int i = 0; i < statd_cfg.nodes->nelts; ++i) {
+        statd_node_t *node = &APR_ARRAY_IDX(statd_cfg.nodes, i, statd_node_t);
+        if (strlen(node->name) == len && memcmp(node->name, name, len) == 0) {
+            return node;
+        }
+    }
+    return NULL;
+}
+
+static const char *parseListen(apr_pool_t *p, const char *value) {
+    char *host = NULL;
+    char *scope = NULL;
+    apr_port_t port = 0;
+    if (apr_parse_addr_port(&host, &scope, &port, value, p) != APR_SUCCESS || host == NULL || port == 0) {
+        return "expected host:port";
+    }
+    if (apr_sockaddr_info_get(&statd_cfg.listen, host, APR_UNSPEC, port, 0, p) != APR_SUCCESS) {
+        return "can't resolve the address";
+    }
+    statd_cfg.listenName = apr_pstrdup(p, value);
+    return NULL;
+}
+
+static const char *parseInt(const char *value, const long min, const long max, int *out) {
+    char *end;
+    errno = 0;
+    const long v = strtol(value, &end, 10);
+    if (errno || *end != '\0' || v < min || v > max) {
+        return "invalid number";
+    }
+    *out = (int) v;
+    return NULL;
+}
+
+static const char *parseDirective(apr_pool_t *p, char **args, const int argc) {
+    const char *key = args[0];
+    if (strcasecmp(key, "Node") == 0) {
+        if (argc != 3) {
+            return "expected Node name secret";
+        }
+        if (strlen(args[1]) > STATS_BATCH_MAX_NODE) {
+            return "node name too long";
+        }
+        if (strlen(args[2]) < STATD_MIN_SECRET) {
+            return apr_psprintf(p, "secret needs at least %d characters", STATD_MIN_SECRET);
+        }
+        if (findNode(args[1], strlen(args[1])) != NULL) {
+            return "node configured twice";
+        }
+        statd_node_t *node = apr_array_push(statd_cfg.nodes);
+        memset(node, 0, sizeof(*node));
+        node->name = apr_pstrdup(p, args[1]);
+        node->secret = apr_pstrdup(p, args[2]);
+        return NULL;
+    }
+
+    if (argc != 2) {
+        return "expected one value";
+    }
+    const char *value = args[1];
+    if (strcasecmp(key, "Listen") == 0) {
+        return parseListen(p, value);
+    }
+    if (strcasecmp(key, "Database") == 0) {
+        statd_cfg.database = apr_pstrdup(p, value);
+        return NULL;
+    }
+    if (strcasecmp(key, "RawRetention") == 0) {
+        return parseInt(value, 1, 3650, &statd_cfg.rawRetention);
+    }
+    if (strcasecmp(key, "MaxConnections") == 0) {
+        return parseInt(value, 1, 4096, &statd_cfg.maxConnections);
+    }
+    if (strcasecmp(key, "RawSample") == 0) {
+        char *end;
+        errno = 0;
+        const double v = strtod(value, &end);
+        if (errno || *end != '\0' || !(v >= 0.0 && v <= 1.0)) {
+            return "expected 0 to 1";
+        }
+        statd_cfg.rawSample = v;
+        return NULL;
+    }
+    return "unknown directive";
+}
+
+// Reads the configuration. Returns NULL or an error message.
+static const char *loadConfig(apr_pool_t *p, const char *path) {
+    memset(&statd_cfg, 0, sizeof(statd_cfg));
+    statd_cfg.path = path;
+    statd_cfg.database = STATD_DEFAULT_DATABASE;
+    statd_cfg.rawRetention = 7;
+    statd_cfg.rawSample = 0.01;
+    statd_cfg.maxConnections = 64;
+    statd_cfg.nodes = apr_array_make(p, 8, sizeof(statd_node_t));
+
+    FILE *f = fopen(path, "r");
+    if (f == NULL) {
+        return apr_psprintf(p, "%s: %s", path, strerror(errno));
+    }
+
+    char line[4096];
+    int lineNo = 0;
+    const char *err = NULL;
+    while (err == NULL && fgets(line, sizeof(line), f) != NULL) {
+        ++lineNo;
+        char *hash = strchr(line, '#');
+        if (hash != NULL) {
+            *hash = '\0';
+        }
+        char *args[4];
+        int argc = 0;
+        char *save = NULL;
+        for (char *tok = strtok_r(line, " \t\r\n", &save); tok != NULL; tok = strtok_r(NULL, " \t\r\n", &save)) {
+            if (argc == 4) {
+                argc = 5;
+                break;
+            }
+            args[argc++] = tok;
+        }
+        if (argc == 0) {
+            continue;
+        }
+        const char *msg = argc > 4 ? "too many values" : parseDirective(p, args, argc);
+        if (msg != NULL) {
+            err = apr_psprintf(p, "%s:%d: %s: %s", path, lineNo, args[0], msg);
+        }
+    }
+    fclose(f);
+
+    if (err == NULL && statd_cfg.listen == NULL) {
+        err = parseListen(p, STATD_DEFAULT_LISTEN);
+    }
+    if (err == NULL && statd_cfg.nodes->nelts == 0) {
+        err = apr_psprintf(p, "%s: no Node configured", path);
+    }
+    return err;
+}
