@@ -1673,6 +1673,7 @@ One JSON object per line:
 | `reputation`    | Reputation used for the decision, `null` for requests of the POW challenge and token limits              |
 | `abuse`         | Abuse reputation of the client; connections: the penalty of the event                                    |
 | `flags`         | Only if set: `token`, `powPassed` (passed the challenge), `powSolved`, `powFailed` (client check failed)  |
+| `sample`        | Only for sampled requests: the share that is exported (`RepudiatorStatsSample`, `RepudiatorStatsSamplePOW`) |
 
 Strings are truncated without cutting a UTF-8 sequence; invalid UTF-8 is
 replaced by U+FFFD, so every line is valid JSON.
@@ -1724,7 +1725,8 @@ RepudiatorStatsServer 10.0.0.10:9600
 #### `RepudiatorStatsSample`
 
 Share of the `OK` requests that are exported (`0` to `1`). Requests with an
-abuse reputation are always exported. Default: `1`.
+abuse reputation are always exported. Default: `1`. The exported events carry
+the share in the field `sample`, so the receiver can scale them up.
 
 #### `RepudiatorStatsSamplePOW`
 
@@ -1776,12 +1778,13 @@ RepudiatorStatsSecret ${REPUDIATOR_STATS_SECRET}
 `repudiator-statd` receives the events of all nodes and stores them in SQLite.
 It is a standalone service and can run on any host the nodes can reach.
 
-> **Status:** receiving and storing raw events. Aggregation, the API and the
-> dashboard are in progress.
+> **Status:** receiving, raw events and aggregates. The API and the dashboard
+> are in progress.
 
 ### Building
 
-Needs the development files of APR and SQLite (`apr-devel`, `sqlite-devel`):
+Needs the development files of APR and SQLite 3.25 or later (`apr-devel`,
+`sqlite-devel`; Rocky Linux 8 has 3.26):
 
 ```sh
 make -C statd
@@ -1805,6 +1808,8 @@ One directive per line, `#` starts a comment (see
 | `Node name secret`    | –                                    | A node that may send: its host name and `RepudiatorStatsSecret`     |
 | `RawRetention days`   | `7`                                  | Days the raw events are kept                                        |
 | `RawSample share`     | `0.01`                               | Share of the `OK` and `POW` events without abuse kept as raw events |
+| `MinuteRetention days`| `7`                                  | Days the aggregates per minute are kept                             |
+| `HourRetention days`  | `90`                                 | Days the aggregates per hour are kept                               |
 | `MaxConnections n`    | `64`                                 | Connections at the same time                                        |
 
 At least one `Node` is required. The node name is the host name of the node
@@ -1845,6 +1850,46 @@ Raw events older than `RawRetention` days are deleted once an hour.
 ```sh
 sqlite3 /var/lib/repudiator-statd/stats.db \
   "SELECT datetime(time / 1000000, 'unixepoch'), node, state, ip, uri FROM events ORDER BY time DESC LIMIT 20"
+```
+
+### Aggregates
+
+All events, not only the kept raw events, are counted by the minute of their
+`time`. Events of sampled requests (field `sample`) count `1 / sample`, so the
+counts are estimates of all requests. `time` is the start of the minute or hour
+in seconds since 1970 (UTC).
+
+| Table           | Content                                                                                       |
+|-----------------|-----------------------------------------------------------------------------------------------|
+| `counts_minute` | Per minute, node, `vhost`, `backend`, `token`, `kind`, `state` and `status`: `count` (scaled), `events` (received), `bytes` and `duration` (sums, scaled); missing values are empty strings |
+| `top_minute`    | Per minute and dimension (`ip`, `asn`, `country`, `path`, `ua`): the 50 most frequent keys with `count`, `acted` (part the module acted on: everything but `OK` requests) and `error` |
+| `counts_hour`, `top_hour` | The minutes summed up per hour; top lists with 100 entries per dimension            |
+
+The top lists are counted with the Space-Saving algorithm: at most 1000 keys
+per dimension and minute are held in memory, however many addresses an attack
+uses. A key with more than a thousandth of the events of the minute is never
+dropped, and its real count lies between `count - error` and `count`.
+The hourly lists add up the minute lists and so underestimate keys that are
+frequent over the hour but rarely in a minute's top 50. For the exact view of
+what the module acted on, query the raw events. `path` is the URI without query
+string, with segments that are ids (digits only, or at least 16 hex digits and
+dashes such as UUIDs) replaced by `{id}`: `/user/123/edit` becomes
+`/user/{id}/edit`.
+
+The counters are written with every commit and the top lists of a minute 5
+seconds after it ended. An hour is summed up 2 minutes after it ended, and
+again if events for it arrive later (e.g. a node's backlog). Events older than
+`MinuteRetention` aren't counted. Minutes older than `MinuteRetention` and
+hours older than `HourRetention` days are deleted once an hour.
+
+```sh
+# requests per state in the last hour
+sqlite3 /var/lib/repudiator-statd/stats.db \
+  "SELECT state, round(sum(count)) FROM counts_minute WHERE time >= strftime('%s', 'now') - 3600 GROUP BY state"
+# top client addresses of the last hour
+sqlite3 /var/lib/repudiator-statd/stats.db \
+  "SELECT key, round(sum(count)), round(sum(acted)) FROM top_minute WHERE dim = 'ip'
+   AND time >= strftime('%s', 'now') - 3600 GROUP BY key ORDER BY 2 DESC LIMIT 20"
 ```
 
 ## Logging

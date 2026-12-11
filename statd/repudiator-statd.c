@@ -9,7 +9,7 @@
 // GNU General Public License for more details.
 
 // repudiator-statd: statistics server of mod_repudiator. Receives the signed event batches of the nodes and stores
-// them in SQLite. Built as one translation unit from the files below.
+// them in SQLite as raw events and aggregates. Built as one translation unit from the files below.
 
 #include <errno.h>
 #include <signal.h>
@@ -27,6 +27,7 @@
 #include "apr.h"
 #include "apr_general.h"
 #include "apr_getopt.h"
+#include "apr_hash.h"
 #include "apr_network_io.h"
 #include "apr_poll.h"
 #include "apr_pools.h"
@@ -71,6 +72,8 @@ static void logMsg(const int level, const char *fmt, ...) {
 
 #include "config.c"
 #include "store.c"
+#include "topk.c"
+#include "aggregate.c"
 #include "receive.c"
 
 static void onSignal(__attribute__((unused)) int sig) {
@@ -137,7 +140,7 @@ int main(int argc, const char *const argv[]) {
         return 0;
     }
 
-    if (storeOpen(statd_cfg.database) != 0 || receiveOpen() != 0) {
+    if (storeOpen(statd_cfg.database) != 0 || aggregateOpen() != 0 || receiveOpen() != 0) {
         return 1;
     }
 
@@ -151,10 +154,13 @@ int main(int argc, const char *const argv[]) {
 
     while (!statd_stop) {
         receivePoll(apr_time_from_msec(500));
-        storeTick(apr_time_now());
+        const apr_time_t now = apr_time_now();
+        aggregateTick(now);
+        storeTick(now);
     }
 
     receiveShutdown();
+    aggregateShutdown(apr_time_now());
     storeClose();
     logMsg(LOG_NOTICE, "repudiator-statd stopped");
     return 0;

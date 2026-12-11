@@ -36,6 +36,8 @@ typedef struct {
     apr_sockaddr_t *listen;
     const char *database;
     int rawRetention;    // days
+    int minuteRetention; // days
+    int hourRetention;   // days
     double rawSample;    // share of the unremarkable events that are kept as raw events
     int maxConnections;
     apr_array_header_t *nodes; // statd_node_t
@@ -114,6 +116,12 @@ static const char *parseDirective(apr_pool_t *p, char **args, const int argc) {
     if (strcasecmp(key, "RawRetention") == 0) {
         return parseInt(value, 1, 3650, &statd_cfg.rawRetention);
     }
+    if (strcasecmp(key, "MinuteRetention") == 0) {
+        return parseInt(value, 1, 365, &statd_cfg.minuteRetention);
+    }
+    if (strcasecmp(key, "HourRetention") == 0) {
+        return parseInt(value, 1, 3650, &statd_cfg.hourRetention);
+    }
     if (strcasecmp(key, "MaxConnections") == 0) {
         return parseInt(value, 1, 4096, &statd_cfg.maxConnections);
     }
@@ -136,6 +144,8 @@ static const char *loadConfig(apr_pool_t *p, const char *path) {
     statd_cfg.path = path;
     statd_cfg.database = STATD_DEFAULT_DATABASE;
     statd_cfg.rawRetention = 7;
+    statd_cfg.minuteRetention = 7;
+    statd_cfg.hourRetention = 90;
     statd_cfg.rawSample = 0.01;
     statd_cfg.maxConnections = 64;
     statd_cfg.nodes = apr_array_make(p, 8, sizeof(statd_node_t));

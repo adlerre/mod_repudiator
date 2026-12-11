@@ -144,37 +144,17 @@ static void receiveReject(statd_conn_t *c, statd_node_t *node, const char *reaso
 }
 
 // Raw events kept: everything the module acted on, the rest as a sample
-static int receiveKeepRaw(const JsonValue *ev) {
-    const char *kind = NULL;
-    const char *state = NULL;
-    double abuse = 0.0;
-    int powFailed = 0;
-    for (size_t i = 0; i < ev->objectValue.count; ++i) {
-        const char *key = ev->objectValue.pairs[i].key;
-        const JsonValue *v = ev->objectValue.pairs[i].value;
-        if (strcmp(key, "kind") == 0 && v->type == TYPE_STRING) {
-            kind = v->stringValue;
-        } else if (strcmp(key, "state") == 0 && v->type == TYPE_STRING) {
-            state = v->stringValue;
-        } else if (strcmp(key, "abuse") == 0 && v->type == TYPE_NUMBER) {
-            abuse = v->numberValue;
-        } else if (strcmp(key, "flags") == 0 && v->type == TYPE_ARRAY) {
-            for (size_t f = 0; f < v->arrayValue.count; ++f) {
-                const JsonValue *item = v->arrayValue.items[f];
-                powFailed |= item->type == TYPE_STRING && strcmp(item->stringValue, "powFailed") == 0;
-            }
-        }
-    }
-
-    if (kind == NULL || strcmp(kind, "request") != 0 || abuse != 0.0 || powFailed
-        || (state != NULL && strcmp(state, "OK") != 0 && strcmp(state, "POW") != 0)) {
+static int receiveKeepRaw(const statd_event_t *e) {
+    if (strcmp(e->kind, "request") != 0 || e->abuse != 0.0 || e->powFailed
+        || (strcmp(e->state, "OK") != 0 && strcmp(e->state, "POW") != 0)) {
         return 1;
     }
     return statd_cfg.rawSample >= 1.0 || (double) rand() / ((double) RAND_MAX + 1.0) < statd_cfg.rawSample;
 }
 
-// Stores the events of a verified payload (JSON lines). Returns the number of lines that weren't valid events.
-static unsigned int receivePayload(statd_node_t *node, char *payload, const size_t len) {
+// Counts and stores the events of a verified payload (JSON lines). Returns the number of lines that weren't valid
+// events.
+static unsigned int receivePayload(statd_node_t *node, char *payload, const size_t len, const apr_time_t now) {
     unsigned int invalid = 0;
     char *end = payload + len;
     for (char *line = payload; line < end;) {
@@ -186,10 +166,14 @@ static unsigned int receivePayload(statd_node_t *node, char *payload, const size
         *nl = '\0';
 
         JsonValue *ev = parseJson(line);
-        if (ev == NULL || ev->type != TYPE_OBJECT) {
+        statd_event_t e;
+        if (ev == NULL || ev->type != TYPE_OBJECT || eventExtract(ev, &e) != 0) {
             ++invalid;
-        } else if (receiveKeepRaw(ev) && storeEvent(node, ev) != 0) {
-            ++invalid;
+        } else {
+            aggregateEvent(node, &e, now);
+            if (receiveKeepRaw(&e)) {
+                storeEvent(node, ev);
+            }
         }
         freeJsonValue(ev);
         line = nl + 1;
@@ -248,7 +232,7 @@ static int receiveBatches(statd_conn_t *c, const apr_time_t now) {
 
         storeBegin(now);
         const unsigned int invalid =
-            receivePayload(node, (char *) p + STATS_BATCH_HEADER + b.nodeLen, b.payloadLen);
+            receivePayload(node, (char *) p + STATS_BATCH_HEADER + b.nodeLen, b.payloadLen, now);
         if (invalid > 0) {
             logMsg(LOG_WARNING, "node %s sent %u invalid events in batch %" APR_UINT64_T_FMT, node->name, invalid,
                    (apr_uint64_t) b.seq);
