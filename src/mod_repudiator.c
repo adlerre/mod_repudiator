@@ -2278,10 +2278,11 @@ static int accessChecker(request_rec *r) {
                     req->reputation != req->ownReputation ? req->reputation : 0.0
                 );
 
+                // Before the body: a page larger than the output buffer sends the headers while it is written
+                r->status = repState == REP_WARN ? cfg->warnHttpReply : cfg->blockHttpReply;
                 ap_set_content_type(r, "text/html");
                 writeTemplate(r, cfg->stateTemplate, json);
 
-                r->status = repState == REP_WARN ? cfg->warnHttpReply : cfg->blockHttpReply;
                 apr_table_setn(r->notes, NOTE_REJECTED, "1");
 
                 updateStats();
