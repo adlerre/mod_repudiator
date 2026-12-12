@@ -6,7 +6,9 @@
     "build": "webpack --config ./templates/webpack-config.js --mode production",
     "watch": "webpack --config ./templates/webpack-config.js --mode development --watch",
     "pow_template": "node ./templates/hexembed.js ./dist/pow.html src/pow_template.c",
-    "state_template": "node ./templates/hexembed.js ./dist/state.html src/state_template.c"
+    "state_template": "node ./templates/hexembed.js ./dist/state.html src/state_template.c",
+    "dashboard": "webpack --config ./dashboard/webpack-config.js --mode production",
+    "dashboard:watch": "webpack --config ./dashboard/webpack-config.js --mode development --watch"
   },
   "private": true,
   "browser": [

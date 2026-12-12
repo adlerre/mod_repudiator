@@ -1,0 +1,124 @@
+<!--
+  ~ This program is free software; you can use it, redistribute it
+  ~ and / or modify it under the terms of the GNU General Public License
+  ~ (GPL) as published by the Free Software Foundation; either version 3
+  ~ of the License or (at your option) any later version.
+  ~
+  ~ This program is distributed in the hope that it will be useful, but
+  ~ WITHOUT ANY WARRANTY; without even the implied warranty of
+  ~ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  ~ GNU General Public License for more details.
+  -->
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <!-- Base URL of the repudiator-statd API, relative to this page -->
+    <meta name="repudiator-api" content="api/">
+    <title><%= htmlWebpackPlugin.options.title %></title>
+</head>
+<body>
+<header class="dash-header">
+    <a class="logo" href="https://github.com/adlerre/mod_repudiator" target="_blank" rel="noopener"
+       title="mod_repudiator at GitHub"></a>
+    <h1>mod_repudiator <span class="text-muted" data-i18n="title"></span></h1>
+    <div class="dash-controls">
+        <div class="range" role="group" data-i18n-title="range.label">
+            <button type="button" data-range="3600" data-i18n="range.1h"></button>
+            <button type="button" data-range="21600" data-i18n="range.6h"></button>
+            <button type="button" data-range="86400" data-i18n="range.24h"></button>
+            <button type="button" data-range="604800" data-i18n="range.7d"></button>
+            <button type="button" data-range="2592000" data-i18n="range.30d"></button>
+        </div>
+        <label class="refresh"><input type="checkbox" id="auto-refresh" checked> <span
+                data-i18n="autoRefresh"></span></label>
+        <span id="updated" class="text-muted"></span>
+    </div>
+</header>
+
+<main>
+    <div id="error" class="alert" hidden></div>
+
+    <section>
+        <h2 data-i18n="nodes.title"></h2>
+        <div class="table-wrap">
+            <table class="table" id="nodes">
+                <thead>
+                <tr>
+                    <th data-i18n="nodes.name"></th>
+                    <th data-i18n="nodes.status"></th>
+                    <th data-i18n="nodes.lastSeen"></th>
+                    <th data-i18n="nodes.address"></th>
+                    <th class="num" data-i18n="nodes.events"></th>
+                    <th class="num" data-i18n="nodes.batches"></th>
+                    <th class="num" data-i18n="nodes.rejected"></th>
+                </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+    </section>
+
+    <section>
+        <h2 data-i18n="summary.title"></h2>
+        <div id="tiles" class="tiles"></div>
+        <h3 data-i18n="summary.chart"></h3>
+        <div id="chart-state"></div>
+    </section>
+
+    <section>
+        <h2 data-i18n="breakdown.title"></h2>
+        <label class="field"><span data-i18n="breakdown.by"></span>
+            <select id="group-by">
+                <option value="node" data-i18n="breakdown.dims.node"></option>
+                <option value="vhost" data-i18n="breakdown.dims.vhost"></option>
+                <option value="backend" data-i18n="breakdown.dims.backend"></option>
+                <option value="status" data-i18n="breakdown.dims.status"></option>
+                <option value="kind" data-i18n="breakdown.dims.kind"></option>
+            </select>
+        </label>
+        <div id="chart-group"></div>
+    </section>
+
+    <section>
+        <h2 data-i18n="top.title"></h2>
+        <p class="hint" data-i18n="top.note"></p>
+        <div class="top-grid">
+            <div class="card" data-dim="ip"><h3 data-i18n="top.dims.ip"></h3>
+                <div class="top-list"></div>
+            </div>
+            <div class="card" data-dim="asn"><h3 data-i18n="top.dims.asn"></h3>
+                <div class="top-list"></div>
+            </div>
+            <div class="card" data-dim="country"><h3 data-i18n="top.dims.country"></h3>
+                <div class="top-list"></div>
+            </div>
+            <div class="card" data-dim="path"><h3 data-i18n="top.dims.path"></h3>
+                <div class="top-list"></div>
+            </div>
+            <div class="card wide" data-dim="ua"><h3 data-i18n="top.dims.ua"></h3>
+                <div class="top-list"></div>
+            </div>
+        </div>
+    </section>
+
+    <section id="drilldown">
+        <h2 data-i18n="ip.title"></h2>
+        <form id="ip-form" class="field">
+            <input id="ip-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="ip.placeholder">
+            <button type="submit" data-i18n="ip.show"></button>
+        </form>
+        <p class="hint" data-i18n="ip.hint"></p>
+        <div id="ip-result"></div>
+    </section>
+
+    <section>
+        <h2 data-i18n="tokens.title"></h2>
+        <div id="tokens"></div>
+    </section>
+</main>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noImplicitAny": true,
+    "module": "es2020",
+    "target": "es2020",
+    "lib": [
+      "dom",
+      "es2020"
+    ],
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "rootDir": "./src"
+  }
+}

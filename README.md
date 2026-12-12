@@ -1778,8 +1778,8 @@ RepudiatorStatsSecret ${REPUDIATOR_STATS_SECRET}
 `repudiator-statd` receives the events of all nodes and stores them in SQLite.
 It is a standalone service and can run on any host the nodes can reach.
 
-> **Status:** receiving, raw events, aggregates and the HTTP API. The
-> dashboard is in progress.
+> **Status:** receiving, raw events, aggregates, the HTTP API and the
+> dashboard. Packages (RPM, systemd, SELinux) are in progress.
 
 ### Building
 
@@ -1932,6 +1932,49 @@ curl -s "http://127.0.0.1:9601/api/timeseries?from=$(($(date +%s) - 86400))&by=n
 curl -s 'http://127.0.0.1:9601/api/events?state=BLOCK&limit=20' | jq
 ```
 
+### Dashboard
+
+The dashboard is a static page (HTML, JavaScript, CSS) that reads the API.
+It shows the nodes, the events by state over time with totals, a breakdown by
+node, virtual host, backend, status or kind, the top lists, the raw events of
+one address and the use of the tokens; in German or English after the
+browser's language, light or dark after the system setting. It refreshes every
+30 seconds.
+
+Build it with the template tool chain (Node.js) into `dist/dashboard`:
+
+```sh
+npm install
+npm run dashboard
+```
+
+The sources are in `dashboard/src` and can be adapted. The page loads the API
+from `api/` relative to its own address (`<meta name="repudiator-api">` in
+`index.html` changes it), so serve both under one path, e.g. with the files in
+`/usr/share/repudiator-statd/dashboard`:
+
+```apache
+Alias /stats/ /usr/share/repudiator-statd/dashboard/
+ProxyPass /stats/api/ http://127.0.0.1:9601/api/
+
+<Location /stats/>
+    AuthType Basic
+    AuthName "Statistics"
+    AuthUserFile /etc/httpd/stats.htpasswd
+    Require valid-user
+</Location>
+<Directory /usr/share/repudiator-statd/dashboard>
+    Require all granted
+</Directory>
+```
+
+`Require all granted` in `<Directory>` only lets Apache serve the files; the
+`<Location>` with `Require valid-user` still applies to every request under
+`/stats/`, including the API.
+
+Everything the page shows from the API is inserted as text, never as HTML:
+user agents, paths and host names come from clients.
+
 ## Logging
 
 The module logs reputation decisions through the Apache error log.
@@ -2021,6 +2064,7 @@ Adjust `logpath` for systems where Apache uses a different error-log location.
 │   ├── sha256.c
 │   └── pow_template.c, state_template.c   # generated, not in the repository
 ├── statd/                      # statistics server repudiator-statd (make -C statd)
+├── dashboard/                  # dashboard of repudiator-statd (TypeScript, SCSS; npm run dashboard)
 ├── templates/                  # POW and state pages (TypeScript, SCSS), hexembed.js
 ├── conf/
 │   ├── mod_repudiator.conf     # example configuration
