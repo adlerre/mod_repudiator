@@ -51,6 +51,8 @@ allow httpd_t repudiator_stats_port_t:tcp_socket name_connect;
 type repudiator_statd_t;
 type repudiator_statd_exec_t;
 init_daemon_domain(repudiator_statd_t, repudiator_statd_exec_t)
+# The unit sets NoNewPrivileges (also implied by its SystemCallFilter): allow the transition from init_t under it
+init_nnp_daemon_domain(repudiator_statd_t)
 
 type repudiator_statd_etc_t;
 files_config_file(repudiator_statd_etc_t)
