@@ -580,6 +580,26 @@ static api_result_t apiHandler(__attribute__((unused)) void *cls, struct MHD_Con
     return apiRespond(conn, status, type, &b);
 }
 
+// Returns a listening socket or -1 with errno set
+static int apiListenSocket(const apr_sockaddr_t *sa) {
+    int fd = socket(sa->family == APR_INET6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    if (sa->family == APR_INET6) {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on)); // like MHD_USE_IPv6 without dual stack
+    }
+    if (bind(fd, (const struct sockaddr *) &sa->sa, (socklen_t) sa->salen) != 0 || listen(fd, SOMAXCONN) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
 static int apiStart(void) {
     // Own allocator: the pools of the API thread share nothing with those of the main thread
     apr_allocator_t *allocator;
@@ -592,18 +612,24 @@ static int apiStart(void) {
     }
     sqlite3_busy_timeout(api_db, 5000);
 
-    const apr_sockaddr_t *sa = statd_cfg.apiListen;
+    // The listening socket is ours, so a failed bind is logged with its reason (MHD_start_daemon only returns NULL)
+    int fd = apiListenSocket(statd_cfg.apiListen);
+    if (fd < 0) {
+        logMsg(LOG_ERR, "api: can't listen on %s: %s", statd_cfg.apiListenName, strerror(errno));
+        return -1;
+    }
     unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
-    if (sa->family == APR_INET6) {
+    if (statd_cfg.apiListen->family == APR_INET6) {
         flags |= MHD_USE_IPv6;
     }
-    api_daemon = MHD_start_daemon(flags, sa->port, NULL, NULL, apiHandler, NULL,
-                                  MHD_OPTION_SOCK_ADDR, (const struct sockaddr *) &sa->sa,
+    api_daemon = MHD_start_daemon(flags, statd_cfg.apiListen->port, NULL, NULL, apiHandler, NULL,
+                                  MHD_OPTION_LISTEN_SOCKET, (MHD_socket) fd,
                                   MHD_OPTION_CONNECTION_LIMIT, (unsigned int) 64,
                                   MHD_OPTION_CONNECTION_TIMEOUT, (unsigned int) 30,
                                   MHD_OPTION_END);
     if (api_daemon == NULL) {
-        logMsg(LOG_ERR, "api: can't listen on %s", statd_cfg.apiListenName);
+        close(fd); // MHD closes it in MHD_stop_daemon, but not when the start fails
+        logMsg(LOG_ERR, "api: can't start the HTTP server on %s", statd_cfg.apiListenName);
         return -1;
     }
     logMsg(LOG_NOTICE, "api listening on %s", statd_cfg.apiListenName);
