@@ -28,6 +28,10 @@ SECRET_FILE=/etc/repudiator-stats-test.secret
 LOAD=/tmp/repudiator-load.py
 HANDLER=http://127.0.0.1/repudiator-stats
 API=http://127.0.0.1:9601
+DASH_CONF=/etc/httpd/conf.d/repudiator-stats-dashboard.conf
+DASH_DIR=/var/www/repudiator-stats-dashboard
+DASH_USER=stats
+DASH_PASSWORD=stats-test
 NODE=$(hostname)
 
 PASSED=0
@@ -75,7 +79,7 @@ cmd_setup() {
   dnf -y install epel-release > /dev/null
   crb enable > /dev/null 2>&1
   dnf -y install gcc httpd-devel httpd libmaxminddb-devel pcre2-devel redhat-rpm-config procps-ng netcat jq \
-    sqlite sqlite-devel apr-devel libmicrohttpd-devel python3 > /dev/null || die "dnf failed"
+    sqlite sqlite-devel apr-devel libmicrohttpd-devel httpd-tools python3 > /dev/null || die "dnf failed"
   info "packages installed (sqlite $(sqlite3 --version | cut -d' ' -f1))"
   if [[ ! -s $SECRET_FILE ]]; then
     head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SECRET_FILE"
@@ -130,6 +134,26 @@ LoadModule repudiator_module modules/mod_repudiator.so
     RepudiatorStatsQuery            ${QUERY:-Off}
     RepudiatorStatsAnonymize        ${ANONYMIZE:-Off}
 </IfModule>
+EOF
+  # Dashboard from the working tree (built with npm run dashboard; copied, /root isn't readable for apache), behind
+  # Basic Auth
+  rm -rf "$DASH_DIR"
+  [[ -d $REPO/dist/dashboard ]] && cp -r "$REPO/dist/dashboard" "$DASH_DIR"
+  htpasswd -bc /etc/httpd/stats-test.htpasswd "$DASH_USER" "$DASH_PASSWORD" 2> /dev/null
+  cat > "$DASH_CONF" <<EOF
+# Written by tests/stats-test.sh
+Alias /stats/ $DASH_DIR/
+ProxyPass /stats/api/ http://127.0.0.1:9601/api/
+
+<Location /stats/>
+    AuthType Basic
+    AuthName "Statistics"
+    AuthUserFile /etc/httpd/stats-test.htpasswd
+    Require valid-user
+</Location>
+<Directory $DASH_DIR>
+    Require all granted
+</Directory>
 EOF
   cat > "$STATD_CONF" <<EOF
 # Written by tests/stats-test.sh
@@ -350,6 +374,7 @@ declare -A TESTS=(
   [ST-22]="API: nodes, timeseries, top and events agree with the database"
   [ST-23]="API: /metrics in the Prometheus format"
   [ST-24]="API: invalid requests, and queries during load don't disturb the receiving"
+  [ST-25]="Dashboard behind Apache: login required, page and API through the proxy"
 )
 
 test_ST-14() {
@@ -592,6 +617,26 @@ test_ST-24() {
   check_event_totals
   check_eq "API still answers" 200 "$(api_status /api/nodes)"
   check_statd_log_clean
+}
+
+test_ST-25() {
+  [[ -f $REPO/dist/dashboard/index.html ]] || { fail "$REPO/dist/dashboard missing: run npm run dashboard"; return; }
+  reset_all
+  load < <(ips 127.26 2 50)
+  wait_events "$LOAD_TOTAL"
+  local base=http://127.0.0.1/stats
+  check_eq "page without login" 401 "$(curl -s -o /dev/null -w '%{http_code}' "$base/")"
+  check_eq "API without login" 401 "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/nodes")"
+  check_eq "wrong password" 401 "$(curl -s -o /dev/null -w '%{http_code}' -u "$DASH_USER:wrong" "$base/")"
+  local auth=(-u "$DASH_USER:$DASH_PASSWORD")
+  check_eq "page" 200 "$(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$base/")"
+  check_eq "dashboard.js" 200 "$(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$base/dashboard.js")"
+  check_eq "dashboard.css" 200 "$(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$base/dashboard.css")"
+  check_eq "API through the proxy: node" "$NODE" "$(curl -s "${auth[@]}" "$base/api/nodes" | jq -r '.nodes[0].name')"
+  check_eq "API through the proxy: events" "$LOAD_TOTAL" \
+    "$(curl -s "${auth[@]}" "$base/api/timeseries?by=none&from=$(($(date +%s) - 600))" \
+      | jq '[.series[].points[][1]] | add | round')"
+  info "open http://<container>/stats/ in a browser (user $DASH_USER, password $DASH_PASSWORD) for ST-26 - ST-28"
 }
 
 # --------------------------------------------------------------------------------------------------------------------
