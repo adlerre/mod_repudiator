@@ -4,7 +4,7 @@
 Name:           mod_repudiator-selinux
 Version:        0.0.0
 Release:        1%{?dist}
-Summary:        SELinux policy module for the daemon of mod_repudiator
+Summary:        SELinux policy module for the daemon of mod_repudiator and repudiator-statd
 
 License:        GPLv2+
 URL:            https://github.com/adlerre/mod_repudiator
@@ -24,10 +24,14 @@ Requires(postun): policycoreutils-python-utils
 Adds the port type repudiator_port_t and allows httpd to bind UDP sockets to
 it, for the peer exchange of mod_repudiator (RepudiatorPeerListen), and the port
 type repudiator_stats_port_t, to which httpd may connect, for the statistics
-export (RepudiatorStatsServer). Label the ports after the installation:
+export (RepudiatorStatsServer). It also confines the statistics server
+repudiator-statd in the domain repudiator_statd_t and adds the port type
+repudiator_statd_api_port_t for its API, to which httpd may connect. Label
+the ports after the installation:
 
   semanage port -a -t repudiator_port_t -p udp <port>
   semanage port -a -t repudiator_stats_port_t -p tcp <port>
+  semanage port -a -t repudiator_statd_api_port_t -p tcp <port>
 
 %prep
 %autosetup -n mod_repudiator-%{version}
@@ -51,7 +55,8 @@ install -D -pm 644 packaging/selinux/%{modulename}.pp.bz2 \
 if [ $1 -eq 0 ]; then
     # The module can't be removed while a port is labeled with its type
     semanage port -l -C 2>/dev/null \
-        | awk '($1 == "repudiator_port_t" || $1 == "repudiator_stats_port_t") && ($2 == "udp" || $2 == "tcp") {
+        | awk '($1 == "repudiator_port_t" || $1 == "repudiator_stats_port_t" || $1 == "repudiator_statd_api_port_t") &&
+               ($2 == "udp" || $2 == "tcp") {
                    gsub(",", " "); for (i = 3; i <= NF; i++) print $2, $i }' \
         | while read -r proto port; do semanage port -d -p "$proto" "$port" || :; done
     %selinux_modules_uninstall -s %{selinuxtype} %{modulename}

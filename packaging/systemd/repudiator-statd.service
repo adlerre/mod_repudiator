@@ -1,0 +1,45 @@
+[Unit]
+Description=Statistics server of mod_repudiator
+Documentation=https://github.com/adlerre/mod_repudiator#statistics-server-repudiator-statd
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=repudiator-statd
+Group=repudiator-statd
+ExecStartPre=/usr/sbin/repudiator-statd -t
+ExecStart=/usr/sbin/repudiator-statd
+# Commits the pending events on SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# Writable: only the database directory. Another Database path needs
+# ReadWritePaths= in a drop-in (systemctl edit repudiator-statd).
+StateDirectory=repudiator-statd
+StateDirectoryMode=0750
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# AF_NETLINK: getaddrinfo() with AI_ADDRCONFIG for the listen addresses
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
