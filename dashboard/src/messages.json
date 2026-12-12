@@ -1,0 +1,204 @@
+{
+  "de": {
+    "title": "Statistik",
+    "range": {
+      "label": "Zeitraum",
+      "1h": "1 Std.",
+      "6h": "6 Std.",
+      "24h": "24 Std.",
+      "7d": "7 Tage",
+      "30d": "30 Tage"
+    },
+    "updated": "Stand {time}",
+    "autoRefresh": "Automatisch aktualisieren",
+    "error": "Fehler beim Laden: {msg}",
+    "empty": "Keine Daten im Zeitraum",
+    "nodes": {
+      "title": "Knoten",
+      "name": "Knoten",
+      "status": "Status",
+      "address": "Adresse",
+      "lastSeen": "Zuletzt gesehen",
+      "events": "Ereignisse",
+      "batches": "Batches",
+      "rejected": "Abgewiesen",
+      "online": "verbunden",
+      "offline": "getrennt",
+      "never": "nie"
+    },
+    "summary": {
+      "title": "Übersicht",
+      "chart": "Ereignisse nach Zustand"
+    },
+    "states": {
+      "OK": "OK",
+      "POW": "Proof of Work",
+      "WARN": "Gedrosselt",
+      "BLOCK": "Gesperrt",
+      "429": "Token-Limit",
+      "REJECT": "Früh abgewiesen",
+      "CONNLIMIT": "Verbindungslimit",
+      "SLOW": "Langsame Verbindung"
+    },
+    "kinds": {
+      "request": "Anfragen",
+      "connection": "Verbindungen"
+    },
+    "breakdown": {
+      "title": "Aufteilung",
+      "by": "Gruppiert nach",
+      "dims": {
+        "node": "Knoten",
+        "vhost": "Virtueller Host",
+        "backend": "Backend",
+        "status": "HTTP-Status",
+        "token": "Token",
+        "kind": "Art",
+        "state": "Zustand"
+      },
+      "none": "(keine)",
+      "other": "Andere"
+    },
+    "top": {
+      "title": "Top-Listen",
+      "key": "Wert",
+      "count": "Anzahl",
+      "acted": "mit Aktion",
+      "dims": {
+        "ip": "Client-Adressen",
+        "asn": "Autonome Systeme",
+        "country": "Länder",
+        "path": "Pfade",
+        "ua": "User-Agents"
+      },
+      "note": "Die Top-Listen sind Schätzungen (Space-Saving) und erscheinen etwa eine Minute verzögert. Ein Klick auf eine Adresse zeigt ihre Rohdaten."
+    },
+    "ip": {
+      "title": "Adresse untersuchen",
+      "placeholder": "IP-Adresse",
+      "show": "Anzeigen",
+      "hint": "Rohdaten: alle Ereignisse, auf die das Modul reagiert hat, die übrigen nur als Stichprobe.",
+      "none": "Keine Rohdaten für {ip} im Zeitraum.",
+      "count": "{n} Ereignisse (neueste zuerst, höchstens 500)",
+      "cols": {
+        "time": "Zeit",
+        "node": "Knoten",
+        "state": "Zustand",
+        "status": "Status",
+        "request": "Anfrage",
+        "ua": "User-Agent",
+        "reputation": "Reputation",
+        "abuse": "Missbrauch",
+        "flags": "Merkmale"
+      }
+    },
+    "tokens": {
+      "title": "Tokens",
+      "token": "Token",
+      "requests": "Anfragen",
+      "limited": "Limit überschritten (429)",
+      "empty": "Keine Anfragen mit Token im Zeitraum"
+    }
+  },
+  "en": {
+    "title": "Statistics",
+    "range": {
+      "label": "Range",
+      "1h": "1 h",
+      "6h": "6 h",
+      "24h": "24 h",
+      "7d": "7 days",
+      "30d": "30 days"
+    },
+    "updated": "As of {time}",
+    "autoRefresh": "Refresh automatically",
+    "error": "Loading failed: {msg}",
+    "empty": "No data in this range",
+    "nodes": {
+      "title": "Nodes",
+      "name": "Node",
+      "status": "Status",
+      "address": "Address",
+      "lastSeen": "Last seen",
+      "events": "Events",
+      "batches": "Batches",
+      "rejected": "Rejected",
+      "online": "connected",
+      "offline": "disconnected",
+      "never": "never"
+    },
+    "summary": {
+      "title": "Overview",
+      "chart": "Events by state"
+    },
+    "states": {
+      "OK": "OK",
+      "POW": "Proof of work",
+      "WARN": "Throttled",
+      "BLOCK": "Blocked",
+      "429": "Token limit",
+      "REJECT": "Rejected early",
+      "CONNLIMIT": "Connection limit",
+      "SLOW": "Slow connection"
+    },
+    "kinds": {
+      "request": "Requests",
+      "connection": "Connections"
+    },
+    "breakdown": {
+      "title": "Breakdown",
+      "by": "Grouped by",
+      "dims": {
+        "node": "Node",
+        "vhost": "Virtual host",
+        "backend": "Backend",
+        "status": "HTTP status",
+        "token": "Token",
+        "kind": "Kind",
+        "state": "State"
+      },
+      "none": "(none)",
+      "other": "Other"
+    },
+    "top": {
+      "title": "Top lists",
+      "key": "Value",
+      "count": "Count",
+      "acted": "acted on",
+      "dims": {
+        "ip": "Client addresses",
+        "asn": "Autonomous systems",
+        "country": "Countries",
+        "path": "Paths",
+        "ua": "User agents"
+      },
+      "note": "The top lists are estimates (Space-Saving) and appear about a minute late. Click an address to see its raw events."
+    },
+    "ip": {
+      "title": "Look into an address",
+      "placeholder": "IP address",
+      "show": "Show",
+      "hint": "Raw events: all events the module acted on, the others only as a sample.",
+      "none": "No raw events for {ip} in this range.",
+      "count": "{n} events (newest first, at most 500)",
+      "cols": {
+        "time": "Time",
+        "node": "Node",
+        "state": "State",
+        "status": "Status",
+        "request": "Request",
+        "ua": "User agent",
+        "reputation": "Reputation",
+        "abuse": "Abuse",
+        "flags": "Flags"
+      }
+    },
+    "tokens": {
+      "title": "Tokens",
+      "token": "Token",
+      "requests": "Requests",
+      "limited": "Limit exceeded (429)",
+      "empty": "No requests with a token in this range"
+    }
+  }
+}
