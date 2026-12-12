@@ -1,3 +1,22 @@
+# [1.28.0](https://github.com/adlerre/mod_repudiator/compare/v1.27.1...v1.28.0) (2026-12-12)
+
+
+### Bug Fixes
+
+* allow the NoNewPrivileges transition into repudiator_statd_t ([0ebdd22](https://github.com/adlerre/mod_repudiator/commit/0ebdd2217101861edee16fb8921136663a20cebe))
+* log why the API of repudiator-statd can't listen ([d396766](https://github.com/adlerre/mod_repudiator/commit/d396766c8160397421d9ee3577c65f7ab9603d3c))
+
+
+### Features
+
+* aggregates and top lists in repudiator-statd ([5b4bcaf](https://github.com/adlerre/mod_repudiator/commit/5b4bcaf3cbf3e60c422e299c6b831f0a959d8a7c))
+* dashboard for repudiator-statd ([ba571a9](https://github.com/adlerre/mod_repudiator/commit/ba571a9a97a34d11dbe84248d15f580164693f78))
+* export request and connection events to a stats server ([d63b15b](https://github.com/adlerre/mod_repudiator/commit/d63b15bd1485ab2c00604eca5280e7bf7b3cd5f3))
+* HTTP API of repudiator-statd ([e7e6231](https://github.com/adlerre/mod_repudiator/commit/e7e62313adb072b6b50161f04491167fe926017f))
+* optional query string and IP anonymization for the stats export ([c5f5f0d](https://github.com/adlerre/mod_repudiator/commit/c5f5f0d21832181c21887003315cacf3453a07a3))
+* RPM, systemd unit and SELinux domain for repudiator-statd ([8e62f6b](https://github.com/adlerre/mod_repudiator/commit/8e62f6bf7dc1958e138e3fd344ac3f12af4c4126))
+* signed event batches and the repudiator-statd receiver ([4a01d96](https://github.com/adlerre/mod_repudiator/commit/4a01d96159ae300596de0dae45f14813ad811533))
+
 ## [1.27.1](https://github.com/adlerre/mod_repudiator/compare/v1.27.0...v1.27.1) (2026-12-11)
 
 
