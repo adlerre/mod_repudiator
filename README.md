@@ -1043,7 +1043,10 @@ semanage port -a -t repudiator_port_t -p udp 7946
 
 Use the port of `RepudiatorPeerListen`; a port listed by `semanage port -l`
 must be changed with `-m` instead of `-a`. Avoid ports below 1024. Removing the
-package also removes the port labels of `repudiator_port_t`.
+package also removes the port labels of its port types (`repudiator_port_t`,
+`repudiator_stats_port_t`, `repudiator_statd_api_port_t`). The same module
+confines `repudiator-statd` (see
+[SELinux of repudiator-statd](#selinux-of-repudiator-statd)).
 
 Without the package, build and load the module by hand (in `packaging/selinux/`):
 
@@ -1778,8 +1781,58 @@ RepudiatorStatsSecret ${REPUDIATOR_STATS_SECRET}
 `repudiator-statd` receives the events of all nodes and stores them in SQLite.
 It is a standalone service and can run on any host the nodes can reach.
 
-> **Status:** receiving, raw events, aggregates, the HTTP API and the
-> dashboard. Packages (RPM, systemd, SELinux) are in progress.
+### Installation
+
+The RPM `repudiator-statd` (Rocky Linux 8 and 9; needs EPEL and, for
+libmicrohttpd, CRB or PowerTools) installs the server, a systemd unit and the
+dashboard:
+
+```sh
+dnf install repudiator-statd
+vi /etc/repudiator-statd.conf          # one Node line per node
+repudiator-statd -t                    # check the configuration
+systemctl enable --now repudiator-statd
+journalctl -u repudiator-statd
+```
+
+| Path                                              | Content                                                    |
+|---------------------------------------------------|------------------------------------------------------------|
+| `/usr/sbin/repudiator-statd`                      | Server                                                     |
+| `/etc/repudiator-statd.conf`                      | Configuration (`root:repudiator-statd`, `0640`: it holds the node secrets) |
+| `/var/lib/repudiator-statd/`                      | Database (owned by the user `repudiator-statd`)            |
+| `/usr/share/repudiator-statd/dashboard/`          | Dashboard (static files, see [Dashboard](#dashboard))      |
+| `/usr/share/doc/repudiator-statd/repudiator-statd-httpd.conf` | Example for the Apache in front of the dashboard |
+
+The unit runs the server as the user `repudiator-statd` with a read-only file
+system except `/var/lib/repudiator-statd`, without capabilities and with a
+system call filter. It checks the configuration before the start (`-t`) and
+restarts the server after a failure. A `Database` outside
+`/var/lib/repudiator-statd` needs `ReadWritePaths=` in a drop-in
+(`systemctl edit repudiator-statd`). Open the `Listen` port for the nodes in
+the firewall, e.g. `firewall-cmd --permanent --add-port=9600/tcp`.
+
+#### SELinux of repudiator-statd
+
+The module of `mod_repudiator-selinux` (see [SELinux](#selinux)) confines the
+server in the domain `repudiator_statd_t`: it may read its configuration,
+write its database and bind the ports labeled `repudiator_stats_port_t`
+(`Listen`, the same type the nodes connect to) and
+`repudiator_statd_api_port_t` (`ApiListen`). httpd may connect to the API port,
+for the `ProxyPass` of the dashboard, whose files are labeled
+`httpd_sys_content_t`. Install the package and label the ports:
+
+```sh
+dnf install mod_repudiator-selinux
+semanage port -a -t repudiator_stats_port_t -p tcp 9600
+semanage port -a -t repudiator_statd_api_port_t -p tcp 9601
+restorecon -R /usr/sbin/repudiator-statd /etc/repudiator-statd.conf /var/lib/repudiator-statd \
+    /usr/share/repudiator-statd
+systemctl restart repudiator-statd
+```
+
+The `restorecon` is only needed if `repudiator-statd` was installed before the
+policy module. Check with `ps -eZ | grep repudiator-statd`
+(`repudiator_statd_t`); denials show up in `ausearch -m AVC -ts recent`.
 
 ### Building
 
@@ -1948,6 +2001,10 @@ npm install
 npm run dashboard
 ```
 
+The RPM `repudiator-statd` ships the built files in
+`/usr/share/repudiator-statd/dashboard` and the Apache configuration below as
+`/usr/share/doc/repudiator-statd/repudiator-statd-httpd.conf`.
+
 The sources are in `dashboard/src` and can be adapted. The page loads the API
 from `api/` relative to its own address (`<meta name="repudiator-api">` in
 `index.html` changes it), so serve both under one path, e.g. with the files in
@@ -1970,7 +2027,10 @@ ProxyPass /stats/api/ http://127.0.0.1:9601/api/
 
 `Require all granted` in `<Directory>` only lets Apache serve the files; the
 `<Location>` with `Require valid-user` still applies to every request under
-`/stats/`, including the API.
+`/stats/`, including the API. Serve it over TLS only: Basic Auth sends the
+password with every request. On SELinux systems, httpd needs the API port
+labeled `repudiator_statd_api_port_t` (see
+[SELinux of repudiator-statd](#selinux-of-repudiator-statd)); otherwise the proxy fails with `503` and an AVC denial.
 
 Everything the page shows from the API is inserted as text, never as HTML:
 user agents, paths and host names come from clients.
@@ -2068,11 +2128,15 @@ Adjust `logpath` for systems where Apache uses a different error-log location.
 ├── templates/                  # POW and state pages (TypeScript, SCSS), hexembed.js
 ├── conf/
 │   ├── mod_repudiator.conf     # example configuration
-│   └── repudiator-statd.conf   # example configuration of the statistics server
+│   ├── repudiator-statd.conf   # example configuration of the statistics server
+│   └── repudiator-statd-httpd.conf   # Apache in front of the dashboard
 ├── packaging/
-│   ├── rpm/                    # mod_repudiator.spec, mod_repudiator-selinux.spec
+│   ├── rpm/                    # mod_repudiator.spec, mod_repudiator-selinux.spec, repudiator-statd.spec
+│   ├── systemd/
+│   │   └── repudiator-statd.service
 │   └── selinux/
-│       └── repudiator.te       # SELinux policy module for the daemon's ports
+│       ├── repudiator.te       # SELinux policy module: daemon ports, repudiator-statd domain
+│       └── repudiator.fc       # file contexts of repudiator-statd
 ├── tools/
 │   ├── repudiator-token        # creates tokens
 │   └── check_repudiator_stats  # Nagios/Icinga plugin

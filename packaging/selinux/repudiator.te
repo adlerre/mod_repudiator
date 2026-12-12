@@ -10,16 +10,25 @@
 # unless the boolean httpd_can_network_connect is on; instead of that boolean, this module adds the port type
 # repudiator_stats_port_t and allows httpd_t to connect to it.
 #
+# The statistics server repudiator-statd runs in its own domain repudiator_statd_t (started by systemd): it reads its
+# configuration (repudiator_statd_etc_t, holds the secrets of the nodes), writes the SQLite database
+# (repudiator_statd_var_lib_t), binds the receiving port (repudiator_stats_port_t, the same type the nodes connect to)
+# and the API port (repudiator_statd_api_port_t). httpd_t may connect to the API port, for the ProxyPass in front of
+# the dashboard, whose files are labeled httpd_sys_content_t. The file contexts are in repudiator.fc.
+#
 # Build and install (needs selinux-policy-devel):
 #
 #   make -f /usr/share/selinux/devel/Makefile repudiator.pp
 #   semodule -i repudiator.pp
 #   semanage port -a -t repudiator_port_t -p udp <port of RepudiatorPeerListen>
-#   semanage port -a -t repudiator_stats_port_t -p tcp <port of RepudiatorStatsServer>
+#   semanage port -a -t repudiator_stats_port_t -p tcp <port of RepudiatorStatsServer, Listen of repudiator-statd>
+#   semanage port -a -t repudiator_statd_api_port_t -p tcp <ApiListen port of repudiator-statd>
+#   restorecon -R /usr/sbin/repudiator-statd /etc/repudiator-statd.conf /var/lib/repudiator-statd \
+#       /usr/share/repudiator-statd
 #
 # A port that is already labeled (semanage port -l) must be changed with -m instead of -a.
 
-policy_module(repudiator, 1.1.0)
+policy_module(repudiator, 1.2.0)
 
 require {
     type httpd_t;
@@ -35,3 +44,49 @@ type repudiator_stats_port_t;
 corenet_port(repudiator_stats_port_t)
 
 allow httpd_t repudiator_stats_port_t:tcp_socket name_connect;
+
+########################################
+# repudiator-statd
+
+type repudiator_statd_t;
+type repudiator_statd_exec_t;
+init_daemon_domain(repudiator_statd_t, repudiator_statd_exec_t)
+
+type repudiator_statd_etc_t;
+files_config_file(repudiator_statd_etc_t)
+
+type repudiator_statd_var_lib_t;
+files_type(repudiator_statd_var_lib_t)
+
+type repudiator_statd_api_port_t;
+corenet_port(repudiator_statd_api_port_t)
+
+# Threads of libmicrohttpd and APR wake each other through pipes
+allow repudiator_statd_t self:fifo_file rw_fifo_file_perms;
+allow repudiator_statd_t self:tcp_socket create_stream_socket_perms;
+# getaddrinfo() with AI_ADDRCONFIG for the listen addresses
+allow repudiator_statd_t self:netlink_route_socket create_netlink_socket_perms;
+
+allow repudiator_statd_t repudiator_statd_etc_t:file read_file_perms;
+files_search_etc(repudiator_statd_t)
+
+# SQLite: the database, its -wal and -shm files
+files_search_var_lib(repudiator_statd_t)
+manage_dirs_pattern(repudiator_statd_t, repudiator_statd_var_lib_t, repudiator_statd_var_lib_t)
+manage_files_pattern(repudiator_statd_t, repudiator_statd_var_lib_t, repudiator_statd_var_lib_t)
+allow repudiator_statd_t repudiator_statd_var_lib_t:file map;
+
+allow repudiator_statd_t repudiator_stats_port_t:tcp_socket name_bind;
+allow repudiator_statd_t repudiator_statd_api_port_t:tcp_socket name_bind;
+corenet_tcp_bind_generic_node(repudiator_statd_t)
+
+dev_read_urand(repudiator_statd_t)
+dev_read_sysfs(repudiator_statd_t)
+kernel_read_system_state(repudiator_statd_t)
+files_read_etc_files(repudiator_statd_t)
+miscfiles_read_localization(repudiator_statd_t)
+sysnet_read_config(repudiator_statd_t)
+logging_send_syslog_msg(repudiator_statd_t)
+
+# ProxyPass of the dashboard to the API
+allow httpd_t repudiator_statd_api_port_t:tcp_socket name_connect;

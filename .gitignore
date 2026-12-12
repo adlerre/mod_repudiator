@@ -14,6 +14,7 @@
 /tmp/
 /*.pp
 /packaging/selinux/*.fc
+!/packaging/selinux/repudiator.fc
 /packaging/selinux/*.if
 /packaging/selinux/*.pp
 /statd/repudiator-statd

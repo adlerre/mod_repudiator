@@ -1,0 +1,4 @@
+/usr/sbin/repudiator-statd                  --  gen_context(system_u:object_r:repudiator_statd_exec_t,s0)
+/etc/repudiator-statd\.conf                 --  gen_context(system_u:object_r:repudiator_statd_etc_t,s0)
+/var/lib/repudiator-statd(/.*)?                 gen_context(system_u:object_r:repudiator_statd_var_lib_t,s0)
+/usr/share/repudiator-statd/dashboard(/.*)?     gen_context(system_u:object_r:httpd_sys_content_t,s0)
