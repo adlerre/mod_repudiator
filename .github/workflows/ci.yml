@@ -160,6 +160,7 @@ jobs:
           pushd .
           cd mod_repudiator 
           npm run build
+          npm run dashboard
           popd
 
       - name: Build Includes
@@ -173,18 +174,22 @@ jobs:
         run: |
           VERSION="${{ steps.vars.outputs.sha_short }}"
           SPECS=mod_repudiator/packaging/rpm
-          sed -i "s/0.0.0/$VERSION/g" $SPECS/mod_repudiator.spec $SPECS/mod_repudiator-selinux.spec
+          sed -i "s/0.0.0/$VERSION/g" $SPECS/mod_repudiator.spec $SPECS/mod_repudiator-selinux.spec $SPECS/repudiator-statd.spec
           mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md $SPECS/mod_repudiator.spec
           mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md $SPECS/mod_repudiator-selinux.spec
+          mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md $SPECS/repudiator-statd.spec
           cat $SPECS/mod_repudiator.spec
-          # Source tarball for both specs: the files of the repository and the generated templates
+          # Source tarball for all specs: the files of the repository, the generated templates and the dashboard
           mkdir -p rpm-sources rpm-stage
           git -C mod_repudiator archive --prefix=mod_repudiator-$VERSION/ HEAD | tar -x -C rpm-stage
           cp mod_repudiator/src/pow_template.c mod_repudiator/src/state_template.c rpm-stage/mod_repudiator-$VERSION/src/
+          mkdir -p rpm-stage/mod_repudiator-$VERSION/dist
+          cp -r mod_repudiator/dist/dashboard rpm-stage/mod_repudiator-$VERSION/dist/
           tar -czf rpm-sources/mod_repudiator-$VERSION.tar.gz -C rpm-stage mod_repudiator-$VERSION
           mkdir mock
           docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/rpm-sources:/root/rpm-sources -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/module --spec /root/mod_repudiator/packaging/rpm/mod_repudiator.spec --sources /root/rpm-sources"
           docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/rpm-sources:/root/rpm-sources -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/selinux --spec /root/mod_repudiator/packaging/rpm/mod_repudiator-selinux.spec --sources /root/rpm-sources"
+          docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/rpm-sources:/root/rpm-sources -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/statd --spec /root/mod_repudiator/packaging/rpm/repudiator-statd.spec --sources /root/rpm-sources"
 
       - name: Upload RPM
         uses: actions/upload-artifact@v6
@@ -193,6 +198,7 @@ jobs:
           path: |
             mock/module/mod_repudiator*.rpm
             mock/selinux/mod_repudiator-selinux*.rpm
+            mock/statd/repudiator-statd*.rpm
           if-no-files-found: error
 
   #########################################################################################
