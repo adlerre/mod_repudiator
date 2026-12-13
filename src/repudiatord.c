@@ -25,6 +25,11 @@
 // Verdict mode: every node sends its own reputation of a client (never data it received, so there is no echo). The
 // receiving node uses the worse of its own reputation and the weighted worst reputation reported by the peers.
 //
+// Counters mode: every node sends the counters of each client with at least RepudiatorPeerMinCount requests in its scan
+// window, whatever its state: requests, average content reputation, status, abuse and backend time. The receiving node
+// adds the weighted counters of the peers to its own, as if it had seen their requests itself; so a client spreading
+// its requests over the nodes is judged by all of them. Again only own values are sent, never received ones.
+//
 // Included by mod_repudiator.c after the state store; uses its types and functions.
 
 #include <signal.h>
@@ -44,6 +49,7 @@
 #define PEER_ENTRIES_PER_PACKET     ((PEER_PACKET_MAX - PEER_HEADER_SIZE - PEER_MAC_SIZE) / PEER_ENTRY_SIZE)
 #define PEER_VERSION                1
 #define PEER_TYPE_VERDICT           1
+#define PEER_TYPE_COUNTERS          2
 #define PEER_KIND_IP                1
 #define PEER_FLAG_POW_PASSED        0x04   // bits 0-1: verdict (REP_OK, REP_WARN, REP_BLOCK)
 #define PEER_MAX_CLOCK_SKEW         30     // seconds a packet may be older or newer than the local clock
@@ -76,6 +82,7 @@ typedef struct {
     double weight;
     long minCount;
     long maxPackets;
+    int counters; // RepudiatorPeerMode counters
 } peer_config_t;
 
 static peer_config_t repudiator_peer;
@@ -90,6 +97,10 @@ static void resetPeerConfig(void) {
 
 static int peersEnabled(void) {
     return repudiator_peer.numPeers > 0;
+}
+
+static int peerCountersMode(void) {
+    return peersEnabled() && repudiator_peer.counters;
 }
 
 // The daemon runs for the peer exchange, the statistics export or both
@@ -110,15 +121,30 @@ typedef struct daemon_hdr_s {
     uint64_t sendErrors;
     uint64_t entriesSent;
     uint64_t entriesReceived;
+    // Packets of the other mode (RepudiatorPeerMode differs between the nodes), also counted as rejected
+    uint64_t packetsWrongMode;
 } daemon_hdr_t;
 
-// Report of one peer about a client
+// Report of one peer about a client. Verdict mode fills reputation, abuse and flags; counters mode all but reputation.
 typedef struct {
     time_t expires; // 0 = empty
     int32_t reputation; // the peer's own reputation of the client, in thousandths
     int32_t abuse; // the peer's abuse reputation of the client, in thousandths
+    uint32_t count; // requests within the peer's scan window
+    int32_t content; // the peer's average content reputation (ip, asn, ua, uri, country), in thousandths
+    int32_t status; // the peer's status reputation, in thousandths
+    uint16_t backendSeconds; // seconds the peer's backends took for the client
     uint8_t flags; // verdict and PEER_FLAG_POW_PASSED
 } peer_slot_t;
+
+// Weighted sums of the counters the peers reported about a client (counters mode)
+typedef struct {
+    double count;
+    double content; // sum of the content reputation (average x count)
+    double status;
+    double abuse;
+    double backendSeconds;
+} peer_counters_t;
 
 // Reports of all peers about one client
 typedef struct {
@@ -221,6 +247,11 @@ static void markDirty(const ip_node_t *ip) {
 
 // Is the reputation worth sharing (or, if it was shared before, worth clearing at the peers)?
 static int shareworthy(const repudiator_config_t *cfg, const req_node_t *req) {
+    // Counters mode: every client from MinCount on (distributed clients look harmless on each node), and abuse
+    // penalties of clients that never finish a request (Slowloris)
+    if (repudiator_peer.counters) {
+        return req->count >= (size_t) repudiator_peer.minCount || req->abuseReputation != 0.0;
+    }
     return req->count >= (size_t) repudiator_peer.minCount
            && (reputationState(cfg, req->ownReputation) != REP_OK || inPOWRange(cfg, req->ownReputation)
                || req->abuseReputation != 0.0);
@@ -282,9 +313,74 @@ static double peerReputation(const repudiator_config_t *cfg, const ip_node_t *ip
     return worseReputation(cfg, weighted, own) ? weighted : own;
 }
 
-// Stores the report of peer about one client
-static void storePeerReport(const int peer, const ip_node_t *ip, const int32_t reputation, const int32_t abuse,
-                            const uint8_t flags, const time_t now, const time_t ttl) {
+// Sums up the counters the peers reported about ip, weighted with RepudiatorPeerWeight (counters mode). Returns 0 if
+// there are none.
+static int peerCounters(const ip_node_t *ip, peer_counters_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!peerCountersMode() || repudiator_state.daemon == NULL) {
+        return 0;
+    }
+
+    const shm_table_t *t = &repudiator_state.peers;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return 0;
+    }
+
+    const time_t now = stateNow();
+    int found = 0;
+    const peer_node_t *node = shmTableFind(t, hashPeerKey(ip), ip, matchPeer, now);
+    if (node != NULL) {
+        for (int i = 0; i < PEER_MAX; ++i) {
+            const peer_slot_t *slot = &node->slots[i];
+            if (slot->expires < now) {
+                continue;
+            }
+            out->count += (double) slot->count;
+            out->content += (double) slot->content / PEER_SCALE * (double) slot->count;
+            out->status += (double) slot->status / PEER_SCALE;
+            out->abuse += (double) slot->abuse / PEER_SCALE;
+            out->backendSeconds += (double) slot->backendSeconds;
+            found = 1;
+        }
+    }
+
+    shmTableUnlock(t);
+
+    const double w = repudiator_peer.weight;
+    out->count *= w;
+    out->content *= w;
+    out->status *= w;
+    out->abuse *= w;
+    out->backendSeconds *= w;
+    return found;
+}
+
+// The reputation of a client with the counters of the peers added to its own (counters mode): as calcReputation and
+// the formula of accessChecker, with requests, content, status and abuse reputation and backend time of all nodes. If
+// the client passed the POW challenge on this node, the content and status reputation of the peers is left out (the
+// POW resets the local ones as well). *peers is set if any peer reported the client.
+static double peerCountersReputation(const repudiator_config_t *cfg, const ip_node_t *ip, const req_node_t *req,
+                                     const double damp, const double statusDamp, const int powPassed, int *peers) {
+    peer_counters_t pc;
+    *peers = peerCounters(ip, &pc);
+
+    const double count = (double) req->count + pc.count;
+    const double content = req->ipReputation + req->uaReputation + req->uriReputation + req->asnReputation +
+                           req->countryReputation + (powPassed ? 0.0 : pc.content);
+    const double basic = count > 0.0 ? content / count : 0.0;
+    const double perIP = cfg->perIPReputation * count;
+    const double perNet = calcReputation(cfg, req, 2);
+    const double perASN = calcReputation(cfg, req, 3);
+    const double perBackend = cfg->perBackendSecondReputation * (req->backendSeconds + pc.backendSeconds);
+    const double status = req->statusReputation + (powPassed ? 0.0 : pc.status);
+    const double abuse = req->abuseReputation + pc.abuse;
+
+    return damp * (basic + perIP + perNet + perASN + perBackend) + statusDamp * status + abuse;
+}
+
+// Stores the report of peer about one client (report.expires is set here)
+static void storePeerReport(const int peer, const ip_node_t *ip, const peer_slot_t *report, const time_t now,
+                            const time_t ttl) {
     const shm_table_t *t = &repudiator_state.peers;
     if (shmTableLock(t) != APR_SUCCESS) {
         return;
@@ -297,10 +393,8 @@ static void storePeerReport(const int peer, const ip_node_t *ip, const int32_t r
     }
 
     peer_slot_t *slot = &node->slots[peer];
+    *slot = *report;
     slot->expires = now + ttl;
-    slot->reputation = reputation;
-    slot->abuse = abuse;
-    slot->flags = flags;
 
     // The entry lives as long as its longest report
     time_t expires = 0;
@@ -320,7 +414,10 @@ static void storePeerReport(const int peer, const ip_node_t *ip, const int32_t r
 //
 // header (32): magic "REPU" | version u8 | type u8 | count u16 | nodeId u64 | seq u64 | sentAt u64
 // entry (40):  kind u8 | family u8 | prefix u8 | flags u8 | key[16] | count u32 | reputation i32 | status i32
-//              | abuse i32 | ttl u16 | pad u16
+//              | abuse i32 | ttl u16 | backend u16
+//              type verdict: reputation = the node's own reputation, status and backend 0
+//              type counters: reputation = average content reputation, backend = backend seconds; ttl = the rest of the
+//              node's scan window, so the counters end with it
 // trailer (32): HMAC-SHA256(RepudiatorPeerSecret, header + entries)
 // --------------------------------------------------------------------------------------------------------------------
 
@@ -366,7 +463,8 @@ static int32_t scaleReputation(const double value) {
 }
 
 static void writeEntry(unsigned char *p, const ip_node_t *ip, const uint8_t flags, const size_t count,
-                       const double reputation, const double abuse, const uint16_t ttl) {
+                       const double reputation, const double status, const double abuse, const uint16_t ttl,
+                       const double backendSeconds) {
     memset(p, 0, PEER_ENTRY_SIZE);
     p[0] = PEER_KIND_IP;
     if (ip->family == AF_INET) {
@@ -381,9 +479,12 @@ static void writeEntry(unsigned char *p, const ip_node_t *ip, const uint8_t flag
     p[3] = flags;
     putU32(p + 20, count > UINT32_MAX ? UINT32_MAX : (uint32_t) count);
     putU32(p + 24, (uint32_t) scaleReputation(reputation));
-    putU32(p + 28, 0); // status reputation: counters mode only
+    putU32(p + 28, (uint32_t) scaleReputation(status));
     putU32(p + 32, (uint32_t) scaleReputation(abuse));
     putU16(p + 36, ttl);
+    putU16(p + 38, backendSeconds >= UINT16_MAX ? UINT16_MAX : backendSeconds > 0.0
+                                                                   ? (uint16_t) (backendSeconds + 0.5)
+                                                                   : 0);
 }
 
 // Parses an entry into ip; returns 0 if it is a valid IP entry
@@ -426,6 +527,8 @@ typedef struct {
     // Replay protection per peer
     uint64_t lastNodeId[PEER_MAX];
     uint64_t lastSeq[PEER_MAX];
+    // The mismatch of RepudiatorPeerMode was logged for the peer
+    int wrongModeLogged[PEER_MAX];
     // Outbox slot claimed but not published
     uint64_t stuckPos;
     time_t stuckSince;
@@ -466,7 +569,7 @@ static void setPeerShared(const ip_node_t *ip, const int shared) {
 static void sendPacket(daemon_ctx_t *ctx, unsigned char *buf, const int count) {
     memcpy(buf, "REPU", 4);
     buf[4] = PEER_VERSION;
-    buf[5] = PEER_TYPE_VERDICT;
+    buf[5] = repudiator_peer.counters ? PEER_TYPE_COUNTERS : PEER_TYPE_VERDICT;
     putU16(buf + 6, (uint16_t) count);
     putU64(buf + 8, ctx->nodeId);
     putU64(buf + 16, ++ctx->seq);
@@ -559,16 +662,28 @@ static void flushOutbox(daemon_ctx_t *ctx, const time_t now) {
         count = limit;
     }
 
-    const time_t ttlSeconds = ctx->cfg->scanTime * 2;
-    const uint16_t ttl = ttlSeconds > UINT16_MAX ? UINT16_MAX : (uint16_t) ttlSeconds;
+    const time_t verdictTtl = ctx->cfg->scanTime * 2;
 
     unsigned char buf[PEER_PACKET_MAX];
     int inPacket = 0;
     for (unsigned int i = 0; i < count; ++i) {
         const req_node_t *req = &items[i].req;
         const uint8_t flags = (uint8_t) reputationState(ctx->cfg, req->ownReputation);
-        writeEntry(buf + PEER_HEADER_SIZE + inPacket * PEER_ENTRY_SIZE, &items[i].addr, flags, req->count,
-                   req->ownReputation, req->abuseReputation, ttl);
+        unsigned char *entry = buf + PEER_HEADER_SIZE + inPacket * PEER_ENTRY_SIZE;
+        if (repudiator_peer.counters) {
+            // The counters end with the scan window of this node; at least a second, so they arrive
+            time_t ttlSeconds = req->windowStart + ctx->cfg->scanTime - now;
+            ttlSeconds = ttlSeconds < 1 ? 1 : ttlSeconds > UINT16_MAX ? UINT16_MAX : ttlSeconds;
+            const double content = req->count > 0
+                                       ? (req->ipReputation + req->uaReputation + req->uriReputation +
+                                          req->asnReputation + req->countryReputation) / (double) req->count
+                                       : 0.0;
+            writeEntry(entry, &items[i].addr, flags, req->count, content, req->statusReputation,
+                       req->abuseReputation, (uint16_t) ttlSeconds, req->backendSeconds);
+        } else {
+            writeEntry(entry, &items[i].addr, flags, req->count, req->ownReputation, 0.0, req->abuseReputation,
+                       verdictTtl > UINT16_MAX ? UINT16_MAX : (uint16_t) verdictTtl, 0.0);
+        }
         if (++inPacket == PEER_ENTRIES_PER_PACKET) {
             sendPacket(ctx, buf, inPacket);
             inPacket = 0;
@@ -591,7 +706,8 @@ static int peerIndex(const apr_sockaddr_t *from) {
     return -1;
 }
 
-// Validates a packet and stores its entries in the peer table. Returns 0 if it was accepted.
+// Validates a packet and stores its entries in the peer table. Returns 0 if it was accepted, -2 if it is a valid packet
+// of the other mode, otherwise -1.
 static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const unsigned char *buf, const size_t len,
                          const time_t now) {
     // 1. A configured peer
@@ -602,7 +718,7 @@ static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const un
 
     // 2. Length, magic, version and type
     if (len < PEER_HEADER_SIZE + PEER_MAC_SIZE || memcmp(buf, "REPU", 4) != 0 || buf[4] != PEER_VERSION
-        || buf[5] != PEER_TYPE_VERDICT) {
+        || (buf[5] != PEER_TYPE_VERDICT && buf[5] != PEER_TYPE_COUNTERS)) {
         return -1;
     }
     const uint16_t count = getU16(buf + 6);
@@ -638,6 +754,20 @@ static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const un
     ctx->lastNodeId[peer] = nodeId;
     ctx->lastSeq[peer] = seq;
 
+    // 6. The mode: the values of the other mode mean something else. Logged once per peer.
+    const int counters = buf[5] == PEER_TYPE_COUNTERS;
+    if (counters != repudiator_peer.counters) {
+        if (!ctx->wrongModeLogged[peer]) {
+            ctx->wrongModeLogged[peer] = 1;
+            char *addr;
+            apr_sockaddr_ip_get(&addr, (apr_sockaddr_t *) from);
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ctx->server,
+                         "repudiatord: peer %s uses RepudiatorPeerMode %s, this node %s: its packets are ignored",
+                         addr, counters ? "counters" : "verdict", repudiator_peer.counters ? "counters" : "verdict");
+        }
+        return -2;
+    }
+
     daemon_hdr_t *d = repudiator_state.daemon;
     for (uint16_t i = 0; i < count; ++i) {
         const unsigned char *e = buf + PEER_HEADER_SIZE + (size_t) i * PEER_ENTRY_SIZE;
@@ -645,7 +775,19 @@ static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const un
         if (readEntry(e, &ip) != 0) {
             continue;
         }
-        storePeerReport(peer, &ip, (int32_t) getU32(e + 24), (int32_t) getU32(e + 32), e[3], now, getU16(e + 36));
+        peer_slot_t report;
+        memset(&report, 0, sizeof(report));
+        report.flags = e[3];
+        report.abuse = (int32_t) getU32(e + 32);
+        if (counters) {
+            report.count = getU32(e + 20);
+            report.content = (int32_t) getU32(e + 24);
+            report.status = (int32_t) getU32(e + 28);
+            report.backendSeconds = getU16(e + 38);
+        } else {
+            report.reputation = (int32_t) getU32(e + 24);
+        }
+        storePeerReport(peer, &ip, &report, now, getU16(e + 36));
         d->entriesReceived++;
     }
 
@@ -675,10 +817,14 @@ static void receivePackets(daemon_ctx_t *ctx, const time_t now) {
         }
 #endif
 
-        if (receivePacket(ctx, &from, buf, len, now) == 0) {
+        const int rc = receivePacket(ctx, &from, buf, len, now);
+        if (rc == 0) {
             d->packetsReceived++;
         } else {
             d->packetsRejected++;
+            if (rc == -2) {
+                d->packetsWrongMode++;
+            }
         }
     }
 }
@@ -968,11 +1114,12 @@ static const char *peerStatsJson(apr_pool_t *p) {
     }
 
     return apr_psprintf(p,
-                        "{\"daemonAlive\": %s, \"packetsSent\": %lu, \"packetsReceived\": %lu, "
-                        "\"packetsRejected\": %lu, \"sendErrors\": %lu, \"entriesSent\": %lu, "
-                        "\"entriesReceived\": %lu, \"outboxDropped\": %lu}",
-                        daemonAlive(stateNow()) ? "true" : "false", (unsigned long) d->packetsSent,
-                        (unsigned long) d->packetsReceived, (unsigned long) d->packetsRejected,
+                        "{\"mode\": \"%s\", \"daemonAlive\": %s, \"packetsSent\": %lu, \"packetsReceived\": %lu, "
+                        "\"packetsRejected\": %lu, \"packetsWrongMode\": %lu, \"sendErrors\": %lu, "
+                        "\"entriesSent\": %lu, \"entriesReceived\": %lu, \"outboxDropped\": %lu}",
+                        repudiator_peer.counters ? "counters" : "verdict", daemonAlive(stateNow()) ? "true" : "false",
+                        (unsigned long) d->packetsSent, (unsigned long) d->packetsReceived,
+                        (unsigned long) d->packetsRejected, (unsigned long) d->packetsWrongMode,
                         (unsigned long) d->sendErrors, (unsigned long) d->entriesSent,
                         (unsigned long) d->entriesReceived,
                         (unsigned long) shmRingDropped(&repudiator_state.outbox));
@@ -1061,6 +1208,21 @@ static const char *setPeerMinCount(cmd_parms *cmd, __attribute__((unused)) void 
 
 static const char *setPeerMaxPackets(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     return parsePeerLong(cmd, value, 1, 1024, &repudiator_peer.maxPackets);
+}
+
+static const char *setPeerMode(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+    if (strcasecmp(value, "verdict") == 0) {
+        repudiator_peer.counters = 0;
+    } else if (strcasecmp(value, "counters") == 0) {
+        repudiator_peer.counters = 1;
+    } else {
+        return apr_psprintf(cmd->pool, "RepudiatorPeerMode: invalid value '%s', expected verdict or counters", value);
+    }
+    return NULL;
 }
 
 static const char *setPeerWeight(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
