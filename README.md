@@ -1038,8 +1038,13 @@ judges a client as if it had seen all of its requests.
   the average content reputation over all requests, `RepudiatorPerIPReputation`
   for all requests, `RepudiatorPerNetReputation` and `RepudiatorPerASNReputation`
   for all requests of the network and ASN, the status and abuse reputation and
-  the backend time of all nodes. If the client solved the POW challenge on this node, the content and
-  status reputation of the peers is left out.
+  the backend time of all nodes. If the client solved the POW challenge on this
+  node, the content and status reputation of the peers is left out.
+- With [tokens](#tokens-for-external-services), each node also sends per token
+  the requests it admitted since its last send and its requests in progress.
+  The other nodes take those requests from their bucket and count the requests
+  in progress for `conc`, so the [limits](#limits) of a token apply to the
+  cluster.
 - More clients are sent than in mode `verdict`. Watch `outboxDropped` and raise
   `RepudiatorPeerMaxPackets` if the worst clients don't fit into a send.
 
@@ -1241,7 +1246,11 @@ request beyond a limit gets `429` with `Retry-After`; this is an agreed limit,
 not abuse, so the reputation is not changed. The counters are kept per proxy
 server in shared memory (up to 4096 tokens, an entry unused for an hour is
 dropped): with several proxies behind a round robin, a partner may reach the
-limit on each of them.
+limit on each of them, unless the proxies exchange their counters with
+[`RepudiatorPeerMode counters`](#peer-exchange). Then the limits apply to all
+proxies together; roughly, because the nodes learn of each other's requests
+with the next send (`RepudiatorPeerInterval`), and a lost packet lets more
+requests through, never fewer. The automatic suspension stays per proxy.
 
 The warning and block thresholds still apply. The header is removed from the
 request, so it never reaches the backend. The id of a valid token is set as the
