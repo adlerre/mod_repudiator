@@ -26,9 +26,10 @@
 // receiving node uses the worse of its own reputation and the weighted worst reputation reported by the peers.
 //
 // Counters mode: every node sends the counters of each client with at least RepudiatorPeerMinCount requests in its scan
-// window, whatever its state: requests, average content reputation, status, abuse and backend time. The receiving node
-// adds the weighted counters of the peers to its own, as if it had seen their requests itself; so a client spreading
-// its requests over the nodes is judged by all of them. Again only own values are sent, never received ones.
+// window, whatever its state: requests, average content reputation, status, abuse and backend time; and the request
+// counts of the networks and ASNs of its clients that reach RepudiatorPeerMinCount. The receiving node adds the
+// weighted counters of the peers to its own, as if it had seen their requests itself; so a client (or a network or ASN)
+// spreading its requests over the nodes is judged by all of them. Again only own values are sent, never received ones.
 //
 // Included by mod_repudiator.c after the state store; uses its types and functions.
 
@@ -51,6 +52,8 @@
 #define PEER_TYPE_VERDICT           1
 #define PEER_TYPE_COUNTERS          2
 #define PEER_KIND_IP                1
+#define PEER_KIND_NET               2
+#define PEER_KIND_ASN               3
 #define PEER_FLAG_POW_PASSED        0x04   // bits 0-1: verdict (REP_OK, REP_WARN, REP_BLOCK)
 #define PEER_MAX_CLOCK_SKEW         30     // seconds a packet may be older or newer than the local clock
 #define PEER_SCALE                  1000.0 // reputation values are sent as integers of a thousandth
@@ -139,6 +142,8 @@ typedef struct {
 
 // Weighted sums of the counters the peers reported about a client (counters mode)
 typedef struct {
+    double nwCount; // requests of the client's network
+    double asnCount; // requests of the client's ASN
     double count;
     double content; // sum of the content reputation (average x count)
     double status;
@@ -146,12 +151,21 @@ typedef struct {
     double backendSeconds;
 } peer_counters_t;
 
-// Reports of all peers about one client
+// Reports of all peers about one client, network (counters mode) or ASN (counters mode)
 typedef struct {
     shm_entry_t e;
-    ip_node_t addr;
+    uint8_t kind; // PEER_KIND_*
+    ip_node_t addr; // client address, or network address and mask
+    uint32_t asn;
     peer_slot_t slots[PEER_MAX];
 } peer_node_t;
+
+// Lookup key of the peer table
+typedef struct {
+    uint8_t kind;
+    const ip_node_t *addr; // client (IP) or any address of the network with its mask (NET)
+    uint32_t asn;
+} peer_key_t;
 
 static apr_size_t daemonHdrBytes(void) {
     return APR_ALIGN(sizeof(daemon_hdr_t), SHM_TABLE_ALIGN);
@@ -262,12 +276,43 @@ static int worseReputation(const repudiator_config_t *cfg, const double a, const
     return cfg->blockReputation < cfg->warnReputation ? a < b : a > b;
 }
 
-static uint64_t hashPeerKey(const ip_node_t *ip) {
-    return hashRequestKey(ip);
+static uint64_t hashPeerKey(const peer_key_t *k) {
+    switch (k->kind) {
+        case PEER_KIND_NET:
+            return hashNetworkKey(k->addr) ^ 0x9e3779b97f4a7c15ULL;
+        case PEER_KIND_ASN:
+            return hashASNKey(k->asn) ^ 0xc2b2ae3d27d4eb4fULL;
+        default:
+            return hashRequestKey(k->addr);
+    }
+}
+
+static int sameMask(const ip_node_t *a, const ip_node_t *b) {
+    return a->family == AF_INET
+               ? a->mask.v4.s_addr == b->mask.v4.s_addr
+               : memcmp(&a->mask.v6, &b->mask.v6, sizeof(a->mask.v6)) == 0;
 }
 
 static int matchPeer(const void *elem, const void *key) {
-    return sameIP(&((const peer_node_t *) elem)->addr, key);
+    const peer_node_t *node = elem;
+    const peer_key_t *k = key;
+    if (node->kind != k->kind) {
+        return 0;
+    }
+    switch (k->kind) {
+        case PEER_KIND_NET:
+            return node->addr.family == k->addr->family && sameMask(&node->addr, k->addr)
+                   && isInRange(&node->addr, k->addr);
+        case PEER_KIND_ASN:
+            return node->asn == k->asn;
+        default:
+            return sameIP(&node->addr, k->addr);
+    }
+}
+
+static peer_key_t ipKey(const ip_node_t *ip) {
+    const peer_key_t k = {PEER_KIND_IP, ip, 0};
+    return k;
 }
 
 // Combines the own reputation of ip with the reports of the peers: the worse of the own value and the weighted worst
@@ -288,7 +333,8 @@ static double peerReputation(const repudiator_config_t *cfg, const ip_node_t *ip
     int found = 0;
     double worst = 0.0;
 
-    const peer_node_t *node = shmTableFind(t, hashPeerKey(ip), ip, matchPeer, now);
+    const peer_key_t key = ipKey(ip);
+    const peer_node_t *node = shmTableFind(t, hashPeerKey(&key), &key, matchPeer, now);
     if (node != NULL) {
         for (int i = 0; i < PEER_MAX; ++i) {
             const peer_slot_t *slot = &node->slots[i];
@@ -313,9 +359,32 @@ static double peerReputation(const repudiator_config_t *cfg, const ip_node_t *ip
     return worseReputation(cfg, weighted, own) ? weighted : own;
 }
 
-// Sums up the counters the peers reported about ip, weighted with RepudiatorPeerWeight (counters mode). Returns 0 if
-// there are none.
-static int peerCounters(const ip_node_t *ip, peer_counters_t *out) {
+// Is the mask of addr the full address length (a network of a single address)?
+static int isHostMask(const ip_node_t *addr) {
+    static const unsigned char full[16] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                           0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    return addr->family == AF_INET ? addr->mask.v4.s_addr == 0xffffffffU
+                                   : memcmp(&addr->mask.v6, full, sizeof(full)) == 0;
+}
+
+// Sum of the request counts the peers reported for a network or an ASN; t must be locked
+static double peerKindCount(const shm_table_t *t, const peer_key_t *key, const time_t now, int *found) {
+    double count = 0.0;
+    const peer_node_t *node = shmTableFind(t, hashPeerKey(key), key, matchPeer, now);
+    if (node != NULL) {
+        for (int i = 0; i < PEER_MAX; ++i) {
+            if (node->slots[i].expires >= now) {
+                count += (double) node->slots[i].count;
+                *found = 1;
+            }
+        }
+    }
+    return count;
+}
+
+// Sums up the counters the peers reported about the client req (address ip), its network and its ASN, weighted with
+// RepudiatorPeerWeight (counters mode). Returns 0 if there are none.
+static int peerCounters(const ip_node_t *ip, const req_node_t *req, peer_counters_t *out) {
     memset(out, 0, sizeof(*out));
     if (!peerCountersMode() || repudiator_state.daemon == NULL) {
         return 0;
@@ -328,7 +397,8 @@ static int peerCounters(const ip_node_t *ip, peer_counters_t *out) {
 
     const time_t now = stateNow();
     int found = 0;
-    const peer_node_t *node = shmTableFind(t, hashPeerKey(ip), ip, matchPeer, now);
+    const peer_key_t key = ipKey(ip);
+    const peer_node_t *node = shmTableFind(t, hashPeerKey(&key), &key, matchPeer, now);
     if (node != NULL) {
         for (int i = 0; i < PEER_MAX; ++i) {
             const peer_slot_t *slot = &node->slots[i];
@@ -344,9 +414,24 @@ static int peerCounters(const ip_node_t *ip, peer_counters_t *out) {
         }
     }
 
+    // The network as the MaxMind lookup gave it (req->addr carries the mask), and the ASN. A network of a single
+    // address (not in the database) is not sent: its count is the one of the client.
+    if (isHostMask(&req->addr)) {
+        out->nwCount = out->count;
+    } else {
+        const peer_key_t nwKey = {PEER_KIND_NET, &req->addr, 0};
+        out->nwCount = peerKindCount(t, &nwKey, now, &found);
+    }
+    if (req->asn != 0) {
+        const peer_key_t asnKey = {PEER_KIND_ASN, NULL, req->asn};
+        out->asnCount = peerKindCount(t, &asnKey, now, &found);
+    }
+
     shmTableUnlock(t);
 
     const double w = repudiator_peer.weight;
+    out->nwCount *= w;
+    out->asnCount *= w;
     out->count *= w;
     out->content *= w;
     out->status *= w;
@@ -356,21 +441,23 @@ static int peerCounters(const ip_node_t *ip, peer_counters_t *out) {
 }
 
 // The reputation of a client with the counters of the peers added to its own (counters mode): as calcReputation and
-// the formula of accessChecker, with requests, content, status and abuse reputation and backend time of all nodes. If
+// the formula of accessChecker, with requests, content, status and abuse reputation, backend time and the requests of
+// the client's network and ASN of all nodes. If
 // the client passed the POW challenge on this node, the content and status reputation of the peers is left out (the
 // POW resets the local ones as well). *peers is set if any peer reported the client.
 static double peerCountersReputation(const repudiator_config_t *cfg, const ip_node_t *ip, const req_node_t *req,
                                      const double damp, const double statusDamp, const int powPassed, int *peers) {
     peer_counters_t pc;
-    *peers = peerCounters(ip, &pc);
+    *peers = peerCounters(ip, req, &pc);
 
     const double count = (double) req->count + pc.count;
     const double content = req->ipReputation + req->uaReputation + req->uriReputation + req->asnReputation +
                            req->countryReputation + (powPassed ? 0.0 : pc.content);
     const double basic = count > 0.0 ? content / count : 0.0;
     const double perIP = cfg->perIPReputation * count;
-    const double perNet = calcReputation(cfg, req, 2);
-    const double perASN = calcReputation(cfg, req, 3);
+    const double perNet = cfg->perNetworkReputation * ((double) getNetworkCount(&req->addr) + pc.nwCount);
+    const double perASN = req->asn != 0 ? cfg->perASNReputation * ((double) getASNCount(req->asn) + pc.asnCount)
+                                        : 0.0;
     const double perBackend = cfg->perBackendSecondReputation * (req->backendSeconds + pc.backendSeconds);
     const double status = req->statusReputation + (powPassed ? 0.0 : pc.status);
     const double abuse = req->abuseReputation + pc.abuse;
@@ -378,8 +465,8 @@ static double peerCountersReputation(const repudiator_config_t *cfg, const ip_no
     return damp * (basic + perIP + perNet + perASN + perBackend) + statusDamp * status + abuse;
 }
 
-// Stores the report of peer about one client (report.expires is set here)
-static void storePeerReport(const int peer, const ip_node_t *ip, const peer_slot_t *report, const time_t now,
+// Stores the report of peer about one client, network or ASN (report.expires is set here)
+static void storePeerReport(const int peer, const peer_key_t *key, const peer_slot_t *report, const time_t now,
                             const time_t ttl) {
     const shm_table_t *t = &repudiator_state.peers;
     if (shmTableLock(t) != APR_SUCCESS) {
@@ -387,9 +474,13 @@ static void storePeerReport(const int peer, const ip_node_t *ip, const peer_slot
     }
 
     int created;
-    peer_node_t *node = shmTableUpsert(t, hashPeerKey(ip), ip, matchPeer, now, &created);
+    peer_node_t *node = shmTableUpsert(t, hashPeerKey(key), key, matchPeer, now, &created);
     if (created) {
-        node->addr = *ip;
+        node->kind = key->kind;
+        if (key->addr != NULL) {
+            node->addr = *key->addr;
+        }
+        node->asn = key->asn;
     }
 
     peer_slot_t *slot = &node->slots[peer];
@@ -462,51 +553,103 @@ static int32_t scaleReputation(const double value) {
     return (int32_t) scaled;
 }
 
+// Number of leading one bits of a network mask
+static int maskPrefix(const ip_node_t *addr) {
+    const unsigned char *m = addr->family == AF_INET ? (const unsigned char *) &addr->mask.v4
+                                                     : (const unsigned char *) &addr->mask.v6;
+    const int bytes = addr->family == AF_INET ? 4 : 16;
+    int prefix = 0;
+    for (int i = 0; i < bytes; ++i) {
+        for (int b = 7; b >= 0 && (m[i] >> b & 1); --b) {
+            prefix++;
+        }
+        if (m[i] != 0xff) {
+            break;
+        }
+    }
+    return prefix;
+}
+
+// Writes the family, prefix and key of an IP (prefix = full length) or a network (address masked) entry
+static void writeAddress(unsigned char *p, const ip_node_t *addr, const int network) {
+    if (addr->family == AF_INET) {
+        p[1] = 4;
+        p[2] = (unsigned char) (network ? maskPrefix(addr) : 32);
+        const uint32_t v4 = network ? addr->ip.v4.s_addr & addr->mask.v4.s_addr : addr->ip.v4.s_addr;
+        memcpy(p + 4, &v4, 4);
+    } else {
+        p[1] = 6;
+        p[2] = (unsigned char) (network ? maskPrefix(addr) : 128);
+        for (int i = 0; i < 16; ++i) {
+            p[4 + i] = network ? addr->ip.v6.s6_addr[i] & addr->mask.v6.s6_addr[i] : addr->ip.v6.s6_addr[i];
+        }
+    }
+}
+
+static uint16_t clampU16(const double v) {
+    return v >= UINT16_MAX ? UINT16_MAX : v > 0.0 ? (uint16_t) (v + 0.5) : 0;
+}
+
 static void writeEntry(unsigned char *p, const ip_node_t *ip, const uint8_t flags, const size_t count,
                        const double reputation, const double status, const double abuse, const uint16_t ttl,
                        const double backendSeconds) {
     memset(p, 0, PEER_ENTRY_SIZE);
     p[0] = PEER_KIND_IP;
-    if (ip->family == AF_INET) {
-        p[1] = 4;
-        p[2] = 32;
-        memcpy(p + 4, &ip->ip.v4, 4);
-    } else {
-        p[1] = 6;
-        p[2] = 128;
-        memcpy(p + 4, &ip->ip.v6, 16);
-    }
+    writeAddress(p, ip, 0);
     p[3] = flags;
     putU32(p + 20, count > UINT32_MAX ? UINT32_MAX : (uint32_t) count);
     putU32(p + 24, (uint32_t) scaleReputation(reputation));
     putU32(p + 28, (uint32_t) scaleReputation(status));
     putU32(p + 32, (uint32_t) scaleReputation(abuse));
     putU16(p + 36, ttl);
-    putU16(p + 38, backendSeconds >= UINT16_MAX ? UINT16_MAX : backendSeconds > 0.0
-                                                                   ? (uint16_t) (backendSeconds + 0.5)
-                                                                   : 0);
+    putU16(p + 38, clampU16(backendSeconds));
 }
 
-// Parses an entry into ip; returns 0 if it is a valid IP entry
-static int readEntry(const unsigned char *p, ip_node_t *ip) {
-    if (p[0] != PEER_KIND_IP) {
+// Writes the request count of a network (addr with its mask) or, if addr is NULL, of an ASN (counters mode)
+static void writeCountEntry(unsigned char *p, const ip_node_t *addr, const uint32_t asn, const size_t count,
+                            const uint16_t ttl) {
+    memset(p, 0, PEER_ENTRY_SIZE);
+    if (addr != NULL) {
+        p[0] = PEER_KIND_NET;
+        writeAddress(p, addr, 1);
+    } else {
+        p[0] = PEER_KIND_ASN;
+        putU32(p + 4, asn);
+    }
+    putU32(p + 20, count > UINT32_MAX ? UINT32_MAX : (uint32_t) count);
+    putU16(p + 36, ttl);
+}
+
+// Parses the key of an entry into *ip (client, or network address and mask) and *asn. Returns the kind, or -1 if the
+// entry is invalid.
+static int readEntry(const unsigned char *p, ip_node_t *ip, uint32_t *asn) {
+    memset(ip, 0, sizeof(*ip));
+    *asn = 0;
+
+    if (p[0] == PEER_KIND_ASN) {
+        *asn = getU32(p + 4);
+        return *asn != 0 ? PEER_KIND_ASN : -1;
+    }
+    if (p[0] != PEER_KIND_IP && p[0] != PEER_KIND_NET) {
         return -1;
     }
 
-    memset(ip, 0, sizeof(*ip));
-    if (p[1] == 4 && p[2] == 32) {
+    const int prefix = p[2];
+    if (p[1] == 4 && (p[0] == PEER_KIND_NET ? prefix <= 32 : prefix == 32)) {
         ip->family = AF_INET;
         memcpy(&ip->ip.v4, p + 4, 4);
-        memset(&ip->mask.v4, 0xff, sizeof(ip->mask.v4));
-    } else if (p[1] == 6 && p[2] == 128) {
+        ip->mask.v4.s_addr = prefix2mask(prefix);
+        ip->ip.v4.s_addr &= ip->mask.v4.s_addr;
+    } else if (p[1] == 6 && (p[0] == PEER_KIND_NET ? prefix <= 128 : prefix == 128)) {
         ip->family = AF_INET6;
         memcpy(&ip->ip.v6, p + 4, 16);
-        memset(&ip->mask.v6, 0xff, sizeof(ip->mask.v6));
+        ipv6PrefixToMask((unsigned) prefix, &ip->mask.v6);
+        ipv6ApplyMask(&ip->ip.v6, &ip->mask.v6);
     } else {
         return -1;
     }
 
-    return 0;
+    return p[0];
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -549,6 +692,49 @@ static int compareShareItems(const void *a, const void *b) {
         return -1;
     }
     return worseReputation(repudiator_sort_cfg, rb, ra) ? 1 : 0;
+}
+
+// A network or an ASN to send (counters mode)
+typedef struct {
+    ip_node_t addr; // an address of the network with its mask; unused for an ASN
+    uint32_t asn; // 0 for a network
+    size_t count;
+    time_t windowStart;
+} count_item_t;
+
+// Local request count and window start of the network of addr (with its mask), or of asn if addr is NULL. Returns 0 if
+// there is an entry.
+static int getCountWindow(const ip_node_t *addr, const uint32_t asn, size_t *count, time_t *windowStart) {
+    const shm_table_t *t = addr != NULL ? &repudiator_state.networks : &repudiator_state.asns;
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return -1;
+    }
+
+    int rc = -1;
+    if (addr != NULL) {
+        const nw_count_t *node = shmTableFind(t, hashNetworkKey(addr), addr, matchNetwork, stateNow());
+        if (node != NULL) {
+            *count = node->count;
+            *windowStart = node->windowStart;
+            rc = 0;
+        }
+    } else {
+        const asn_count_t *node = shmTableFind(t, hashASNKey(asn), &asn, matchASN, stateNow());
+        if (node != NULL) {
+            *count = node->count;
+            *windowStart = node->windowStart;
+            rc = 0;
+        }
+    }
+
+    shmTableUnlock(t);
+    return rc;
+}
+
+// Seconds until the end of a scan window that started at windowStart, at least 1 (as ttl of an entry)
+static uint16_t windowTtl(const time_t windowStart, const time_t scanTime, const time_t now) {
+    const time_t ttl = windowStart + scanTime - now;
+    return ttl < 1 ? 1 : ttl > UINT16_MAX ? UINT16_MAX : (uint16_t) ttl;
 }
 
 // Clears or sets the flag that the reputation of ip was shared with the peers
@@ -634,14 +820,40 @@ static void flushOutbox(daemon_ctx_t *ctx, const time_t now) {
         return;
     }
 
-    // Current values of the clients worth sharing, plus those shared before that are no longer (to clear them)
+    // Current values of the clients worth sharing, plus those shared before that are no longer (to clear them). In
+    // counters mode also the networks and ASNs of all queued clients.
     share_item_t *items = apr_palloc(p, n * sizeof(share_item_t));
     unsigned int count = 0;
+    apr_hash_t *nets = apr_hash_make(p);
+    apr_hash_t *asns = apr_hash_make(p);
     for (apr_hash_index_t *hi = apr_hash_first(p, seen); hi != NULL; hi = apr_hash_next(hi)) {
         const ip_node_t *a = apr_hash_this_val(hi);
         share_item_t *item = &items[count];
         if (getRequest(a, &item->req) != 0) {
             continue;
+        }
+        if (repudiator_peer.counters && !isHostMask(&item->req.addr)) {
+            // Key of the network: masked address and mask, as in hashNetworkKey
+            ip_node_t nk;
+            memset(&nk, 0, sizeof(nk));
+            nk.family = item->req.addr.family;
+            nk.mask = item->req.addr.mask;
+            if (nk.family == AF_INET) {
+                nk.ip.v4.s_addr = item->req.addr.ip.v4.s_addr & item->req.addr.mask.v4.s_addr;
+            } else {
+                nk.ip.v6 = item->req.addr.ip.v6;
+                ipv6ApplyMask(&nk.ip.v6, &nk.mask.v6);
+            }
+            if (apr_hash_get(nets, &nk, sizeof(nk)) == NULL) {
+                apr_hash_set(nets, apr_pmemdup(p, &nk, sizeof(nk)), sizeof(nk),
+                             apr_pmemdup(p, &item->req.addr, sizeof(ip_node_t)));
+            }
+        }
+        if (repudiator_peer.counters) {
+            if (item->req.asn != 0 && apr_hash_get(asns, &item->req.asn, sizeof(uint32_t)) == NULL) {
+                uint32_t *asn = apr_pmemdup(p, &item->req.asn, sizeof(uint32_t));
+                apr_hash_set(asns, asn, sizeof(uint32_t), asn);
+            }
         }
         const int worthy = shareworthy(ctx->cfg, &item->req);
         if (worthy != item->req.peerShared) {
@@ -653,33 +865,68 @@ static void flushOutbox(daemon_ctx_t *ctx, const time_t now) {
         }
     }
 
-    // Worst first, so they are sent when the limit of packets is reached
+    // Networks and ASNs that reach MinCount on this node
+    const unsigned int maxCounts = apr_hash_count(nets) + apr_hash_count(asns);
+    count_item_t *counts = apr_palloc(p, (maxCounts > 0 ? maxCounts : 1) * sizeof(count_item_t));
+    unsigned int numCounts = 0;
+    for (apr_hash_index_t *hi = apr_hash_first(p, nets); hi != NULL; hi = apr_hash_next(hi)) {
+        count_item_t *c = &counts[numCounts];
+        memset(c, 0, sizeof(*c));
+        c->addr = *(const ip_node_t *) apr_hash_this_val(hi);
+        if (getCountWindow(&c->addr, 0, &c->count, &c->windowStart) == 0
+            && c->count >= (size_t) repudiator_peer.minCount) {
+            numCounts++;
+        }
+    }
+    for (apr_hash_index_t *hi = apr_hash_first(p, asns); hi != NULL; hi = apr_hash_next(hi)) {
+        count_item_t *c = &counts[numCounts];
+        memset(c, 0, sizeof(*c));
+        c->asn = *(const uint32_t *) apr_hash_this_val(hi);
+        if (getCountWindow(NULL, c->asn, &c->count, &c->windowStart) == 0
+            && c->count >= (size_t) repudiator_peer.minCount) {
+            numCounts++;
+        }
+    }
+
+    // Worst first, so they are sent when the limit of packets is reached; networks and ASNs (few, and what reveals a
+    // distributed client) before them
     repudiator_sort_cfg = ctx->cfg;
     qsort(items, count, sizeof(share_item_t), compareShareItems);
 
     const unsigned int limit = (unsigned int) repudiator_peer.maxPackets * PEER_ENTRIES_PER_PACKET;
-    if (count > limit) {
-        count = limit;
+    if (numCounts > limit) {
+        numCounts = limit;
+    }
+    if (count > limit - numCounts) {
+        count = limit - numCounts;
     }
 
     const time_t verdictTtl = ctx->cfg->scanTime * 2;
 
     unsigned char buf[PEER_PACKET_MAX];
     int inPacket = 0;
+    for (unsigned int i = 0; i < numCounts; ++i) {
+        const count_item_t *c = &counts[i];
+        writeCountEntry(buf + PEER_HEADER_SIZE + inPacket * PEER_ENTRY_SIZE, c->asn == 0 ? &c->addr : NULL, c->asn,
+                        c->count, windowTtl(c->windowStart, ctx->cfg->scanTime, now));
+        if (++inPacket == PEER_ENTRIES_PER_PACKET) {
+            sendPacket(ctx, buf, inPacket);
+            inPacket = 0;
+        }
+    }
     for (unsigned int i = 0; i < count; ++i) {
         const req_node_t *req = &items[i].req;
         const uint8_t flags = (uint8_t) reputationState(ctx->cfg, req->ownReputation);
         unsigned char *entry = buf + PEER_HEADER_SIZE + inPacket * PEER_ENTRY_SIZE;
         if (repudiator_peer.counters) {
-            // The counters end with the scan window of this node; at least a second, so they arrive
-            time_t ttlSeconds = req->windowStart + ctx->cfg->scanTime - now;
-            ttlSeconds = ttlSeconds < 1 ? 1 : ttlSeconds > UINT16_MAX ? UINT16_MAX : ttlSeconds;
+            // The counters end with the scan window of this node
             const double content = req->count > 0
                                        ? (req->ipReputation + req->uaReputation + req->uriReputation +
                                           req->asnReputation + req->countryReputation) / (double) req->count
                                        : 0.0;
             writeEntry(entry, &items[i].addr, flags, req->count, content, req->statusReputation,
-                       req->abuseReputation, (uint16_t) ttlSeconds, req->backendSeconds);
+                       req->abuseReputation, windowTtl(req->windowStart, ctx->cfg->scanTime, now),
+                       req->backendSeconds);
         } else {
             writeEntry(entry, &items[i].addr, flags, req->count, req->ownReputation, 0.0, req->abuseReputation,
                        verdictTtl > UINT16_MAX ? UINT16_MAX : (uint16_t) verdictTtl, 0.0);
@@ -772,9 +1019,13 @@ static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const un
     for (uint16_t i = 0; i < count; ++i) {
         const unsigned char *e = buf + PEER_HEADER_SIZE + (size_t) i * PEER_ENTRY_SIZE;
         ip_node_t ip;
-        if (readEntry(e, &ip) != 0) {
+        uint32_t asn;
+        const int kind = readEntry(e, &ip, &asn);
+        // Networks and ASNs only in counters mode
+        if (kind < 0 || (kind != PEER_KIND_IP && !counters)) {
             continue;
         }
+        const peer_key_t key = {(uint8_t) kind, kind == PEER_KIND_ASN ? NULL : &ip, asn};
         peer_slot_t report;
         memset(&report, 0, sizeof(report));
         report.flags = e[3];
@@ -787,7 +1038,7 @@ static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const un
         } else {
             report.reputation = (int32_t) getU32(e + 24);
         }
-        storePeerReport(peer, &ip, &report, now, getU16(e + 36));
+        storePeerReport(peer, &key, &report, now, getU16(e + 36));
         d->entriesReceived++;
     }
 
