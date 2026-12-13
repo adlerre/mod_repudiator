@@ -1028,11 +1028,17 @@ judges a client as if it had seen all of its requests.
 - Shared are the number of requests, the average content reputation (IP, ASN,
   user agent, URI, country), the status and abuse reputation and the backend
   time. The reports expire with the scan window of the sender.
+- Also shared are the request counts of the networks and ASNs (from the
+  [MaxMind databases](#maxmind-databases)) of all clients, once they reach
+  `RepudiatorPeerMinCount` on the sender, even if each client stays below it.
+  An address that is not in the database is its own network; it is not sent
+  separately.
 - For each request, the module adds the counters of the peers, multiplied by
   `RepudiatorPeerWeight`, to its own and computes the reputation from the sum:
   the average content reputation over all requests, `RepudiatorPerIPReputation`
-  for all requests, the status and abuse reputation and the backend time of all
-  nodes. If the client solved the POW challenge on this node, the content and
+  for all requests, `RepudiatorPerNetReputation` and `RepudiatorPerASNReputation`
+  for all requests of the network and ASN, the status and abuse reputation and
+  the backend time of all nodes. If the client solved the POW challenge on this node, the content and
   status reputation of the peers is left out.
 - More clients are sent than in mode `verdict`. Watch `outboxDropped` and raise
   `RepudiatorPeerMaxPackets` if the worst clients don't fit into a send.

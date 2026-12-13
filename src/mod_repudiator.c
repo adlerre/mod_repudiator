@@ -2244,8 +2244,10 @@ static int accessChecker(request_rec *r) {
                                          : STATS_STATE_OK;
         statsDecide(r, statsState, statsFlags, req, 1, asn, countryCode);
 
-        // Queue the client for the peers if its own reputation is worth sharing, or to clear it at the peers
-        if (req->peerShared || shareworthy(cfg, req)) {
+        // Queue the client for the peers if its own reputation is worth sharing, or to clear it at the peers. In counters
+        // mode every client: the daemon also sends the counts of its network and ASN, which many clients below
+        // RepudiatorPeerMinCount may add up to.
+        if (peerCountersMode() || req->peerShared || shareworthy(cfg, req)) {
             markDirty(&addr);
         }
 
