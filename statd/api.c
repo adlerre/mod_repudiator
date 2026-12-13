@@ -611,6 +611,8 @@ static int apiStart(void) {
         return -1;
     }
     sqlite3_busy_timeout(api_db, 5000);
+    // Like the writer: no temporary files for large sorts (private /tmp, not writable for the SELinux domain)
+    sqlite3_exec(api_db, "PRAGMA temp_store = MEMORY", NULL, NULL, NULL);
 
     // The listening socket is ours, so a failed bind is logged with its reason (MHD_start_daemon only returns NULL)
     int fd = apiListenSocket(statd_cfg.apiListen);

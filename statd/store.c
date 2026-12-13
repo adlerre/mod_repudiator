@@ -143,8 +143,10 @@ static int storeOpen(const char *path) {
     }
     sqlite3_busy_timeout(store_db, 5000);
 
+    // temp_store: sorts of the hour rollup must not spill into temporary files: /tmp and /var/tmp are private
+    // (PrivateTmp) and not writable for the SELinux domain, and the failed write aborts the whole transaction
     if (storeExec("PRAGMA journal_mode = WAL") != 0 || storeExec("PRAGMA synchronous = NORMAL") != 0
-        || storeExec(store_schema) != 0) {
+        || storeExec("PRAGMA temp_store = MEMORY") != 0 || storeExec(store_schema) != 0) {
         return -1;
     }
 
@@ -205,6 +207,11 @@ static void storeSaveNode(statd_node_t *node) {
 static void storeCommit(void) {
     if (!store_in_tx) {
         return;
+    }
+    // An I/O or full error rolls the whole transaction back: its events are lost, the counters still go in
+    if (sqlite3_get_autocommit(store_db)) {
+        logMsg(LOG_ERR, "database: the transaction was rolled back after an error");
+        store_in_tx = 0;
     }
     for (int i = 0; i < statd_cfg.nodes->nelts; ++i) {
         statd_node_t *node = &APR_ARRAY_IDX(statd_cfg.nodes, i, statd_node_t);
