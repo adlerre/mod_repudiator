@@ -591,6 +591,11 @@ static int shareworthy(const repudiator_config_t *cfg, const req_node_t *req);
 
 static double peerReputation(const repudiator_config_t *cfg, const ip_node_t *ip, double own, int powPassed);
 
+static int peerCountersMode(void);
+
+static double peerCountersReputation(const repudiator_config_t *cfg, const ip_node_t *ip, const req_node_t *req,
+                                     double damp, double statusDamp, int powPassed, int *peers);
+
 static int initDaemon(apr_pool_t *pconf, server_rec *s);
 
 static void childInitPeers(void);
@@ -2103,6 +2108,19 @@ double calcReputation(const repudiator_config_t *cfg, const req_node_t *reqNode,
 #include "token.c"
 #include "stats_export.c"
 
+// The reputation of a client including what the peers reported: in verdict mode the worse of the own reputation and
+// the weighted worst one of the peers, in counters mode computed from the own and the peers' counters together.
+// req->ownReputation must be set.
+static double reputationWithPeers(const repudiator_config_t *cfg, const ip_node_t *ip, const req_node_t *req,
+                                  const double damp, const double statusDamp, const int powPassed) {
+    if (peerCountersMode()) {
+        int peers;
+        const double rep = peerCountersReputation(cfg, ip, req, damp, statusDamp, powPassed, &peers);
+        return peers ? rep : req->ownReputation;
+    }
+    return peerReputation(cfg, ip, req->ownReputation, powPassed);
+}
+
 static int accessChecker(request_rec *r) {
     repudiator_config_t *cfg = (repudiator_config_t *) ap_get_module_config(
         r->server->module_config, &repudiator_module);
@@ -2170,7 +2188,7 @@ static int accessChecker(request_rec *r) {
 
         req->ownReputation = damp * (basicRep + perIPRep + perNetRep + perASNRep + perBackendRep) +
                              statusDamp * req->statusReputation + req->abuseReputation;
-        req->reputation = peerReputation(cfg, &addr, req->ownReputation, 0);
+        req->reputation = reputationWithPeers(cfg, &addr, req, damp, statusDamp, 0);
         storeRequestReputation(&addr, req->reputation, req->ownReputation, 0);
 
         int repState = reputationState(cfg, req->reputation);
@@ -2212,7 +2230,7 @@ static int accessChecker(request_rec *r) {
 
             req->ownReputation = damp * (basicRep + perIPRep + perNetRep + perASNRep + perBackendRep) +
                                  statusDamp * req->statusReputation + req->abuseReputation;
-            req->reputation = peerReputation(cfg, &addr, req->ownReputation, 1);
+            req->reputation = reputationWithPeers(cfg, &addr, req, damp, statusDamp, 1);
             storeRequestReputation(&addr, req->reputation, req->ownReputation, 1);
 
             repState = reputationState(cfg, req->reputation);
@@ -2303,7 +2321,7 @@ static int accessChecker(request_rec *r) {
                     damp * perNetRep,
                     damp * perASNRep,
                     damp * perBackendRep,
-                    // The reputation reported by the peers, if it decided over the own one
+                    // The reputation with the peers' reports or counters, if it differs from the own one
                     req->reputation != req->ownReputation ? req->reputation : 0.0
                 );
 
@@ -4324,6 +4342,10 @@ static const command_rec configCmds[] = {
 
     AP_INIT_TAKE1("RepudiatorPeerInterval", setPeerInterval, NULL, RSRC_CONF,
                   "Milliseconds between two sends to the peers (default 500)"),
+
+    AP_INIT_TAKE1("RepudiatorPeerMode", setPeerMode, NULL, RSRC_CONF,
+                  "verdict (share the own reputation of conspicuous clients, default) or counters (share the counters "
+                  "of all clients, judged as if one node had seen all requests)"),
 
     AP_INIT_TAKE1("RepudiatorPeerWeight", setPeerWeight, NULL, RSRC_CONF,
                   "Factor for the reputation reported by the peers (default 1.0)"),

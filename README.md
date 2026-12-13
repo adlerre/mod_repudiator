@@ -998,17 +998,44 @@ The request processing never waits for the network. A separate process,
   format, signature, clock difference of at most 30 seconds, no replay) and
   stores the reported values in shared memory. They expire after twice the
   `RepudiatorScanTime` of the sender.
+- How the reported values are used depends on `RepudiatorPeerMode` (see
+  below).
+
+Each node only sends its own values, never the values it received, so nothing
+is counted twice.
+
+**Mode `verdict`** (default): the nodes share their reputation of conspicuous
+clients.
+
+- A client is shared when it sent at least `RepudiatorPeerMinCount` requests
+  and its own reputation is in the `WARN`, `BLOCK` or POW range, or it got an
+  abuse penalty. A client that was shared and recovered is sent once more, so
+  the peers see the better value. The reports expire after twice the
+  `RepudiatorScanTime` of the sender.
 - For each request, the module uses the worse of its own reputation and the
   worst reputation reported by a peer, multiplied by `RepudiatorPeerWeight`.
   "Worse" follows the direction of the thresholds. If the client solved the POW
   challenge on this node, only the penalties of the peers for abuse (error
   ratio, connection limit, slow requests) are taken over.
 
-A client is shared when it sent at least `RepudiatorPeerMinCount` requests and
-its own reputation is in the `WARN`, `BLOCK` or POW range, or it got an abuse
-penalty. A client that was shared and recovered is sent once more, so the peers
-see the better value. Each node only sends its own reputation, never the values
-it received.
+**Mode `counters`**: the nodes share the counters of all clients, and each node
+judges a client as if it had seen all of its requests.
+
+- A client is shared when it sent at least `RepudiatorPeerMinCount` requests
+  within the scan window, whatever its reputation, or it got an abuse penalty.
+  A client that spreads its requests over the nodes and stays below the
+  thresholds on each of them is recognized this way.
+- Shared are the number of requests, the average content reputation (IP, ASN,
+  user agent, URI, country), the status and abuse reputation and the backend
+  time. The reports expire with the scan window of the sender.
+- For each request, the module adds the counters of the peers, multiplied by
+  `RepudiatorPeerWeight`, to its own and computes the reputation from the sum:
+  the average content reputation over all requests, `RepudiatorPerIPReputation`
+  for all requests, the status and abuse reputation and the backend time of all
+  nodes. If the client solved the POW challenge on this node, the content and
+  status reputation of the peers is left out.
+- More clients are sent than in mode `verdict`. Watch `outboxDropped` and raise
+  `RepudiatorPeerMaxPackets` if the worst clients don't fit into a send.
 
 The daemon is restarted by the parent process if it exits, and stopped on a
 restart or stop of httpd. If it is not running, each child logs a warning once
@@ -1099,15 +1126,27 @@ directive into an included file.
 RepudiatorPeerSecret "change-me-to-a-long-random-secret-of-32+-chars"
 ```
 
+#### `RepudiatorPeerMode`
+
+`verdict` or `counters` (see [How it works](#how-it-works)). All nodes must use
+the same mode: packets of the other mode are ignored, counted as
+`packetsRejected` and `packetsWrongMode`, and logged once per peer. Default:
+`verdict`.
+
+```apache
+RepudiatorPeerMode counters
+```
+
 #### `RepudiatorPeerInterval`
 
 Milliseconds between two sends of the daemon (`50` to `60000`). Default: `500`.
 
 #### `RepudiatorPeerWeight`
 
-Factor for the reputation reported by the peers (`0` to `10`). With `0.5`, a
-peer must report twice the block threshold before a client is blocked here
-because of it. `0` disables taking over the values of the peers while this
+Factor for the reputation (mode `verdict`) or the counters (mode `counters`)
+reported by the peers (`0` to `10`). With `0.5` in mode `verdict`, a peer must
+report twice the block threshold before a client is blocked here because of
+it; in mode `counters`, two requests on a peer count like one here. `0` disables taking over the values of the peers while this
 node still sends its own. Default: `1.0`.
 
 #### `RepudiatorPeerMinCount`
@@ -1506,10 +1545,12 @@ With the peer exchange enabled, the response contains a `peers` object as well:
 
 ```json
 "peers": {
+  "mode": "counters",
   "daemonAlive": true,
   "packetsSent": 1200,
   "packetsReceived": 1180,
   "packetsRejected": 0,
+  "packetsWrongMode": 0,
   "sendErrors": 0,
   "entriesSent": 5400,
   "entriesReceived": 5100,
@@ -1539,7 +1580,8 @@ send buffer (it was full, or a line was cut by a lost connection).
 
 `packetsSent` and `entriesSent` count each peer separately. `packetsRejected`
 counts packets that failed a check (unknown sender, format, signature, clock,
-replay); `outboxDropped` counts clients that could not be queued because the
+replay, other `RepudiatorPeerMode`; the latter also in `packetsWrongMode`);
+`outboxDropped` counts clients that could not be queued because the
 ring was full. The values are reset when httpd restarts.
 
 The fields are:
