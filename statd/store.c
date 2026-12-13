@@ -53,7 +53,15 @@ static const char *const store_schema =
     " count REAL NOT NULL, acted REAL NOT NULL, error REAL NOT NULL,"
     " PRIMARY KEY (time, dim, key)) WITHOUT ROWID;"
     // Hours whose minutes changed and that have to be summed up (again)
-    "CREATE TABLE IF NOT EXISTS rollup_pending (hour INTEGER PRIMARY KEY);";
+    "CREATE TABLE IF NOT EXISTS rollup_pending (hour INTEGER PRIMARY KEY);"
+    // Events with the flag emergency (the node was in the emergency mode) per minute or hour and node. Added without a
+    // new schema version: older versions ignore the tables.
+    "CREATE TABLE IF NOT EXISTS emergency_minute ("
+    " time INTEGER NOT NULL, node TEXT NOT NULL, events INTEGER NOT NULL,"
+    " PRIMARY KEY (time, node)) WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS emergency_hour ("
+    " time INTEGER NOT NULL, node TEXT NOT NULL, events INTEGER NOT NULL,"
+    " PRIMARY KEY (time, node)) WITHOUT ROWID;";
 
 // Columns of the events table in the order of the insert statement
 enum {

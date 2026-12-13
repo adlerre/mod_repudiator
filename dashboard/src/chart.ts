@@ -20,10 +20,17 @@ export interface ChartSeries {
     values: number[]; // one per time
 }
 
+// Steps that are highlighted in the background, e.g. the emergency mode, with the nodes it applied to
+export interface ChartMarks {
+    label: string;
+    nodes: string[][]; // one per time, empty if not marked
+}
+
 export interface ChartData {
     times: number[]; // seconds since 1970, equally spaced by step
     step: number;
     series: ChartSeries[];
+    marks?: ChartMarks;
 }
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -99,6 +106,16 @@ export function renderChart(container: HTMLElement, data: ChartData, emptyText: 
         label.textContent = fmtTick(t, tickStep);
     }
 
+    // Marked steps behind the areas
+    const marks = data.marks;
+    marks?.nodes.forEach((nodes, i) => {
+        if (nodes.length > 0 && i < n) {
+            const xa = x(data.times[i]);
+            svg("rect", {x: xa, y: MARGIN.top, width: Math.max(1, x(data.times[i] + data.step) - xa), height: plotH,
+                class: "mark"}, root);
+        }
+    });
+
     // Areas: each series on top of the ones before; a point covers its step
     const below = new Array<number>(n).fill(0);
     for (const ser of data.series) {
@@ -145,6 +162,10 @@ export function renderChart(container: HTMLElement, data: ChartData, emptyText: 
         const total = el("div", "chart-tip-row total");
         total.append(el("span"), el("span", "value", fmtInt(totals[i])));
         tip.appendChild(total);
+        const marked = marks?.nodes[i] ?? [];
+        if (marks && marked.length > 0) {
+            tip.appendChild(el("div", "chart-tip-mark", `${marks.label}: ${marked.join(", ")}`));
+        }
         tip.hidden = false;
         const left = cx + 12 + tip.offsetWidth > width ? cx - 12 - tip.offsetWidth : cx + 12;
         tip.style.left = `${left}px`;
@@ -163,6 +184,11 @@ export function renderChart(container: HTMLElement, data: ChartData, emptyText: 
         sw.style.backgroundColor = ser.color;
         item.append(sw, el("span", "", ser.label),
             el("span", "value", fmtCompact(ser.values.reduce((a, b) => a + b, 0))));
+        legend.appendChild(item);
+    }
+    if (marks && marks.nodes.some(m => m.length > 0)) {
+        const item = el("span", "chart-legend-item");
+        item.append(el("span", "swatch mark"), el("span", "", marks.label));
         legend.appendChild(item);
     }
 
