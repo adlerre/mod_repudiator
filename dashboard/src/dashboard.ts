@@ -14,8 +14,8 @@
 // user agents, paths and host names come from clients.
 
 import "./dashboard.scss";
-import {Events, get, Nodes, Series, Timeseries, Top} from "./api";
-import {ChartData, ChartSeries, renderChart} from "./chart";
+import {Emergency, Events, get, Nodes, Series, Timeseries, Top} from "./api";
+import {ChartData, ChartMarks, ChartSeries, renderChart} from "./chart";
 import {fmtAgo, fmtBytes, fmtCompact, fmtDecimal, fmtInt, fmtPercent, fmtTime} from "./format";
 import {has, t, translateDom} from "./i18n";
 
@@ -98,6 +98,20 @@ function times(ts: Timeseries): number[] {
     return Array.from({length: n}, (_, i) => ts.from + i * ts.step);
 }
 
+// The nodes in the emergency mode per step of the time series
+function emergencyMarks(ts: Timeseries, em: Emergency): ChartMarks {
+    const nodes = times(ts).map(() => <string[]>[]);
+    for (const n of em.nodes) {
+        for (const p of n.points) {
+            const i = Math.floor((p[0] - ts.from) / ts.step);
+            if (em.step === ts.step && i >= 0 && i < nodes.length && p[1] > 0) {
+                nodes[i].push(n.node);
+            }
+        }
+    }
+    return {label: t("emergency.label"), nodes};
+}
+
 function total(values: number[]): number {
     return values.reduce((a, b) => a + b, 0);
 }
@@ -115,6 +129,9 @@ function renderNodes(data: Nodes): void {
         const status = cell(row, "");
         status.appendChild(el("span", n.connected ? "badge bg-success" : "badge bg-danger",
             t(n.connected ? "nodes.online" : "nodes.offline")));
+        if (n.emergency) {
+            status.appendChild(el("span", "badge bg-danger", t("emergency.badge")));
+        }
         cell(row, n.lastSeen ? fmtAgo(n.lastSeen, data.now) : t("nodes.never"), "",
             n.lastSeen ? fmtTime(n.lastSeen, true) : undefined);
         cell(row, n.address ?? "–");
@@ -123,9 +140,14 @@ function renderNodes(data: Nodes): void {
         cell(row, fmtInt(n.rejected), n.rejected > 0 ? "num text-danger" : "num");
         body.appendChild(row);
     }
+
+    const active = data.nodes.filter(n => n.emergency).map(n => n.name);
+    const banner = $("#emergency");
+    banner.textContent = t("emergency.active", {nodes: active.join(", ")});
+    banner.hidden = active.length === 0;
 }
 
-function renderStates(ts: Timeseries): void {
+function renderStates(ts: Timeseries, marks: ChartMarks): void {
     const series = ts.series
         .map(s => ({key: String(s.key), values: fill(ts, s)}))
         .sort((a, b) => {
@@ -154,6 +176,7 @@ function renderStates(ts: Timeseries): void {
             color: STATE_COLORS[s.key] ?? OTHER_COLOR,
             values: s.values
         })),
+        marks,
     };
     renderChart($("#chart-state"), data, t("empty"));
 }
@@ -171,7 +194,7 @@ function groupLabel(by: string, key: string): string {
     return key;
 }
 
-function renderGroup(ts: Timeseries): void {
+function renderGroup(ts: Timeseries, marks: ChartMarks): void {
     const series = ts.series.map(s => ({key: String(s.key), values: fill(ts, s)}))
         .sort((a, b) => total(b.values) - total(a.values));
     const shown: ChartSeries[] = series.slice(0, MAX_SERIES).map((s, i) => ({
@@ -187,7 +210,7 @@ function renderGroup(ts: Timeseries): void {
             values: rest[0].values.map((_, i) => rest.reduce((sum, s) => sum + s.values[i], 0)),
         });
     }
-    renderChart($("#chart-group"), {times: times(ts), step: ts.step, series: shown}, t("empty"));
+    renderChart($("#chart-group"), {times: times(ts), step: ts.step, series: shown, marks}, t("empty"));
 }
 
 function renderTop(dim: string, top: Top): void {
@@ -341,8 +364,9 @@ async function load(): Promise<void> {
     state.loading = true;
     try {
         const range = rangeParams();
-        const [nodes, states, group, tokens, limited, ...tops] = await Promise.all([
+        const [nodes, emergency, states, group, tokens, limited, ...tops] = await Promise.all([
             get<Nodes>("nodes"),
+            get<Emergency>("emergency", range),
             get<Timeseries>("timeseries", {...range, by: "state"}),
             get<Timeseries>("timeseries", {...range, by: state.groupBy}),
             get<Timeseries>("timeseries", {...range, by: "token", kind: "request"}),
@@ -350,8 +374,8 @@ async function load(): Promise<void> {
             ...["ip", "asn", "country", "path", "ua"].map(dim => get<Top>("top", {...range, dim, limit: TOP_LIMIT})),
         ]);
         renderNodes(nodes);
-        renderStates(states);
-        renderGroup(group);
+        renderStates(states, emergencyMarks(states, emergency));
+        renderGroup(group, emergencyMarks(group, emergency));
         renderTokens(tokens, limited);
         tops.forEach(top => renderTop(top.dim, top));
         await loadIp();

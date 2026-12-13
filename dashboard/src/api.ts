@@ -23,6 +23,7 @@ export interface StatdNode {
     events: number;
     rejected: number;
     connected: boolean;
+    emergency: boolean; // events with the flag emergency in the current or the last complete minute
 }
 
 export interface Nodes {
@@ -44,6 +45,14 @@ export interface Timeseries {
     step: number;
     by: string;
     series: Series[];
+}
+
+// Minutes or hours in which a node sent events in the emergency mode: [time, events]
+export interface Emergency {
+    from: number;
+    to: number;
+    step: number;
+    nodes: { node: string; points: [number, number][] }[];
 }
 
 export interface TopEntry {

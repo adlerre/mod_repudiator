@@ -261,6 +261,12 @@ h3 {
     opacity: 0.85;
   }
 
+  // Steps in the emergency mode
+  .mark {
+    fill: var(--ui-danger);
+    opacity: 0.15;
+  }
+
   .cursor {
     stroke: var(--ui-body-color);
     stroke-dasharray: 3 3;
@@ -287,6 +293,11 @@ h3 {
   .chart-tip-time {
     font-weight: 600;
     margin-bottom: 0.25rem;
+  }
+
+  .chart-tip-mark {
+    margin-top: 0.25rem;
+    color: var(--ui-danger);
   }
 
   .chart-tip-row {
@@ -331,6 +342,12 @@ h3 {
   width: 0.75rem;
   height: 0.75rem;
   border-radius: 2px;
+}
+
+// Legend entry of the marked steps (emergency mode), like their background in the chart
+.swatch.mark {
+  background-color: var(--ui-danger);
+  opacity: 0.35;
 }
 
 .top-grid {

@@ -1212,6 +1212,9 @@ limits stay the same. The mode is **disabled by default**. It is enabled by
 Choose the threshold from the normal peak rate of all nodes together, for
 example two to three times the highest rate of a busy day. The `emergency`
 object of the [statistics handler](#statistics-handler) shows the current rate.
+With the [statistics export](#statistics-export), the events carry the flag
+`emergency` while it is active, and the [dashboard](#dashboard) of
+`repudiator-statd` highlights these periods.
 
 #### `RepudiatorEmergencyRate`
 
@@ -2061,7 +2064,8 @@ in seconds since 1970 (UTC).
 |-----------------|-----------------------------------------------------------------------------------------------|
 | `counts_minute` | Per minute, node, `vhost`, `backend`, `token`, `kind`, `state` and `status`: `count` (scaled), `events` (received), `bytes` and `duration` (sums, scaled); missing values are empty strings |
 | `top_minute`    | Per minute and dimension (`ip`, `asn`, `country`, `path`, `ua`): the 50 most frequent keys with `count`, `acted` (part the module acted on: everything but `OK` requests) and `error` |
-| `counts_hour`, `top_hour` | The minutes summed up per hour; top lists with 100 entries per dimension            |
+| `emergency_minute` | Per minute and node: `events` received with the flag `emergency` (the node was in the [emergency mode](#emergency-mode)) |
+| `counts_hour`, `top_hour`, `emergency_hour` | The minutes summed up per hour; top lists with 100 entries per dimension |
 
 The top lists are counted with the Space-Saving algorithm: at most 1000 keys
 per dimension and minute are held in memory, however many addresses an attack
@@ -2114,11 +2118,12 @@ the top lists of a minute appear 5 seconds after it ended.
 
 | Endpoint | Parameters | Answer |
 |----------|------------|--------|
-| `/api/nodes` | – | The configured nodes: `address`, `lastSeen`, `epoch`, `seq`, `batches`, `events`, `rejected`, `connected` (a batch within the last 90 seconds) |
+| `/api/nodes` | – | The configured nodes: `address`, `lastSeen`, `epoch`, `seq`, `batches`, `events`, `rejected`, `connected` (a batch within the last 90 seconds), `emergency` (events in the emergency mode in the current or the last complete minute) |
 | `/api/timeseries` | `from`, `to`, `step` (`minute`, `hour`), `by` (`state` (default), `node`, `vhost`, `backend`, `token`, `kind`, `status`, `none`), filters `node`, `vhost`, `backend`, `token`, `kind`, `state`, `status` | `series`: per key the `points` `[time, count, events, bytes, duration]` (count, bytes and duration scaled up for sampled requests) |
 | `/api/top` | `dim` (`ip`, `asn`, `country`, `path`, `ua`), `from`, `to`, `step`, `limit` (default 20, at most 1000) | `entries` with `key`, `count`, `acted`, `error`, largest first |
+| `/api/emergency` | `from`, `to`, `step` | `nodes`: per node in the emergency mode the `points` `[time, events]` of the minutes or hours with events in the emergency mode |
 | `/api/events` | `from`, `to`, `limit` (default 100, at most 1000), filters `ip`, `node`, `kind`, `state`, `vhost`, `status` | Raw events, newest first, with the fields of the [events](#events) (`flags` comma separated) |
-| `/metrics` | – | Per node `repudiator_statd_node_connected`, `_last_seen_seconds`, `_batches_total`, `_events_total`, `_rejected_total`; `repudiator_statd_events_last_minute{kind, state}` |
+| `/metrics` | – | Per node `repudiator_statd_node_connected`, `_last_seen_seconds`, `_batches_total`, `_events_total`, `_rejected_total`; `repudiator_statd_events_last_minute{kind, state}`; per node `repudiator_emergency_events` (events of the last complete minute in the emergency mode, 0 if none) |
 
 Invalid parameters give `400` with `{"error": "..."}`.
 
@@ -2133,7 +2138,9 @@ curl -s 'http://127.0.0.1:9601/api/events?state=BLOCK&limit=20' | jq
 The dashboard is a static page (HTML, JavaScript, CSS) that reads the API.
 It shows the nodes, the events by state over time with totals, a breakdown by
 node, virtual host, backend, status or kind, the top lists, the raw events of
-one address and the use of the tokens; in German or English after the
+one address and the use of the tokens. Time steps in which a node was in the
+[emergency mode](#emergency-mode) are highlighted in the charts, and a notice
+at the top names the nodes that are in it now. The page is in German or English after the
 browser's language, light or dark after the system setting. It refreshes every
 30 seconds.
 

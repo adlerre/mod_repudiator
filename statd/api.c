@@ -272,11 +272,22 @@ static int apiNodes(api_req_t *req, api_buf_t *b) {
     if (stmt == NULL) {
         return MHD_HTTP_INTERNAL_SERVER_ERROR;
     }
+    // In the emergency mode: events with the flag in the current or the last complete minute
+    sqlite3_stmt *emergency = apiPrepare(req, "SELECT 1 FROM emergency_minute WHERE node = ? AND time >= ? LIMIT 1");
+    if (emergency == NULL) {
+        sqlite3_finalize(stmt);
+        return MHD_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    const apr_int64_t lastMinute = req->now - req->now % 60 - 60;
     bufPrintf(b, "{\"now\": %lld, \"nodes\": [", (long long) req->now);
     for (int i = 0; i < statd_cfg.nodes->nelts; ++i) {
         const statd_node_t *node = &APR_ARRAY_IDX(statd_cfg.nodes, i, statd_node_t);
         bufStr(b, i > 0 ? ", {\"name\": " : "{\"name\": ");
         bufJsonString(b, node->name);
+        sqlite3_bind_text(emergency, 1, node->name, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(emergency, 2, lastMinute);
+        bufPrintf(b, ", \"emergency\": %s", sqlite3_step(emergency) == SQLITE_ROW ? "true" : "false");
+        sqlite3_reset(emergency);
         sqlite3_bind_text(stmt, 1, node->name, -1, SQLITE_STATIC);
         if (sqlite3_step(stmt) == SQLITE_ROW) {
             const apr_int64_t lastSeen = sqlite3_column_int64(stmt, 1);
@@ -295,6 +306,7 @@ static int apiNodes(api_req_t *req, api_buf_t *b) {
     }
     bufStr(b, "]}");
     sqlite3_finalize(stmt);
+    sqlite3_finalize(emergency);
     return MHD_HTTP_OK;
 }
 
@@ -362,6 +374,56 @@ static int apiTimeseries(api_req_t *req, api_buf_t *b) {
     }
     free(last);
     bufStr(b, series > 0 ? "]}]}" : "]}");
+    sqlite3_finalize(stmt);
+    return MHD_HTTP_OK;
+}
+
+// /api/emergency: the minutes or hours in which a node sent events with the flag emergency, per node
+static int apiEmergency(api_req_t *req, api_buf_t *b) {
+    apiRange(req);
+    const int step = apiStep(req);
+    if (req->error != NULL) {
+        return MHD_HTTP_BAD_REQUEST;
+    }
+    const apr_int64_t from = req->from - req->from % step;
+
+    const char *source = step == 60
+                             ? "emergency_minute"
+                             : "(SELECT time, node, events FROM emergency_hour WHERE time < :split"
+                               " UNION ALL SELECT time - time % 3600, node, events FROM emergency_minute"
+                               " WHERE time >= :split)";
+    sqlite3_stmt *stmt = apiPrepare(req, apr_psprintf(req->pool,
+                                                      "SELECT time, node, sum(events) FROM %s"
+                                                      " WHERE time >= :from AND time < :to"
+                                                      " GROUP BY 1, 2 ORDER BY 2, 1", source));
+    if (stmt == NULL) {
+        return MHD_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    apiBindInt(stmt, ":from", from);
+    apiBindInt(stmt, ":to", req->to);
+    apiBindInt(stmt, ":split", apiHourSplit(req->now));
+
+    bufPrintf(b, "{\"from\": %lld, \"to\": %lld, \"step\": %d, \"nodes\": [", (long long) from, (long long) req->to,
+              step);
+    char *last = NULL;
+    int nodes = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *node = (const char *) sqlite3_column_text(stmt, 1);
+        node = node != NULL ? node : "";
+        if (last == NULL || strcmp(last, node) != 0) {
+            bufStr(b, nodes++ > 0 ? "]}, {\"node\": " : "{\"node\": ");
+            bufJsonString(b, node);
+            bufStr(b, ", \"points\": [");
+            free(last);
+            last = strdup(node);
+        } else {
+            bufStr(b, ", ");
+        }
+        bufPrintf(b, "[%lld, %lld]", (long long) sqlite3_column_int64(stmt, 0),
+                  (long long) sqlite3_column_int64(stmt, 2));
+    }
+    free(last);
+    bufStr(b, nodes > 0 ? "]}]}" : "]}");
     sqlite3_finalize(stmt);
     return MHD_HTTP_OK;
 }
@@ -513,6 +575,24 @@ static int apiMetrics(api_req_t *req, api_buf_t *b) {
         bufPrintf(b, "} %.15g\n", sqlite3_column_double(stmt, 2));
     }
     sqlite3_finalize(stmt);
+
+    stmt = apiPrepare(req, "SELECT events FROM emergency_minute WHERE time = ? AND node = ?");
+    if (stmt == NULL) {
+        return MHD_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    bufStr(b, "# HELP repudiator_emergency_events Events of the node in the last complete minute that it sent in the"
+              " emergency mode (0: not in the emergency mode)\n# TYPE repudiator_emergency_events gauge\n");
+    for (int i = 0; i < statd_cfg.nodes->nelts; ++i) {
+        const statd_node_t *node = &APR_ARRAY_IDX(statd_cfg.nodes, i, statd_node_t);
+        sqlite3_bind_int64(stmt, 1, minute);
+        sqlite3_bind_text(stmt, 2, node->name, -1, SQLITE_STATIC);
+        const long long events = sqlite3_step(stmt) == SQLITE_ROW ? (long long) sqlite3_column_int64(stmt, 0) : 0;
+        sqlite3_reset(stmt);
+        bufStr(b, "repudiator_emergency_events{node=");
+        bufLabel(b, node->name);
+        bufPrintf(b, "} %lld\n", events);
+    }
+    sqlite3_finalize(stmt);
     return MHD_HTTP_OK;
 }
 
@@ -554,6 +634,8 @@ static api_result_t apiHandler(__attribute__((unused)) void *cls, struct MHD_Con
         status = apiTimeseries(&req, &b);
     } else if (strcmp(url, "/api/top") == 0) {
         status = apiTop(&req, &b);
+    } else if (strcmp(url, "/api/emergency") == 0) {
+        status = apiEmergency(&req, &b);
     } else if (strcmp(url, "/api/events") == 0) {
         status = apiEvents(&req, &b);
     } else if (strcmp(url, "/metrics") == 0) {

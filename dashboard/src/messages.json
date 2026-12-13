@@ -98,6 +98,11 @@
       "requests": "Anfragen",
       "limited": "Limit überschritten (429)",
       "empty": "Keine Anfragen mit Token im Zeitraum"
+    },
+    "emergency": {
+      "label": "Notfallmodus",
+      "active": "Notfallmodus aktiv auf {nodes}",
+      "badge": "Notfall"
     }
   },
   "en": {
@@ -199,6 +204,11 @@
       "requests": "Requests",
       "limited": "Limit exceeded (429)",
       "empty": "No requests with a token in this range"
+    },
+    "emergency": {
+      "label": "Emergency mode",
+      "active": "Emergency mode active on {nodes}",
+      "badge": "Emergency"
     }
   }
 }

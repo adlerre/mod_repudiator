@@ -13,7 +13,9 @@
 //   counts_minute with every commit
 // - top lists per minute of client address, ASN, country, normalized path and User-Agent, as Space-Saving sketches
 //   that are written to top_minute once the minute is over
-// - a job sums the minutes of an hour up into counts_hour and top_hour, again if late events changed them
+// - events with the flag emergency per minute and node in emergency_minute (the node was in the emergency mode)
+// - a job sums the minutes of an hour up into counts_hour, top_hour and emergency_hour, again if late events changed
+//   them
 // Events of sampled requests (field "sample" < 1) count 1 / sample.
 // Needs SQLite 3.25 (window functions); upserts name their conflict target for SQLite before 3.35.
 
@@ -47,6 +49,7 @@ typedef struct {
     double abuse;
     double sample;
     int powFailed;
+    int emergency;
 } statd_event_t;
 
 enum { DIM_IP, DIM_ASN, DIM_COUNTRY, DIM_PATH, DIM_UA, DIM_COUNT };
@@ -69,6 +72,13 @@ typedef struct {
     double duration;
 } agg_counter_t;
 
+// Events of a node in the emergency mode in a minute
+typedef struct {
+    apr_int64_t minute;
+    const char *node;
+    apr_int64_t events;
+} agg_emergency_t;
+
 // Top lists of one minute
 typedef struct {
     apr_pool_t *pool;
@@ -79,6 +89,7 @@ typedef struct {
 
 static apr_pool_t *agg_counter_pool = NULL;
 static apr_hash_t *agg_counters = NULL;
+static apr_hash_t *agg_emergency = NULL;
 static agg_minute_t *agg_open[AGG_OPEN_MAX];
 static topk_counter_t *agg_sorted[AGG_SKETCH_COUNTERS];
 static apr_time_t agg_last_rollup = 0;
@@ -87,6 +98,7 @@ static apr_time_t agg_last_prune = 0;
 static sqlite3_stmt *agg_counter_stmt = NULL;
 static sqlite3_stmt *agg_top_stmt = NULL;
 static sqlite3_stmt *agg_pending_stmt = NULL;
+static sqlite3_stmt *agg_emergency_stmt = NULL;
 
 static const char *const agg_counter_sql =
     "INSERT INTO counts_minute (time, node, vhost, backend, token, kind, state, status, count, events, bytes, duration)"
@@ -94,6 +106,10 @@ static const char *const agg_counter_sql =
     " ON CONFLICT (time, node, vhost, backend, token, kind, state, status)"
     " DO UPDATE SET count = count + excluded.count, events = events + excluded.events,"
     " bytes = bytes + excluded.bytes, duration = duration + excluded.duration";
+
+static const char *const agg_emergency_sql =
+    "INSERT INTO emergency_minute (time, node, events) VALUES (?, ?, ?)"
+    " ON CONFLICT (time, node) DO UPDATE SET events = events + excluded.events";
 
 static const char *const agg_top_sql =
     "INSERT INTO top_minute (time, dim, key, count, acted, error) VALUES (?, ?, ?, ?, ?, ?)"
@@ -113,12 +129,17 @@ static const char *const agg_rollup_sql =
     "  SELECT dim, key, SUM(count) AS c, SUM(acted) AS a, SUM(error) AS e,"
     "   ROW_NUMBER() OVER (PARTITION BY dim ORDER BY SUM(count) DESC) AS rn"
     "  FROM top_minute WHERE time >= ?1 AND time < ?1 + 3600 GROUP BY dim, key)"
-    " WHERE rn <= ?2;";
+    " WHERE rn <= ?2;"
+    "DELETE FROM emergency_hour WHERE time = ?1;"
+    "INSERT INTO emergency_hour (time, node, events)"
+    " SELECT ?1, node, SUM(events) FROM emergency_minute WHERE time >= ?1 AND time < ?1 + 3600 GROUP BY node;";
 
 static int aggregateOpen(void) {
     apr_pool_create(&agg_counter_pool, statd_pool);
     agg_counters = apr_hash_make(agg_counter_pool);
+    agg_emergency = apr_hash_make(agg_counter_pool);
     if (sqlite3_prepare_v2(store_db, agg_counter_sql, -1, &agg_counter_stmt, NULL) != SQLITE_OK
+        || sqlite3_prepare_v2(store_db, agg_emergency_sql, -1, &agg_emergency_stmt, NULL) != SQLITE_OK
         || sqlite3_prepare_v2(store_db, agg_top_sql, -1, &agg_top_stmt, NULL) != SQLITE_OK
         || sqlite3_prepare_v2(store_db, "INSERT OR IGNORE INTO rollup_pending (hour) VALUES (?)", -1,
                               &agg_pending_stmt, NULL) != SQLITE_OK) {
@@ -132,7 +153,8 @@ static void aggregateFinalize(void) {
     sqlite3_finalize(agg_counter_stmt);
     sqlite3_finalize(agg_top_stmt);
     sqlite3_finalize(agg_pending_stmt);
-    agg_counter_stmt = agg_top_stmt = agg_pending_stmt = NULL;
+    sqlite3_finalize(agg_emergency_stmt);
+    agg_counter_stmt = agg_top_stmt = agg_pending_stmt = agg_emergency_stmt = NULL;
 }
 
 // Reads the fields of a JSON event. Returns -1 if it lacks a valid time, kind or state.
@@ -182,6 +204,7 @@ static int eventExtract(const JsonValue *ev, statd_event_t *e) {
             for (size_t f = 0; f < v->arrayValue.count; ++f) {
                 const JsonValue *item = v->arrayValue.items[f];
                 e->powFailed |= item->type == TYPE_STRING && strcmp(item->stringValue, "powFailed") == 0;
+                e->emergency |= item->type == TYPE_STRING && strcmp(item->stringValue, "emergency") == 0;
             }
         }
     }
@@ -247,12 +270,24 @@ static void aggMarkHour(const apr_int64_t time, apr_int64_t *last) {
     sqlite3_reset(agg_pending_stmt);
 }
 
-// Adds the counters to counts_minute. Called by storeCommit inside the transaction.
+// Adds the counters to counts_minute and emergency_minute. Called by storeCommit inside the transaction.
 static void aggregateFlushCounters(void) {
-    if (agg_counters == NULL || apr_hash_count(agg_counters) == 0) {
+    if (agg_counters == NULL || (apr_hash_count(agg_counters) == 0 && apr_hash_count(agg_emergency) == 0)) {
         return;
     }
     apr_int64_t lastHour = -1;
+    for (apr_hash_index_t *hi = apr_hash_first(NULL, agg_emergency); hi != NULL; hi = apr_hash_next(hi)) {
+        const agg_emergency_t *x = apr_hash_this_val(hi);
+        sqlite3_stmt *s = agg_emergency_stmt;
+        sqlite3_bind_int64(s, 1, x->minute);
+        sqlite3_bind_text(s, 2, x->node, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(s, 3, x->events);
+        if (sqlite3_step(s) != SQLITE_DONE) {
+            logMsg(LOG_ERR, "database: adding emergency events: %s", sqlite3_errmsg(store_db));
+        }
+        sqlite3_reset(s);
+        aggMarkHour(x->minute, &lastHour);
+    }
     sqlite3_stmt *s = agg_counter_stmt;
     for (apr_hash_index_t *hi = apr_hash_first(NULL, agg_counters); hi != NULL; hi = apr_hash_next(hi)) {
         const agg_counter_t *c = apr_hash_this_val(hi);
@@ -276,6 +311,7 @@ static void aggregateFlushCounters(void) {
     }
     apr_pool_clear(agg_counter_pool);
     agg_counters = apr_hash_make(agg_counter_pool);
+    agg_emergency = apr_hash_make(agg_counter_pool);
 }
 
 // Writes the top lists of a minute to top_minute and frees them
@@ -375,6 +411,20 @@ static void aggregateEvent(const statd_node_t *node, const statd_event_t *e, con
     c->events++;
     c->bytes += e->bytes * weight;
     c->duration += e->duration * weight;
+
+    if (e->emergency) {
+        char ekey[256];
+        const int elen = snprintf(ekey, sizeof(ekey), "%" APR_INT64_T_FMT "\x1f%s", minute, node->name);
+        const apr_ssize_t ekeyLen = elen < (int) sizeof(ekey) ? elen : (int) sizeof(ekey) - 1;
+        agg_emergency_t *x = apr_hash_get(agg_emergency, ekey, ekeyLen);
+        if (x == NULL) {
+            x = apr_pcalloc(agg_counter_pool, sizeof(*x));
+            x->minute = minute;
+            x->node = node->name;
+            apr_hash_set(agg_emergency, apr_pstrmemdup(agg_counter_pool, ekey, (apr_size_t) ekeyLen), ekeyLen, x);
+        }
+        x->events++;
+    }
 
     // Top lists
     agg_minute_t *m = aggMinute(minute, now);
@@ -477,12 +527,14 @@ static void aggPrune(const apr_time_t now) {
     const apr_int64_t nowSec = apr_time_sec(now);
     const long long minuteLimit = (long long) (nowSec - (apr_int64_t) statd_cfg.minuteRetention * 86400);
     const long long hourLimit = (long long) (nowSec - (apr_int64_t) statd_cfg.hourRetention * 86400);
-    char sql[256];
+    char sql[512];
     storeBegin(now);
     snprintf(sql, sizeof(sql),
              "DELETE FROM counts_minute WHERE time < %lld; DELETE FROM top_minute WHERE time < %lld;"
-             " DELETE FROM counts_hour WHERE time < %lld; DELETE FROM top_hour WHERE time < %lld;",
-             minuteLimit, minuteLimit, hourLimit, hourLimit);
+             " DELETE FROM emergency_minute WHERE time < %lld;"
+             " DELETE FROM counts_hour WHERE time < %lld; DELETE FROM top_hour WHERE time < %lld;"
+             " DELETE FROM emergency_hour WHERE time < %lld;",
+             minuteLimit, minuteLimit, minuteLimit, hourLimit, hourLimit, hourLimit);
     storeExec(sql);
 }
 
