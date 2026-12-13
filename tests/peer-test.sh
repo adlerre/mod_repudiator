@@ -8,7 +8,8 @@
 #
 # Reputation: -1 per request (per IP, or per network/ASN in PC-9 and PC-10), WARN (429) from 200 requests, BLOCK (403)
 # from 300, no POW range. A small ASN database (written by setup) puts 127.20.0.0/16 and 127.21.0.0/16 into AS64500;
-# other addresses are not in it (network = the address, no ASN).
+# other addresses are not in it (network = the address, no ASN). Tokens (PC-13 to PC-15) are signed with the key id
+# "test"; /cgi-bin/slow answers after 3 seconds (concurrency).
 #
 #   tests/peer-test.sh setup        install packages and build the module (once)
 #   tests/peer-test.sh build        build the module again
@@ -24,6 +25,8 @@ REPO=${REPO:-/root/mod_repudiator}
 SECRET=0123456789abcdef0123456789abcdef-peer-test
 LOAD=/tmp/repudiator-peer-load.py
 ASN_DB=/etc/httpd-peer-test-asn.mmdb
+TOKEN_SECRET=peer-test-token-secret-0123456789abcdef
+SLOW_CGI=/var/www/cgi-bin/slow
 
 PASSED=0
 FAILED=0
@@ -68,7 +71,7 @@ cmd_setup() {
   dnf -y install epel-release > /dev/null
   crb enable > /dev/null 2>&1
   dnf -y install gcc httpd-devel httpd libmaxminddb-devel pcre2-devel redhat-rpm-config procps-ng jq python3 \
-    python3-pip > /dev/null || die "dnf failed"
+    python3-pip openssl > /dev/null || die "dnf failed"
   pip3 install -q mmdb-writer netaddr 2> /dev/null || die "pip failed"
   info "packages installed"
   python3 - "$ASN_DB" <<'EOF' || die "ASN database not written"
@@ -83,6 +86,9 @@ w.to_db_file(sys.argv[1])
 EOF
   chmod 644 "$ASN_DB"
   info "ASN database $ASN_DB"
+  mkdir -p "$(dirname "$SLOW_CGI")"
+  printf '#!/bin/sh\nsleep 3\nprintf "Content-Type: text/plain\\r\\n\\r\\nslow\\n"\n' > "$SLOW_CGI"
+  chmod 755 "$SLOW_CGI"
   [[ -f /var/www/html/index.html ]] || echo "peer test" > /var/www/html/index.html
   cmd_build
 }
@@ -115,6 +121,10 @@ DocumentRoot /var/www/html
 <Directory /var/www/html>
     Require all granted
 </Directory>
+ScriptAlias /cgi-bin/ /var/www/cgi-bin/
+<Directory /var/www/cgi-bin>
+    Require all granted
+</Directory>
 
 LoadModule repudiator_module modules/mod_repudiator.so
 
@@ -143,6 +153,7 @@ RepudiatorPeer                  127.0.0.1:${PEER_PORT[a]} 127.0.0.1:${PEER_PORT[
 RepudiatorPeerSecret            $SECRET
 RepudiatorPeerMode              $mode
 RepudiatorPeerWeight            $weight
+RepudiatorTokenSecret           test $TOKEN_SECRET
 EOF
 }
 
@@ -198,7 +209,7 @@ write_load() {
 #!/usr/bin/env python3
 # Usage: load.py port count ip... Sends count GET requests from each source address ip in turn (keep-alive), prints
 # the status codes received as JSON, and the number of the first request with each code.
-import collections, http.client, json, sys
+import collections, http.client, json, os, sys
 port, n, ips = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
 status = collections.Counter()
 seq = []
@@ -209,7 +220,10 @@ for ip in ips:
         try:
             if conn is None:
                 conn = http.client.HTTPConnection('127.0.0.1', port, source_address=(ip, 0), timeout=10)
-            conn.request('GET', '/', headers={'User-Agent': 'repudiator-peer-test'})
+            headers = {'User-Agent': 'repudiator-peer-test'}
+            if os.environ.get('TOKEN'):
+                headers['X-Repudiator-Token'] = os.environ['TOKEN']
+            conn.request('GET', os.environ.get('URI', '/'), headers=headers)
             r = conn.getresponse()
             r.read()
             status[str(r.status)] += 1
@@ -252,6 +266,24 @@ got() { jq ".status[\"$1\"] // 0" <<< "$RESULT"; }
 # number of the first request with the status code, 0 if none
 first() { jq ".first[\"$1\"] // 0" <<< "$RESULT"; }
 
+# token id [repudiator-token options...]: prints a token signed with the test key
+token() {
+  local id=$1
+  shift
+  REPUDIATOR_TOKEN_SECRET=$TOKEN_SECRET sh "$REPO/tools/repudiator-token" -k test -i "$id" -d 1 "$@"
+}
+
+# parallel a|b ip n: n concurrent requests to /cgi-bin/slow (3 s each) with $TOKEN, in the background; the status codes
+# go to /tmp/peer-test-parallel-<node>
+parallel() {
+  local node=$1 ip=$2 n=$3 k
+  : > "/tmp/peer-test-parallel-$node"
+  for ((k = 0; k < n; ++k)); do
+    curl -s -o /dev/null -w '%{http_code}\n' --interface "$ip" -H "X-Repudiator-Token: $TOKEN" \
+      "http://127.0.0.1:${HTTP_PORT[$node]}/cgi-bin/slow" >> "/tmp/peer-test-parallel-$node" &
+  done
+}
+
 # Lets the daemons flush (interval 500 ms) and the peer take the packets over
 settle() { sleep 1.5; }
 
@@ -271,6 +303,9 @@ declare -A TESTS=(
   [PC-10]="counters mode: requests of an ASN add up over the nodes (different networks)"
   [PC-11]="verdict mode: networks are not shared"
   [PC-12]="counters mode: network of an address not in the database (the address itself)"
+  [PC-13]="counters mode: the rate limit of a token applies to the cluster"
+  [PC-14]="verdict mode: the rate limit of a token applies per node"
+  [PC-15]="counters mode: the concurrency limit of a token applies to the cluster"
 )
 
 test_PC-1() {
@@ -393,6 +428,49 @@ test_PC-12() {
   pa=$(peers a)
   check_true "one entry per packet, no extra network entry ($(jq -c '{packetsSent, entriesSent}' <<< "$pa"))" \
     test "$(jq '.entriesSent' <<< "$pa")" = "$(jq '.packetsSent' <<< "$pa")"
+}
+
+test_PC-13() {
+  MODE_A=counters MODE_B=counters reset_nodes
+  # 1 request per second, 40 at once: the bucket is (almost) only drained within the test
+  TOKEN=$(token pc13 -r 1 -b 40) || die "no token (tools/repudiator-token)"
+  export TOKEN
+  load a 127.10.13.1 30
+  check_true "A admits all 30" test "$(got 200)" = 30
+  settle
+  load b 127.10.13.2 30
+  # B's bucket: 40 - 30 from A + about 2 refilled = 12 or so
+  check_range "B admits" "$(got 200)" 9 15
+  check_true "B answers the rest with 429" test "$(($(got 200) + $(got 429)))" = 30
+  unset TOKEN
+}
+
+test_PC-14() {
+  MODE_A=verdict MODE_B=verdict reset_nodes
+  TOKEN=$(token pc14 -r 1 -b 40) || die "no token (tools/repudiator-token)"
+  export TOKEN
+  load a 127.10.14.1 30
+  settle
+  load b 127.10.14.2 30
+  check_true "B admits all 30 (own bucket)" test "$(got 200)" = 30
+  unset TOKEN
+}
+
+test_PC-15() {
+  MODE_A=counters MODE_B=counters reset_nodes
+  TOKEN=$(token pc15 -c 4) || die "no token (tools/repudiator-token)"
+  # 3 slow requests in progress on A, then 2 on B: one more fits (4)
+  parallel a 127.10.15.1 3
+  sleep 1.5
+  parallel b 127.10.15.2 2
+  wait
+  local a b
+  a=$(sort /tmp/peer-test-parallel-a | uniq -c | tr -s ' ' | tr '\n' ',')
+  b=$(sort /tmp/peer-test-parallel-b | uniq -c | tr -s ' ' | tr '\n' ',')
+  info "A: $a B: $b"
+  check_true "A admits its 3" test "$(grep -c '^200$' /tmp/peer-test-parallel-a)" = 3
+  check_true "B admits 1, rejects 1 with 429" \
+    test "$(grep -c '^200$' /tmp/peer-test-parallel-b),$(grep -c '^429$' /tmp/peer-test-parallel-b)" = "1,1"
 }
 
 # --------------------------------------------------------------------------------------------------------------------
