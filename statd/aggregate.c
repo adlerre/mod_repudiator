@@ -426,15 +426,18 @@ static void aggRollup(const apr_time_t now) {
     }
 
     storeBegin(now);
+    int done = 0;
     for (int i = 0; i < hours->nelts; ++i) {
         const apr_int64_t hour = APR_ARRAY_IDX(hours, i, apr_int64_t);
+        int failed = 0;
         // An hour whose minutes are partly deleted already keeps its sums
         if (hour >= minuteLimit) {
             const char *sql = agg_rollup_sql;
-            while (*sql != '\0') {
+            while (*sql != '\0' && !failed) {
                 const char *tail = NULL;
                 if (sqlite3_prepare_v2(store_db, sql, -1, &stmt, &tail) != SQLITE_OK) {
-                    logMsg(LOG_ERR, "database: summing up hour: %s", sqlite3_errmsg(store_db));
+                    logMsg(LOG_ERR, "database: summing up hour %lld: %s", (long long) hour, sqlite3_errmsg(store_db));
+                    failed = 1;
                     break;
                 }
                 if (stmt != NULL) {
@@ -443,18 +446,29 @@ static void aggRollup(const apr_time_t now) {
                         sqlite3_bind_int(stmt, 2, AGG_TOP_HOUR);
                     }
                     if (sqlite3_step(stmt) != SQLITE_DONE) {
-                        logMsg(LOG_ERR, "database: summing up hour: %s", sqlite3_errmsg(store_db));
+                        logMsg(LOG_ERR, "database: summing up hour %lld: %s", (long long) hour,
+                               sqlite3_errmsg(store_db));
+                        failed = 1;
                     }
                     sqlite3_finalize(stmt);
                 }
                 sql = tail;
             }
         }
+        // A failed hour stays pending (the API takes it from the minutes) and is tried again at the next run. Errors
+        // like I/O errors roll the whole transaction back: then stop, the next commit notices it.
+        if (failed) {
+            if (sqlite3_get_autocommit(store_db)) {
+                break;
+            }
+            continue;
+        }
         char sql[64];
         snprintf(sql, sizeof(sql), "DELETE FROM rollup_pending WHERE hour = %lld", (long long) hour);
         storeExec(sql);
+        ++done;
     }
-    logMsg(LOG_DEBUG, "summed up %d hours", hours->nelts);
+    logMsg(LOG_DEBUG, "summed up %d of %d hours", done, hours->nelts);
     apr_pool_destroy(pool);
 }
 
