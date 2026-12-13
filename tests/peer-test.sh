@@ -9,7 +9,8 @@
 # Reputation: -1 per request (per IP, or per network/ASN in PC-9 and PC-10), WARN (429) from 200 requests, BLOCK (403)
 # from 300, no POW range. A small ASN database (written by setup) puts 127.20.0.0/16 and 127.21.0.0/16 into AS64500;
 # other addresses are not in it (network = the address, no ASN). Tokens (PC-13 to PC-15) are signed with the key id
-# "test"; /cgi-bin/slow answers after 3 seconds (concurrency).
+# "test"; /cgi-bin/slow answers after 3 seconds (concurrency). The emergency mode tests (EM-1 to EM-4) use a threshold
+# of 60 requests/s and a background load of 40 requests/s per node from 127.30.x.y (A) and 127.31.x.y (B).
 #
 #   tests/peer-test.sh setup        install packages and build the module (once)
 #   tests/peer-test.sh build        build the module again
@@ -24,6 +25,7 @@ set -u
 REPO=${REPO:-/root/mod_repudiator}
 SECRET=0123456789abcdef0123456789abcdef-peer-test
 LOAD=/tmp/repudiator-peer-load.py
+RATE_LOAD=/tmp/repudiator-peer-rate.py
 ASN_DB=/etc/httpd-peer-test-asn.mmdb
 TOKEN_SECRET=peer-test-token-secret-0123456789abcdef
 SLOW_CGI=/var/www/cgi-bin/slow
@@ -98,7 +100,8 @@ EOF
 # --------------------------------------------------------------------------------------------------------------------
 
 # write_node a|b: configuration of a node. Variables: MODE_A/MODE_B (verdict|counters), WEIGHT_B, SCAN_TIME, PER_IP,
-# PER_NET, PER_ASN
+# PER_NET, PER_ASN, EMERGENCY (RepudiatorEmergencyRate), EMERGENCY_POW (RepudiatorEmergencyPOWAbove), EARLY
+# (RepudiatorEarlyReject)
 write_node() {
   local n=$1 dir=/etc/httpd-peer-$1 mode weight
   if [[ $n == a ]]; then mode=${MODE_A:-verdict}; weight=1.0; else mode=${MODE_B:-verdict}; weight=${WEIGHT_B:-1.0}; fi
@@ -154,6 +157,9 @@ RepudiatorPeerSecret            $SECRET
 RepudiatorPeerMode              $mode
 RepudiatorPeerWeight            $weight
 RepudiatorTokenSecret           test $TOKEN_SECRET
+RepudiatorEarlyReject           ${EARLY:-false}
+${EMERGENCY:+RepudiatorEmergencyRate         $EMERGENCY}
+${EMERGENCY_POW:+RepudiatorEmergencyPOWAbove     $EMERGENCY_POW}
 EOF
 }
 
@@ -199,6 +205,10 @@ cmd_stop() {
 
 # peers a|b: the peers object of the node's statistics handler
 peers() { curl -s -H 'Accept: application/x-rep-stats' "http://127.0.0.1:${HTTP_PORT[$1]}/repudiator-stats" | jq -c '.peers'; }
+# emergency a|b: the emergency object of the node's statistics handler
+emergency() {
+  curl -s -H 'Accept: application/x-rep-stats' "http://127.0.0.1:${HTTP_PORT[$1]}/repudiator-stats" | jq -c '.emergency'
+}
 
 # --------------------------------------------------------------------------------------------------------------------
 # Load
@@ -284,6 +294,40 @@ parallel() {
   done
 }
 
+# rate_load a|b rate seconds prefix: rate requests per second for seconds, each on a new connection from another
+# address prefix.x.y (few requests per address); prints the status codes as JSON
+rate_load() {
+  cat > "$RATE_LOAD" <<'EOF'
+#!/usr/bin/env python3
+import collections, http.client, json, sys, time
+port, rate, secs, prefix = int(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+status = collections.Counter()
+start = time.time()
+for i in range(int(rate * secs)):
+    delay = start + i / rate - time.time()
+    if delay > 0:
+        time.sleep(delay)
+    ip = '%s.%d.%d' % (prefix, (i // 250) % 250 + 1, i % 250 + 1)
+    try:
+        conn = http.client.HTTPConnection('127.0.0.1', port, source_address=(ip, 0), timeout=10)
+        conn.request('GET', '/', headers={'User-Agent': 'repudiator-peer-test'})
+        r = conn.getresponse()
+        r.read()
+        status[str(r.status)] += 1
+        conn.close()
+    except Exception:
+        status['error'] += 1
+print(json.dumps(status))
+EOF
+  python3 "$RATE_LOAD" "${HTTP_PORT[$1]}" "$2" "$3" "$4"
+}
+
+# Background load on both nodes: 40 requests/s each for $1 seconds; wait for it with "wait"
+cluster_load() {
+  rate_load a 40 "$1" 127.30 > /tmp/peer-test-rate-a &
+  rate_load b 40 "$1" 127.31 > /tmp/peer-test-rate-b &
+}
+
 # Lets the daemons flush (interval 500 ms) and the peer take the packets over
 settle() { sleep 1.5; }
 
@@ -306,6 +350,10 @@ declare -A TESTS=(
   [PC-13]="counters mode: the rate limit of a token applies to the cluster"
   [PC-14]="verdict mode: the rate limit of a token applies per node"
   [PC-15]="counters mode: the concurrency limit of a token applies to the cluster"
+  [EM-1]="emergency mode: starts from the total rate of both nodes (also with different peer modes)"
+  [EM-2]="emergency mode: ends when the rate stayed low for 60 s"
+  [EM-3]="emergency mode: RepudiatorEmergencyPOWAbove sends clients to the POW challenge earlier"
+  [EM-4]="emergency mode: RepudiatorEarlyReject rejects connections from WARN on"
 )
 
 test_PC-1() {
@@ -473,6 +521,86 @@ test_PC-15() {
     test "$(grep -c '^200$' /tmp/peer-test-parallel-b),$(grep -c '^429$' /tmp/peer-test-parallel-b)" = "1,1"
 }
 
+test_EM-1() {
+  MODE_A=verdict MODE_B=counters PER_IP=0 EMERGENCY=60 reset_nodes
+  info "40 requests/s on A only for 8 s"
+  rate_load a 40 8 127.30 > /tmp/peer-test-rate-a &
+  sleep 7
+  local ea
+  ea=$(emergency a)
+  info "A: $ea"
+  check_true "A alone (40/s) below the threshold: not active" test "$(jq '.active' <<< "$ea")" = false
+  check_range "A's total rate" "$(jq '.totalRate' <<< "$ea")" 30 50
+  wait
+  sleep 6
+  info "40 requests/s on each node for 10 s"
+  cluster_load 10
+  sleep 8
+  ea=$(emergency a)
+  local eb
+  eb=$(emergency b)
+  info "A: $ea"
+  info "B: $eb"
+  wait
+  info "load A: $(cat /tmp/peer-test-rate-a) B: $(cat /tmp/peer-test-rate-b)"
+  check_true "A active" test "$(jq '.active' <<< "$ea")" = true
+  check_true "B active" test "$(jq '.active' <<< "$eb")" = true
+  check_range "A's total rate" "$(jq '.totalRate' <<< "$ea")" 65 95
+  check_range "A's own rate" "$(jq '.localRate' <<< "$ea")" 30 50
+  check_true "A logs the start once" \
+    test "$(grep -c 'emergency mode started' /var/log/httpd/peer-a_error_log)" = 1
+  check_true "B logs the start once" \
+    test "$(grep -c 'emergency mode started' /var/log/httpd/peer-b_error_log)" = 1
+}
+
+test_EM-2() {
+  MODE_A=counters MODE_B=counters PER_IP=0 EMERGENCY=60 reset_nodes
+  cluster_load 8
+  wait
+  check_true "active after the load" test "$(emergency a | jq '.active')" = true
+  info "waiting 50 s"
+  sleep 50
+  check_true "still active 50 s after the load" test "$(emergency a | jq '.active')" = true
+  info "waiting 18 s more"
+  sleep 18
+  local ea
+  ea=$(emergency a)
+  info "A: $ea"
+  check_true "ended 68 s after the load" test "$(jq '.active' <<< "$ea")" = false
+  check_true "activations 1" test "$(jq '.activations' <<< "$ea")" = 1
+  check_true "A logs the end" test "$(grep -c 'emergency mode ended' /var/log/httpd/peer-a_error_log)" = 1
+}
+
+test_EM-3() {
+  MODE_A=counters MODE_B=counters EMERGENCY=60 EMERGENCY_POW=-50 reset_nodes
+  load a 127.10.17.1 60
+  check_true "without the emergency mode: all 60 with 200 (no POW range)" test "$(got 200)" = 60
+  cluster_load 12
+  sleep 8
+  check_true "active" test "$(emergency a | jq '.active')" = true
+  load a 127.10.17.2 60
+  # The POW range now reaches up to -50: the 51st request is redirected to the challenge
+  check_range "first redirect to the challenge at request" "$(first 302)" 50 52
+  wait
+}
+
+test_EM-4() {
+  MODE_A=counters MODE_B=counters EMERGENCY=60 EARLY=true reset_nodes
+  load a 127.10.18.1 205
+  check_range "WARN (429) from request" "$(first 429)" 199 201
+  load a 127.10.18.1 2
+  check_true "without the emergency mode: WARN is answered (429), not rejected early" test "$(got 429)" = 2
+  cluster_load 12
+  sleep 8
+  check_true "active" test "$(emergency a | jq '.active')" = true
+  load a 127.10.18.1 2
+  check_true "in the emergency mode: both connections rejected early (no response)" \
+    test "$(jq '.errors' <<< "$RESULT"),$(got 429)" = "2,0"
+  check_true "A logs the early reject" \
+    test "$(grep -c 'connection rejected (emergency mode)' /var/log/httpd/peer-a_error_log)" -ge 1
+  wait
+}
+
 # --------------------------------------------------------------------------------------------------------------------
 
 cmd_list() {
@@ -500,5 +628,5 @@ case "${1:-}" in
   list) cmd_list ;;
   run) shift; cmd_run "$@" ;;
   stop) cmd_stop ;;
-  *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
