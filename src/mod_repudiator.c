@@ -190,6 +190,7 @@ enum {
     REP_SET_PER_BACKEND_SECOND_REPUTATION = 1u << 21,
     REP_SET_TOKEN_INVALID_REPUTATION = 1u << 22,
     REP_SET_TOKEN_STATUS_DAMP = 1u << 23,
+    REP_SET_EMERGENCY_POW_ABOVE = 1u << 24,
 };
 
 typedef struct {
@@ -399,6 +400,8 @@ typedef struct {
     int powCookieMaxAge;
     double powAboveReputation;
     double powBelowReputation;
+    // POW boundary closer to OK while the emergency mode is active (only if REP_SET_EMERGENCY_POW_ABOVE is set)
+    double emergencyPOWAbove;
 
     // Connection level checks; they use the configuration of the connection's base server (see preConnectionHook)
     int earlyReject;
@@ -601,6 +604,12 @@ static int initDaemon(apr_pool_t *pconf, server_rec *s);
 static void childInitPeers(void);
 
 static const char *peerStatsJson(apr_pool_t *p);
+
+static int emergencyActive(void);
+
+static void countEmergencyRequest(void);
+
+static const char *emergencyJson(apr_pool_t *p);
 
 // Statistics export (stats_export.c)
 static void resetStatsConfig(void);
@@ -1877,18 +1886,20 @@ static void addAbuseReputation(const ip_node_t *ip, const double penalty, const 
     shmTableUnlock(t);
 }
 
-// Is the last reputation of ip within the scan window in the BLOCK state of cfg? Reputations in the POW range are
-// excluded: a client that solved the challenge passes the request based check, e.g. a user behind the same NAT as an
-// abusive client.
+// Is the last reputation of ip within the scan window in the BLOCK state of cfg (in the emergency mode also WARN)?
+// Reputations in the POW range are excluded: a client that solved the challenge passes the request based check, e.g. a
+// user behind the same NAT as an abusive client.
 static int isRejectedEarly(const repudiator_config_t *cfg, const ip_node_t *ip, const time_t now) {
+    const int emergency = emergencyActive();
     const shm_table_t *t = &repudiator_state.requests;
     if (shmTableLock(t) != APR_SUCCESS) {
         return 0;
     }
 
     const req_node_t *node = findRequest(ip, now);
+    const int state = node != NULL ? reputationState(cfg, node->reputation) : REP_OK;
     const int rejected = node != NULL && node->e.lastSeen > now - cfg->scanTime
-                         && reputationState(cfg, node->reputation) == REP_BLOCK
+                         && (state == REP_BLOCK || (emergency && state == REP_WARN))
                          && !inPOWRange(cfg, node->reputation);
 
     shmTableUnlock(t);
@@ -2075,13 +2086,13 @@ int reputationState(const repudiator_config_t *cfg, const double reputation) {
 // Is the reputation in the range in which a client is sent to the POW challenge? The range lies between the two POW
 // boundaries; its open end is the one closer to the OK state, so it follows the direction of the thresholds (falling
 // reputation if the block threshold is lower than the warning threshold, rising reputation otherwise).
+// In the emergency mode RepudiatorEmergencyPOWAbove replaces RepudiatorPOWAboveReputation, if it is set.
 static int inPOWRange(const repudiator_config_t *cfg, const double reputation) {
-    const double lower = cfg->powAboveReputation < cfg->powBelowReputation
-                             ? cfg->powAboveReputation
-                             : cfg->powBelowReputation;
-    const double upper = cfg->powAboveReputation < cfg->powBelowReputation
-                             ? cfg->powBelowReputation
+    const double above = (cfg->set & REP_SET_EMERGENCY_POW_ABOVE) && emergencyActive()
+                             ? cfg->emergencyPOWAbove
                              : cfg->powAboveReputation;
+    const double lower = above < cfg->powBelowReputation ? above : cfg->powBelowReputation;
+    const double upper = above < cfg->powBelowReputation ? cfg->powBelowReputation : above;
 
     if (cfg->blockReputation < cfg->warnReputation) {
         return reputation < upper && reputation >= lower;
@@ -2133,6 +2144,7 @@ static int accessChecker(request_rec *r) {
 
     if (cfg->enabled > 0 && r->prev == NULL && r->main == NULL) {
         incNumRequests();
+        countEmergencyRequest();
 
         apr_time_t t = r->request_time / 1000 / 1000;
 
@@ -3121,13 +3133,15 @@ static int counterStats(request_rec *r) {
     char *version = strReplace(STR(REP_VERSION), "\"", "");
     const char *peers = peerStatsJson(r->pool);
     const char *export = statsExportJson(r->pool);
+    const char *emergency = emergencyJson(r->pool);
 
     ap_rprintf(r,
-               "{\"version\": \"%s\", \"requests\": %lu, \"blocked\": %lu, \"warned\": %lu, \"powRequests\": %lu, \"powCIFailed\": %lu, \"powCompleted\": %lu, \"updated\": %lu%s%s%s%s}\n",
+               "{\"version\": \"%s\", \"requests\": %lu, \"blocked\": %lu, \"warned\": %lu, \"powRequests\": %lu, \"powCIFailed\": %lu, \"powCompleted\": %lu, \"updated\": %lu%s%s%s%s%s%s}\n",
                version != NULL ? version : "", counters->requests, counters->blocked, counters->warned,
                counters->powRequests, counters->powCIFailed, counters->powCompleted, (unsigned long) counters->updated,
                peers != NULL ? ", \"peers\": " : "", peers != NULL ? peers : "",
-               export != NULL ? ", \"export\": " : "", export != NULL ? export : ""
+               export != NULL ? ", \"export\": " : "", export != NULL ? export : "",
+               emergency != NULL ? ", \"emergency\": " : "", emergency != NULL ? emergency : ""
     );
 
     free(version);
@@ -3508,6 +3522,7 @@ static void *mergeSrvConf(apr_pool_t *p, void *basev, void *overridesv) {
     MERGE_IF_SET(REP_SET_POW_COOKIE_MAXAGE, powCookieMaxAge);
     MERGE_IF_SET(REP_SET_POW_ABOVE_REPUTATION, powAboveReputation);
     MERGE_IF_SET(REP_SET_POW_BELOW_REPUTATION, powBelowReputation);
+    MERGE_IF_SET(REP_SET_EMERGENCY_POW_ABOVE, emergencyPOWAbove);
     MERGE_IF_SET(REP_SET_EARLY_REJECT, earlyReject);
     MERGE_IF_SET(REP_SET_MAX_CONNS_PER_IP, maxConnsPerIP);
     MERGE_IF_SET(REP_SET_CONN_LIMIT_REPUTATION, connLimitReputation);
@@ -4025,6 +4040,21 @@ static const char *setPOWAboveReputation(cmd_parms *cmd, __attribute__((unused))
     return NULL;
 }
 
+static const char *setEmergencyPOWAbove(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
+
+    char *endptr;
+    errno = 0;
+    const double n = strtod(value, &endptr);
+    if (errno || *endptr != '\0') {
+        return apr_psprintf(cmd->pool, "RepudiatorEmergencyPOWAbove: invalid value '%s'", value);
+    }
+    cfg->emergencyPOWAbove = n;
+    cfg->set |= REP_SET_EMERGENCY_POW_ABOVE;
+
+    return NULL;
+}
+
 static const char *setPOWBelowReputation(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     repudiator_config_t *cfg = ap_get_module_config(cmd->server->module_config, &repudiator_module);
     cfg->set |= REP_SET_POW_BELOW_REPUTATION;
@@ -4284,6 +4314,12 @@ static const command_rec configCmds[] = {
     AP_INIT_TAKE1("RepudiatorEarlyReject", setEarlyReject, NULL, RSRC_CONF,
                   "Close connections of blocked IPs before reading a request"),
 
+    AP_INIT_TAKE1("RepudiatorEmergencyRate", setEmergencyRate, NULL, RSRC_CONF,
+                  "Requests per second of all nodes from which on the emergency mode starts (default 0, off)"),
+
+    AP_INIT_TAKE1("RepudiatorEmergencyPOWAbove", setEmergencyPOWAbove, NULL, RSRC_CONF,
+                  "POW challenge above reputation while the emergency mode is active"),
+
     AP_INIT_TAKE1("RepudiatorMaxConnsPerIP", setMaxConnsPerIP, NULL, RSRC_CONF,
                   "Maximum number of open connections per client IP (0 = unlimited)"),
 
@@ -4447,7 +4483,9 @@ static int preConnectionHook(conn_rec *c, void *csd) {
     const time_t now = stateNow();
 
     if (cfg->earlyReject > 0 && isRejectedEarly(cfg, &addr, now)) {
-        ap_log_cerror(APLOG_MARK, APLOG_INFO, 0, c, "%s - connection rejected (BLOCK)", c->client_ip);
+        ap_log_cerror(APLOG_MARK, APLOG_INFO, 0, c, "%s - connection rejected (%s)", c->client_ip,
+                      emergencyActive() ? "emergency mode" : "BLOCK");
+        countEmergencyRequest();
         statsConnectionEvent(c, STATS_STATE_REJECT, 0.0);
         return rejectConnection(c, csd);
     }

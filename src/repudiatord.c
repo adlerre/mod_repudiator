@@ -34,6 +34,12 @@
 // progress; the receiving nodes take them from their bucket and add them to the concurrency, so the limits of a token
 // apply to the cluster (roughly: lost packets let more requests through, never fewer).
 //
+// Emergency mode (RepudiatorEmergencyRate, independent of the mode): the children count the requests they check and
+// the connections they reject early, the daemon turns that into a rate once per second and sends it to the peers in a
+// status packet. Each node adds the rates of the peers to its own and decides itself: it enters the emergency mode when
+// the average of the last EMERGENCY_WINDOW seconds reaches the threshold, and leaves it when the rate stayed below
+// EMERGENCY_EXIT_RATIO of the threshold for EMERGENCY_HOLD seconds. The flag in the status packet is information only.
+//
 // Included by mod_repudiator.c after the state store; uses its types and functions.
 
 #include <signal.h>
@@ -54,11 +60,14 @@
 #define PEER_VERSION                1
 #define PEER_TYPE_VERDICT           1
 #define PEER_TYPE_COUNTERS          2
+#define PEER_TYPE_STATUS            3      // request rate of the node (emergency mode), accepted in both modes
 #define PEER_KIND_IP                1
 #define PEER_KIND_NET               2
 #define PEER_KIND_ASN               3
 #define PEER_KIND_TOKEN             4
+#define PEER_KIND_STATUS            5
 #define PEER_FLAG_POW_PASSED        0x04   // bits 0-1: verdict (REP_OK, REP_WARN, REP_BLOCK)
+#define PEER_FLAG_EMERGENCY         0x08   // status entry: the sender is in the emergency mode
 #define PEER_MAX_CLOCK_SKEW         30     // seconds a packet may be older or newer than the local clock
 #define PEER_SCALE                  1000.0 // reputation values are sent as integers of a thousandth
 #define PEER_MIN_SECRET             32
@@ -68,6 +77,11 @@
 #define DEFAULT_PEER_WEIGHT         1.0
 #define DEFAULT_PEER_MIN_COUNT      5
 #define DEFAULT_PEER_MAX_PACKETS    64
+
+#define EMERGENCY_WINDOW            5      // seconds averaged to enter the emergency mode
+#define EMERGENCY_HOLD              60     // seconds the rate must stay low to leave it
+#define EMERGENCY_EXIT_RATIO        0.8    // of the threshold
+#define EMERGENCY_RATE_TTL          3      // seconds the rate of a peer counts without a new status packet
 
 // The children stop filling the outbox when the daemon has not updated its heartbeat for this many seconds
 #define DAEMON_HEARTBEAT_TIMEOUT    5
@@ -90,6 +104,7 @@ typedef struct {
     long minCount;
     long maxPackets;
     int counters; // RepudiatorPeerMode counters
+    long emergencyRate; // RepudiatorEmergencyRate, requests per second of all nodes, 0 = off
 } peer_config_t;
 
 static peer_config_t repudiator_peer;
@@ -110,9 +125,13 @@ static int peerCountersMode(void) {
     return peersEnabled() && repudiator_peer.counters;
 }
 
-// The daemon runs for the peer exchange, the statistics export or both
+static int emergencyEnabled(void) {
+    return repudiator_peer.emergencyRate > 0;
+}
+
+// The daemon runs for the peer exchange, the statistics export, the emergency mode or any of them together
 static int daemonEnabled(void) {
-    return peersEnabled() || exportEnabled();
+    return peersEnabled() || exportEnabled() || emergencyEnabled();
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -130,6 +149,13 @@ typedef struct daemon_hdr_s {
     uint64_t entriesReceived;
     // Packets of the other mode (RepudiatorPeerMode differs between the nodes), also counted as rejected
     uint64_t packetsWrongMode;
+    // Emergency mode: requests counted by the children, rates and state set by the daemon
+    uint64_t emergencyRequests;
+    uint32_t localRate; // requests per second of this node
+    uint32_t totalRate; // requests per second of this node and its peers
+    int emergency; // the emergency mode is active
+    time_t emergencySince; // start of the current or last emergency mode, 0 = never
+    uint64_t emergencies; // times the emergency mode started
 } daemon_hdr_t;
 
 // Report of one peer about a client. Verdict mode fills reputation, abuse and flags; counters mode all but reputation.
@@ -238,6 +264,21 @@ static int daemonAlive(const time_t now) {
 
 // Process local: has this child already logged that the daemon is not running?
 static int repudiator_daemon_down_logged = 0;
+
+// Is the emergency mode active? Not while the daemon is down: without its rates nobody could end it.
+static int emergencyActive(void) {
+    const daemon_hdr_t *d = repudiator_state.daemon;
+    return emergencyEnabled() && d != NULL && __atomic_load_n(&d->emergency, __ATOMIC_RELAXED)
+           && daemonAlive(stateNow());
+}
+
+// Counts a request (or an early rejected connection) for the rate of the emergency mode. Lock-free.
+static void countEmergencyRequest(void) {
+    daemon_hdr_t *d = repudiator_state.daemon;
+    if (emergencyEnabled() && d != NULL) {
+        __atomic_fetch_add(&d->emergencyRequests, 1, __ATOMIC_RELAXED);
+    }
+}
 
 // Queues ip for the next flush of the daemon. Lock-free; drops (and counts) when the outbox is full or the daemon is not
 // running, so the request path never waits.
@@ -692,6 +733,15 @@ typedef struct {
     // Outbox slot claimed but not published
     uint64_t stuckPos;
     time_t stuckSince;
+    // Emergency mode
+    apr_time_t rateAt; // last rate measurement
+    uint64_t rateRequests; // emergencyRequests at rateAt
+    double rates[EMERGENCY_WINDOW]; // total rates of the last seconds
+    int rateCount; // valid entries in rates (up to EMERGENCY_WINDOW)
+    int rateNext;
+    apr_time_t lowSince; // since when the rate is below the exit level while active, 0 = not
+    uint32_t peerRate[PEER_MAX];
+    time_t peerRateExpires[PEER_MAX];
 } daemon_ctx_t;
 
 typedef struct {
@@ -769,10 +819,10 @@ static void setPeerShared(const ip_node_t *ip, const int shared) {
     shmTableUnlock(t);
 }
 
-static void sendPacket(daemon_ctx_t *ctx, unsigned char *buf, const int count) {
+static void sendTypedPacket(daemon_ctx_t *ctx, unsigned char *buf, const int count, const uint8_t type) {
     memcpy(buf, "REPU", 4);
     buf[4] = PEER_VERSION;
-    buf[5] = repudiator_peer.counters ? PEER_TYPE_COUNTERS : PEER_TYPE_VERDICT;
+    buf[5] = type;
     putU16(buf + 6, (uint16_t) count);
     putU64(buf + 8, ctx->nodeId);
     putU64(buf + 16, ++ctx->seq);
@@ -792,6 +842,11 @@ static void sendPacket(daemon_ctx_t *ctx, unsigned char *buf, const int count) {
             d->entriesSent += (uint64_t) count;
         }
     }
+}
+
+// Sends a packet of the configured mode
+static void sendPacket(daemon_ctx_t *ctx, unsigned char *buf, const int count) {
+    sendTypedPacket(ctx, buf, count, repudiator_peer.counters ? PEER_TYPE_COUNTERS : PEER_TYPE_VERDICT);
 }
 
 // Drains the outbox and sends the reputation of the queued clients to the peers
@@ -1071,7 +1126,7 @@ static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const un
 
     // 2. Length, magic, version and type
     if (len < PEER_HEADER_SIZE + PEER_MAC_SIZE || memcmp(buf, "REPU", 4) != 0 || buf[4] != PEER_VERSION
-        || (buf[5] != PEER_TYPE_VERDICT && buf[5] != PEER_TYPE_COUNTERS)) {
+        || (buf[5] != PEER_TYPE_VERDICT && buf[5] != PEER_TYPE_COUNTERS && buf[5] != PEER_TYPE_STATUS)) {
         return -1;
     }
     const uint16_t count = getU16(buf + 6);
@@ -1106,6 +1161,18 @@ static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const un
     }
     ctx->lastNodeId[peer] = nodeId;
     ctx->lastSeq[peer] = seq;
+
+    // The request rate of the peer, whatever its mode
+    if (buf[5] == PEER_TYPE_STATUS) {
+        for (uint16_t i = 0; i < count; ++i) {
+            const unsigned char *e = buf + PEER_HEADER_SIZE + (size_t) i * PEER_ENTRY_SIZE;
+            if (e[0] == PEER_KIND_STATUS) {
+                ctx->peerRate[peer] = getU32(e + 20);
+                ctx->peerRateExpires[peer] = now + getU16(e + 36);
+            }
+        }
+        return 0;
+    }
 
     // 6. The mode: the values of the other mode mean something else. Logged once per peer.
     const int counters = buf[5] == PEER_TYPE_COUNTERS;
@@ -1194,6 +1261,81 @@ static void receivePackets(daemon_ctx_t *ctx, const time_t now) {
     }
 }
 
+// Measures the request rate of this node (once per second), sends it to the peers and enters or leaves the emergency
+// mode
+static void emergencyTick(daemon_ctx_t *ctx, const apr_time_t now) {
+    daemon_hdr_t *d = repudiator_state.daemon;
+    const uint64_t requests = __atomic_load_n(&d->emergencyRequests, __ATOMIC_RELAXED);
+    if (ctx->rateAt == 0) {
+        ctx->rateAt = now;
+        ctx->rateRequests = requests;
+        return;
+    }
+    if (now - ctx->rateAt < apr_time_from_sec(1)) {
+        return;
+    }
+
+    const double local = (double) (requests - ctx->rateRequests) * (double) APR_USEC_PER_SEC
+                         / (double) (now - ctx->rateAt);
+    ctx->rateAt = now;
+    ctx->rateRequests = requests;
+
+    const time_t nowSec = (time_t) apr_time_sec(now);
+    double total = local;
+    for (int i = 0; i < repudiator_peer.numPeers; ++i) {
+        if (ctx->peerRateExpires[i] > nowSec) {
+            total += (double) ctx->peerRate[i];
+        }
+    }
+
+    ctx->rates[ctx->rateNext] = total;
+    ctx->rateNext = (ctx->rateNext + 1) % EMERGENCY_WINDOW;
+    if (ctx->rateCount < EMERGENCY_WINDOW) {
+        ctx->rateCount++;
+    }
+    double sum = 0.0;
+    for (int i = 0; i < ctx->rateCount; ++i) {
+        sum += ctx->rates[i];
+    }
+    const double average = sum / (double) ctx->rateCount;
+    const double threshold = (double) repudiator_peer.emergencyRate;
+
+    __atomic_store_n(&d->localRate, (uint32_t) (local + 0.5), __ATOMIC_RELAXED);
+    __atomic_store_n(&d->totalRate, (uint32_t) (total + 0.5), __ATOMIC_RELAXED);
+
+    if (!d->emergency) {
+        if (ctx->rateCount == EMERGENCY_WINDOW && average >= threshold) {
+            d->emergencySince = nowSec;
+            d->emergencies++;
+            ctx->lowSince = 0;
+            __atomic_store_n(&d->emergency, 1, __ATOMIC_RELAXED);
+            ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ctx->server,
+                         "repudiatord: emergency mode started, %.0f requests/s in the last %d seconds "
+                         "(RepudiatorEmergencyRate %ld)", average, EMERGENCY_WINDOW, repudiator_peer.emergencyRate);
+        }
+    } else if (total >= threshold * EMERGENCY_EXIT_RATIO) {
+        ctx->lowSince = 0;
+    } else if (ctx->lowSince == 0) {
+        ctx->lowSince = now;
+    } else if (now - ctx->lowSince >= apr_time_from_sec(EMERGENCY_HOLD)) {
+        __atomic_store_n(&d->emergency, 0, __ATOMIC_RELAXED);
+        ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ctx->server,
+                     "repudiatord: emergency mode ended after %ld seconds, %.0f requests/s",
+                     (long) (nowSec - d->emergencySince), total);
+    }
+
+    if (peersEnabled()) {
+        unsigned char buf[PEER_HEADER_SIZE + PEER_ENTRY_SIZE + PEER_MAC_SIZE];
+        unsigned char *e = buf + PEER_HEADER_SIZE;
+        memset(buf, 0, sizeof(buf));
+        e[0] = PEER_KIND_STATUS;
+        e[3] = d->emergency ? PEER_FLAG_EMERGENCY : 0;
+        putU32(e + 20, (uint32_t) (local + 0.5));
+        putU16(e + 36, EMERGENCY_RATE_TTL);
+        sendTypedPacket(ctx, buf, 1, PEER_TYPE_STATUS);
+    }
+}
+
 static void daemonLoop(daemon_ctx_t *ctx) {
     const apr_interval_time_t interval = apr_time_from_msec(repudiator_peer.interval);
     apr_time_t nextFlush = apr_time_now() + interval;
@@ -1253,6 +1395,10 @@ static void daemonLoop(daemon_ctx_t *ctx) {
             statsDaemonWork(polled && statsFd >= 0 ? pfds[statsFd].rtnevents : 0);
         }
 
+        if (emergencyEnabled()) {
+            emergencyTick(ctx, apr_time_now());
+        }
+
         if (peersEnabled() && apr_time_now() >= nextFlush) {
             flushOutbox(ctx, stateNow());
             if (repudiator_peer.counters) {
@@ -1303,9 +1449,10 @@ static void daemonMain(apr_pool_t *pconf, server_rec *s) {
         statsDaemonInit(pool, s);
     }
 
-    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s, "repudiatord started (pid %d, %d peers, stats server %s)",
+    ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
+                 "repudiatord started (pid %d, %d peers, stats server %s, emergency rate %ld)",
                  (int) getpid(), repudiator_peer.numPeers,
-                 exportEnabled() ? repudiator_stats.serverName : "none");
+                 exportEnabled() ? repudiator_stats.serverName : "none", repudiator_peer.emergencyRate);
 
     daemonLoop(&ctx);
     _exit(0);
@@ -1493,6 +1640,22 @@ static const char *peerStatsJson(apr_pool_t *p) {
                         (unsigned long) shmRingDropped(&repudiator_state.outbox));
 }
 
+// State of the emergency mode for the statistics handler, NULL if it is disabled
+static const char *emergencyJson(apr_pool_t *p) {
+    const daemon_hdr_t *d = repudiator_state.daemon;
+    if (!emergencyEnabled() || d == NULL) {
+        return NULL;
+    }
+
+    return apr_psprintf(p,
+                        "{\"active\": %s, \"threshold\": %ld, \"localRate\": %u, \"totalRate\": %u, "
+                        "\"since\": %ld, \"activations\": %lu}",
+                        emergencyActive() ? "true" : "false", repudiator_peer.emergencyRate,
+                        (unsigned int) __atomic_load_n(&d->localRate, __ATOMIC_RELAXED),
+                        (unsigned int) __atomic_load_n(&d->totalRate, __ATOMIC_RELAXED),
+                        (long) d->emergencySince, (unsigned long) d->emergencies);
+}
+
 // --------------------------------------------------------------------------------------------------------------------
 // Directives (global only)
 // --------------------------------------------------------------------------------------------------------------------
@@ -1576,6 +1739,10 @@ static const char *setPeerMinCount(cmd_parms *cmd, __attribute__((unused)) void 
 
 static const char *setPeerMaxPackets(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
     return parsePeerLong(cmd, value, 1, 1024, &repudiator_peer.maxPackets);
+}
+
+static const char *setEmergencyRate(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    return parsePeerLong(cmd, value, 0, 100000000, &repudiator_peer.emergencyRate);
 }
 
 static const char *setPeerMode(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
