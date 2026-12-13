@@ -1,3 +1,10 @@
+## [1.28.1](https://github.com/adlerre/mod_repudiator/compare/v1.28.0...v1.28.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* keep the hour rollup of repudiator-statd from losing hours ([be9f334](https://github.com/adlerre/mod_repudiator/commit/be9f3341f26fe52366ddc52888503c8835d87602))
+
 # [1.28.0](https://github.com/adlerre/mod_repudiator/compare/v1.27.1...v1.28.0) (2026-12-12)
 
 
