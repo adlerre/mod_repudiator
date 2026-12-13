@@ -1,0 +1,353 @@
+#!/bin/bash
+# Tests of the peer exchange (RepudiatorPeerMode verdict and counters) in a Rocky Linux container (run as root).
+#
+# Two httpd instances on one host play the nodes: A on 127.0.0.1:8081 (peer port 7946) and B on 127.0.0.1:8082
+# (peer port 7947), each with its own configuration under /etc/httpd-peer-{a,b}. The httpd of the container (port 80)
+# is not touched. Every test stops both nodes, writes their configuration anew and starts them again. The load comes
+# from 127.x.y.z source addresses (the whole 127.0.0.0/8 network is local on Linux).
+#
+# Reputation in all tests: -1 per request, WARN (429) from 200 requests, BLOCK (403) from 300, no POW range.
+#
+#   tests/peer-test.sh setup        install packages and build the module (once)
+#   tests/peer-test.sh build        build the module again
+#   tests/peer-test.sh list         list the tests
+#   tests/peer-test.sh run PC-2     run tests (several possible, or "all")
+#   tests/peer-test.sh stop         stop both nodes
+#
+# Overrides as environment variables, e.g. REPO=/src/mod_repudiator tests/peer-test.sh run all
+
+set -u
+
+REPO=${REPO:-/root/mod_repudiator}
+SECRET=0123456789abcdef0123456789abcdef-peer-test
+LOAD=/tmp/repudiator-peer-load.py
+
+PASSED=0
+FAILED=0
+
+declare -A HTTP_PORT=([a]=8081 [b]=8082)
+declare -A PEER_PORT=([a]=7946 [b]=7947)
+
+# --------------------------------------------------------------------------------------------------------------------
+# Output and checks
+# --------------------------------------------------------------------------------------------------------------------
+
+title() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+info() { printf '   %s\n' "$*"; }
+pass() { printf '   \033[32mPASS\033[0m %s\n' "$*"; PASSED=$((PASSED + 1)); }
+fail() { printf '   \033[31mFAIL\033[0m %s\n' "$*"; FAILED=$((FAILED + 1)); }
+die() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
+
+# check_true description command...
+check_true() {
+  if "${@:2}"; then pass "$1"; else fail "$1"; fi
+}
+
+# check_range description value min max
+check_range() {
+  if (($2 >= $3 && $2 <= $4)); then pass "$1: $2 (expected $3 to $4)"; else fail "$1: $2 (expected $3 to $4)"; fi
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+# Setup and build
+# --------------------------------------------------------------------------------------------------------------------
+
+cmd_build() {
+  title "Build"
+  cd "$REPO" || die "$REPO not found (set REPO)"
+  apxs -ic -DPCRE2 -lmaxminddb -lpcre2-8 src/mod_repudiator.c > /tmp/peer-test-build.log 2>&1 \
+    || { tail -20 /tmp/peer-test-build.log; die "module build failed (log: /tmp/peer-test-build.log)"; }
+  info "module installed"
+}
+
+cmd_setup() {
+  title "Setup"
+  dnf -y install epel-release > /dev/null
+  crb enable > /dev/null 2>&1
+  dnf -y install gcc httpd-devel httpd libmaxminddb-devel pcre2-devel redhat-rpm-config procps-ng jq python3 \
+    > /dev/null || die "dnf failed"
+  info "packages installed"
+  [[ -f /var/www/html/index.html ]] || echo "peer test" > /var/www/html/index.html
+  cmd_build
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+# Nodes
+# --------------------------------------------------------------------------------------------------------------------
+
+# write_node a|b: configuration of a node. Variables: MODE_A/MODE_B (verdict|counters), WEIGHT_B, SCAN_TIME
+write_node() {
+  local n=$1 dir=/etc/httpd-peer-$1 mode weight
+  if [[ $n == a ]]; then mode=${MODE_A:-verdict}; weight=1.0; else mode=${MODE_B:-verdict}; weight=${WEIGHT_B:-1.0}; fi
+  mkdir -p "$dir" "/run/httpd-peer-$n"
+  cat > "$dir/httpd.conf" <<EOF
+# Written by tests/peer-test.sh: node ${n^^}
+ServerRoot /etc/httpd
+ServerName peer-$n.test
+Listen 127.0.0.1:${HTTP_PORT[$n]}
+Include conf.modules.d/*.conf
+User apache
+Group apache
+PidFile /run/httpd-peer-$n/httpd.pid
+DefaultRuntimeDir /run/httpd-peer-$n
+ErrorLog /var/log/httpd/peer-${n}_error_log
+LogLevel info
+CustomLog /var/log/httpd/peer-${n}_access_log "%a %>s %r"
+TypesConfig /etc/mime.types
+DocumentRoot /var/www/html
+<Directory /var/www/html>
+    Require all granted
+</Directory>
+
+LoadModule repudiator_module modules/mod_repudiator.so
+
+<Location /repudiator-stats>
+    SetHandler repudiator-stats
+    Require local
+</Location>
+
+RepudiatorEnabled               true
+RepudiatorWarnReputation        -200
+RepudiatorBlockReputation       -300
+RepudiatorPerIPReputation       -1
+RepudiatorPerNetReputation      0
+RepudiatorPerASNReputation      0
+# No POW range
+RepudiatorPOWAboveReputation    -100000
+RepudiatorPOWBelowReputation    -100000
+RepudiatorPOWCookiePassphrase   peer-test-passphrase
+RepudiatorScanTime              ${SCAN_TIME:-60}
+RepudiatorWarnHttpReply         429
+RepudiatorBlockHttpReply        403
+
+RepudiatorPeerListen            127.0.0.1:${PEER_PORT[$n]}
+RepudiatorPeer                  127.0.0.1:${PEER_PORT[a]} 127.0.0.1:${PEER_PORT[b]}
+RepudiatorPeerSecret            $SECRET
+RepudiatorPeerMode              $mode
+RepudiatorPeerWeight            $weight
+EOF
+}
+
+node_running() { [[ -f /run/httpd-peer-$1/httpd.pid ]] && kill -0 "$(cat "/run/httpd-peer-$1/httpd.pid")" 2> /dev/null; }
+
+stop_node() {
+  node_running "$1" || return 0
+  httpd -f "/etc/httpd-peer-$1/httpd.conf" -k stop 2> /dev/null
+  for _ in $(seq 75); do node_running "$1" || return 0; sleep 0.2; done
+  kill -9 "$(cat "/run/httpd-peer-$1/httpd.pid")" 2> /dev/null
+  sleep 0.5
+}
+
+start_node() {
+  local conf=/etc/httpd-peer-$1/httpd.conf
+  httpd -t -f "$conf" > /tmp/peer-test-httpd.log 2>&1 || { cat /tmp/peer-test-httpd.log; die "node $1: configuration invalid"; }
+  httpd -f "$conf" > /tmp/peer-test-httpd.log 2>&1 || { cat /tmp/peer-test-httpd.log; die "node $1: did not start"; }
+}
+
+# Clean state: both nodes stopped, logs emptied, configuration written, both started
+reset_nodes() {
+  stop_node a
+  stop_node b
+  for n in a b; do
+    : > "/var/log/httpd/peer-${n}_error_log"
+    : > "/var/log/httpd/peer-${n}_access_log"
+    write_node "$n"
+  done
+  start_node a
+  start_node b
+  for n in a b; do
+    for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:${HTTP_PORT[$n]}/repudiator-stats" && break; sleep 0.2; done
+  done
+  # The daemons need a moment for their first loop
+  sleep 1
+}
+
+cmd_stop() {
+  stop_node a
+  stop_node b
+  info "both nodes stopped"
+}
+
+# peers a|b: the peers object of the node's statistics handler
+peers() { curl -s -H 'Accept: application/x-rep-stats' "http://127.0.0.1:${HTTP_PORT[$1]}/repudiator-stats" | jq -c '.peers'; }
+
+# --------------------------------------------------------------------------------------------------------------------
+# Load
+# --------------------------------------------------------------------------------------------------------------------
+
+write_load() {
+  cat > "$LOAD" <<'EOF'
+#!/usr/bin/env python3
+# Usage: load.py port ip count. Sends count GET requests from source address ip (keep-alive), prints the status codes
+# received as JSON, in the order of the requests as well.
+import collections, http.client, json, sys
+port, ip, n = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+status = collections.Counter()
+seq = []
+errors = 0
+conn = None
+for i in range(n):
+    try:
+        if conn is None:
+            conn = http.client.HTTPConnection('127.0.0.1', port, source_address=(ip, 0), timeout=10)
+        conn.request('GET', '/', headers={'User-Agent': 'repudiator-peer-test'})
+        r = conn.getresponse()
+        r.read()
+        status[str(r.status)] += 1
+        seq.append(r.status)
+        if r.will_close:
+            conn.close()
+            conn = None
+    except Exception:
+        errors += 1
+        if conn is not None:
+            conn.close()
+        conn = None
+if conn is not None:
+    conn.close()
+first = {}
+for i, s in enumerate(seq):
+    first.setdefault(str(s), i + 1)
+print(json.dumps({'status': status, 'first': first, 'errors': errors}))
+EOF
+}
+
+# load a|b ip count: sets RESULT (JSON)
+load() {
+  write_load
+  RESULT=$(python3 "$LOAD" "${HTTP_PORT[$1]}" "$2" "$3")
+  info "node ${1^^}, $2 x $3: $(jq -c '.status' <<< "$RESULT"), first: $(jq -c '.first' <<< "$RESULT")"
+}
+
+# status code count of the last load
+got() { jq ".status[\"$1\"] // 0" <<< "$RESULT"; }
+# number of the first request with the status code, 0 if none
+first() { jq ".first[\"$1\"] // 0" <<< "$RESULT"; }
+
+# Lets the daemons flush (interval 500 ms) and the peer take the packets over
+settle() { sleep 1.5; }
+
+# --------------------------------------------------------------------------------------------------------------------
+# Tests
+# --------------------------------------------------------------------------------------------------------------------
+
+declare -A TESTS=(
+  [PC-1]="verdict mode: a client spread over both nodes stays below the thresholds on each"
+  [PC-2]="counters mode: B adds A's requests (WARN after 200 together)"
+  [PC-3]="counters mode: no echo, each node sends only its own counters"
+  [PC-4]="counters mode: A's counters end with A's scan window"
+  [PC-5]="different modes: packets ignored, counted and logged once"
+  [PC-6]="counters mode with RepudiatorPeerWeight 0.5 on B"
+  [PC-7]="counters mode: fewer requests than RepudiatorPeerMinCount are not sent"
+)
+
+test_PC-1() {
+  MODE_A=verdict MODE_B=verdict reset_nodes
+  load a 127.10.1.1 120
+  settle
+  load b 127.10.1.1 120
+  check_true "B answers all 120 requests with 200 (own count 120 < 200)" test "$(got 200)" = 120
+}
+
+test_PC-2() {
+  MODE_A=counters MODE_B=counters reset_nodes
+  load a 127.10.2.1 120
+  check_true "A answers all 120 requests with 200" test "$(got 200)" = 120
+  settle
+  load b 127.10.2.1 120
+  # 120 from A + 80 on B = 200: WARN from the 80th request on B (the request that reaches -200)
+  check_range "first 429 on B at request" "$(first 429)" 79 82
+  check_true "no 403 on B" test "$(got 403)" = 0
+  info "A: $(peers a)"
+  info "B: $(peers b)"
+  check_true "mode counters in the statistics" test "$(peers b | jq -r '.mode')" = counters
+}
+
+test_PC-3() {
+  MODE_A=counters MODE_B=counters reset_nodes
+  load a 127.10.3.1 120
+  settle
+  load b 127.10.3.1 120
+  settle
+  # A: own 120 + B's own 120 = 240 with the next request: WARN. With an echo of A's counters through B it would be
+  # 360: BLOCK.
+  load a 127.10.3.1 1
+  check_true "A answers with 429 (241 requests), not 403" test "$(got 429)" = 1
+}
+
+test_PC-4() {
+  MODE_A=counters MODE_B=counters SCAN_TIME=10 reset_nodes
+  load a 127.10.4.1 150
+  settle
+  load b 127.10.4.1 60
+  check_true "within A's window: 429 on B" test "$(got 429)" -gt 0
+  info "waiting 11 s for the end of A's scan window"
+  sleep 11
+  load b 127.10.4.1 60
+  # B's own window ended as well; A's counters expired with A's window
+  check_true "after A's window: B answers all 60 with 200" test "$(got 200)" = 60
+}
+
+test_PC-5() {
+  MODE_A=counters MODE_B=verdict reset_nodes
+  load a 127.10.5.1 120
+  settle
+  load b 127.10.5.1 120
+  check_true "B takes nothing over: all 120 with 200" test "$(got 200)" = 120
+  info "A: $(peers a)"
+  info "B: $(peers b)"
+  check_true "B counts packets of the other mode" test "$(peers b | jq '.packetsWrongMode')" -gt 0
+  check_true "B logs the mismatch once" \
+    test "$(grep -c 'uses RepudiatorPeerMode counters, this node verdict' /var/log/httpd/peer-b_error_log)" = 1
+}
+
+test_PC-6() {
+  MODE_A=counters MODE_B=counters WEIGHT_B=0.5 reset_nodes
+  load a 127.10.6.1 120
+  settle
+  load b 127.10.6.1 160
+  # 0.5 x 120 = 60 from A: WARN from the 140th request on B
+  check_range "first 429 on B at request" "$(first 429)" 139 142
+}
+
+test_PC-7() {
+  MODE_A=counters MODE_B=counters reset_nodes
+  local before
+  before=$(peers a | jq '.entriesSent')
+  load a 127.10.7.1 4
+  settle
+  check_true "nothing sent for 4 requests (MinCount 5)" test "$(peers a | jq '.entriesSent')" = "$before"
+  load a 127.10.7.1 1
+  settle
+  check_true "sent with the 5th request" test "$(peers a | jq '.entriesSent')" -gt "$before"
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+
+cmd_list() {
+  for t in $(printf '%s\n' "${!TESTS[@]}" | sort -V); do printf '%-6s %s\n' "$t" "${TESTS[$t]}"; done
+}
+
+cmd_run() {
+  [[ $# -gt 0 ]] || die "which test? (list shows them)"
+  local list=("$@")
+  [[ $1 == all ]] && mapfile -t list < <(printf '%s\n' "${!TESTS[@]}" | sort -V)
+  command -v curl > /dev/null || die "curl missing"
+  for t in "${list[@]}"; do
+    t=${t^^}
+    [[ -n ${TESTS[$t]:-} ]] || die "unknown test $t"
+    title "$t: ${TESTS[$t]}"
+    "test_$t"
+  done
+  title "Result: $PASSED passed, $FAILED failed"
+  [[ $FAILED == 0 ]]
+}
+
+case "${1:-}" in
+  setup) cmd_setup ;;
+  build) cmd_build ;;
+  list) cmd_list ;;
+  run) shift; cmd_run "$@" ;;
+  stop) cmd_stop ;;
+  *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
