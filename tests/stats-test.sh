@@ -26,6 +26,7 @@ STATD_PID=/run/repudiator-statd.pid
 DB=/var/lib/repudiator-statd/stats.db
 SECRET_FILE=/etc/repudiator-stats-test.secret
 LOAD=/tmp/repudiator-load.py
+RATE_LOAD=/tmp/repudiator-rate-load.py
 HANDLER=http://127.0.0.1/repudiator-stats
 API=http://127.0.0.1:9601
 DASH_CONF=/etc/httpd/conf.d/repudiator-stats-dashboard.conf
@@ -97,7 +98,8 @@ cmd_setup() {
 # Configuration, start and stop
 # --------------------------------------------------------------------------------------------------------------------
 
-# Writes the configurations. Variables: SAMPLE, SAMPLE_POW, PER_IP, QUERY, ANONYMIZE, RAW_SAMPLE
+# Writes the configurations. Variables: SAMPLE, SAMPLE_POW, PER_IP, QUERY, ANONYMIZE, RAW_SAMPLE, EMERGENCY
+# (RepudiatorEmergencyRate)
 write_config() {
   [[ -s $SECRET_FILE ]] || die "no secret, run setup first"
   local secret
@@ -133,6 +135,7 @@ LoadModule repudiator_module modules/mod_repudiator.so
     RepudiatorStatsSamplePOW        ${SAMPLE_POW:-1}
     RepudiatorStatsQuery            ${QUERY:-Off}
     RepudiatorStatsAnonymize        ${ANONYMIZE:-Off}
+    ${EMERGENCY:+RepudiatorEmergencyRate         $EMERGENCY}
 </IfModule>
 EOF
   # Dashboard from the working tree (built with npm run dashboard; copied, /root isn't readable for apache), behind
@@ -269,6 +272,37 @@ load() {
   info "load: $(jq -c '.status' <<< "$LOAD_RESULT"), errors $(jq '.errors' <<< "$LOAD_RESULT")"
 }
 
+# rate_load rate seconds prefix: rate requests per second for seconds, each on a new connection from another address
+# prefix.a.b; sets LOAD_RESULT and LOAD_TOTAL like load
+rate_load() {
+  cat > "$RATE_LOAD" <<'EOF'
+#!/usr/bin/env python3
+import collections, http.client, json, sys, time
+rate, secs, prefix = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
+status = collections.Counter()
+errors = 0
+start = time.time()
+for i in range(int(rate * secs)):
+    delay = start + i / rate - time.time()
+    if delay > 0:
+        time.sleep(delay)
+    try:
+        conn = http.client.HTTPConnection('127.0.0.1', 80, source_address=('%s.%d.%d' % (prefix, i // 250, i % 250 + 1), 0),
+                                          timeout=10)
+        conn.request('GET', '/', headers={'User-Agent': 'repudiator-stats-test'})
+        r = conn.getresponse()
+        r.read()
+        status[str(r.status)] += 1
+        conn.close()
+    except Exception:
+        errors += 1
+print(json.dumps({'status': status, 'errors': errors, 'total': sum(status.values())}))
+EOF
+  LOAD_RESULT=$(python3 "$RATE_LOAD" "$1" "$2" "$3")
+  LOAD_TOTAL=$(jq '.total' <<< "$LOAD_RESULT")
+  info "load: $(jq -c '.status' <<< "$LOAD_RESULT"), errors $(jq '.errors' <<< "$LOAD_RESULT")"
+}
+
 # ips prefix n count [path]: n addresses prefix.a.b with count requests each
 ips() {
   local prefix=$1 n=$2 count=$3 path=${4:-/}
@@ -375,6 +409,7 @@ declare -A TESTS=(
   [ST-23]="API: /metrics in the Prometheus format"
   [ST-24]="API: invalid requests, and queries during load don't disturb the receiving"
   [ST-25]="Dashboard behind Apache: login required, page and API through the proxy"
+  [ST-30]="Emergency mode: flagged events in emergency_minute, /api/emergency, /api/nodes and /metrics"
 )
 
 test_ST-14() {
@@ -464,6 +499,11 @@ test_ST-18() {
                 (SELECT sum(m.count) FROM counts_minute m WHERE m.time >= h.time AND m.time < h.time + 3600) AS mc
               FROM counts_hour h GROUP BY h.time) WHERE abs(c - mc) > 0.001")
   check_eq "hours whose sum differs from their minutes" 0 "$diff"
+  diff=$(sql "SELECT count(*) FROM (SELECT h.time, h.node, h.events AS e,
+                (SELECT sum(m.events) FROM emergency_minute m WHERE m.node = h.node AND m.time >= h.time
+                 AND m.time < h.time + 3600) AS me
+              FROM emergency_hour h) WHERE e != me")
+  check_eq "emergency hours whose sum differs from their minutes" 0 "$diff"
 }
 
 test_ST-19() {
@@ -516,7 +556,7 @@ test_ST-20() {
 
 test_ST-21() {
   check_eq "user_version" 2 "$(sql "PRAGMA user_version")"
-  check_eq "tables" "counts_hour counts_minute events nodes rollup_pending top_hour top_minute " \
+  check_eq "tables" "counts_hour counts_minute emergency_hour emergency_minute events nodes rollup_pending top_hour top_minute " \
     "$(sql "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name" | tr '\n' ' ')"
 }
 
@@ -636,7 +676,38 @@ test_ST-25() {
   check_eq "API through the proxy: events" "$LOAD_TOTAL" \
     "$(curl -s "${auth[@]}" "$base/api/timeseries?by=none&from=$(($(date +%s) - 600))" \
       | jq '[.series[].points[][1]] | add | round')"
+  check_eq "API through the proxy: emergency" 200 \
+    "$(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$base/api/emergency")"
   info "open http://<container>/stats/ in a browser (user $DASH_USER, password $DASH_PASSWORD) for ST-26 - ST-28"
+}
+
+test_ST-30() {
+  EMERGENCY=30 RAW_SAMPLE=1 reset_all
+  info "60 requests/s for 12 s (RepudiatorEmergencyRate 30: starts after about 5 s)"
+  rate_load 60 12 127.30
+  wait_events "$LOAD_TOTAL"
+  wait_settled
+  local flagged counted
+  flagged=$(sql "SELECT count(*) FROM events WHERE ',' || flags || ',' LIKE '%,emergency,%'")
+  counted=$(sql "SELECT coalesce(sum(events), 0) FROM emergency_minute WHERE node = '$NODE'")
+  info "events with the flag: $flagged of $LOAD_TOTAL"
+  check_true "part of the load flagged (not the first seconds)" "$((flagged > 0 && flagged < LOAD_TOTAL))" \
+    "$flagged of $LOAD_TOTAL"
+  check_eq "emergency_minute = flagged raw events" "$flagged" "$counted"
+  check_eq "nodes: emergency" true "$(api /api/nodes | jq '.nodes[0].emergency')"
+  local em
+  em=$(api "/api/emergency?from=$(($(date +%s) - 600))")
+  check_eq "api/emergency: node and events" "$NODE $flagged" \
+    "$(jq -r '"\(.nodes[0].node) \([.nodes[0].points[][1]] | add)"' <<< "$em")"
+  check_eq "api/emergency over a day: hours" "3600 $flagged" \
+    "$(api "/api/emergency?from=$(($(date +%s) - 86400))" | jq -r '"\(.step) \([.nodes[].points[][1]] | add)"')"
+  wait_minute_written
+  local minute metric
+  minute=$(( $(date +%s) / 60 * 60 - 60 ))
+  metric=$(api /metrics | awk -v n="repudiator_emergency_events{node=\"$NODE\"}" '$1 == n {print $2}')
+  check_eq "metrics: emergency events of the last complete minute" \
+    "$(sql "SELECT coalesce(sum(events), 0) FROM emergency_minute WHERE time = $minute")" "$metric"
+  check_statd_log_clean
 }
 
 # --------------------------------------------------------------------------------------------------------------------
