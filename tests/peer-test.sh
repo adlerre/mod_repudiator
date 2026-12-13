@@ -6,7 +6,9 @@
 # is not touched. Every test stops both nodes, writes their configuration anew and starts them again. The load comes
 # from 127.x.y.z source addresses (the whole 127.0.0.0/8 network is local on Linux).
 #
-# Reputation in all tests: -1 per request, WARN (429) from 200 requests, BLOCK (403) from 300, no POW range.
+# Reputation: -1 per request (per IP, or per network/ASN in PC-9 and PC-10), WARN (429) from 200 requests, BLOCK (403)
+# from 300, no POW range. A small ASN database (written by setup) puts 127.20.0.0/16 and 127.21.0.0/16 into AS64500;
+# other addresses are not in it (network = the address, no ASN).
 #
 #   tests/peer-test.sh setup        install packages and build the module (once)
 #   tests/peer-test.sh build        build the module again
@@ -21,6 +23,7 @@ set -u
 REPO=${REPO:-/root/mod_repudiator}
 SECRET=0123456789abcdef0123456789abcdef-peer-test
 LOAD=/tmp/repudiator-peer-load.py
+ASN_DB=/etc/httpd-peer-test-asn.mmdb
 
 PASSED=0
 FAILED=0
@@ -65,8 +68,21 @@ cmd_setup() {
   dnf -y install epel-release > /dev/null
   crb enable > /dev/null 2>&1
   dnf -y install gcc httpd-devel httpd libmaxminddb-devel pcre2-devel redhat-rpm-config procps-ng jq python3 \
-    > /dev/null || die "dnf failed"
+    python3-pip > /dev/null || die "dnf failed"
+  pip3 install -q mmdb-writer netaddr 2> /dev/null || die "pip failed"
   info "packages installed"
+  python3 - "$ASN_DB" <<'EOF' || die "ASN database not written"
+import sys
+from mmdb_writer import MMDBWriter, MmdbU32
+from netaddr import IPSet
+w = MMDBWriter(ip_version=4, database_type='GeoLite2-ASN')
+for net in ('127.20.0.0/16', '127.21.0.0/16'):
+    w.insert_network(IPSet([net]), {'autonomous_system_number': MmdbU32(64500),
+                                    'autonomous_system_organization': 'peer test'})
+w.to_db_file(sys.argv[1])
+EOF
+  chmod 644 "$ASN_DB"
+  info "ASN database $ASN_DB"
   [[ -f /var/www/html/index.html ]] || echo "peer test" > /var/www/html/index.html
   cmd_build
 }
@@ -75,7 +91,8 @@ cmd_setup() {
 # Nodes
 # --------------------------------------------------------------------------------------------------------------------
 
-# write_node a|b: configuration of a node. Variables: MODE_A/MODE_B (verdict|counters), WEIGHT_B, SCAN_TIME
+# write_node a|b: configuration of a node. Variables: MODE_A/MODE_B (verdict|counters), WEIGHT_B, SCAN_TIME, PER_IP,
+# PER_NET, PER_ASN
 write_node() {
   local n=$1 dir=/etc/httpd-peer-$1 mode weight
   if [[ $n == a ]]; then mode=${MODE_A:-verdict}; weight=1.0; else mode=${MODE_B:-verdict}; weight=${WEIGHT_B:-1.0}; fi
@@ -109,9 +126,10 @@ LoadModule repudiator_module modules/mod_repudiator.so
 RepudiatorEnabled               true
 RepudiatorWarnReputation        -200
 RepudiatorBlockReputation       -300
-RepudiatorPerIPReputation       -1
-RepudiatorPerNetReputation      0
-RepudiatorPerASNReputation      0
+RepudiatorASNDatabase           $ASN_DB
+RepudiatorPerIPReputation       ${PER_IP:--1}
+RepudiatorPerNetReputation      ${PER_NET:-0}
+RepudiatorPerASNReputation      ${PER_ASN:-0}
 # No POW range
 RepudiatorPOWAboveReputation    -100000
 RepudiatorPOWBelowReputation    -100000
@@ -178,33 +196,34 @@ peers() { curl -s -H 'Accept: application/x-rep-stats' "http://127.0.0.1:${HTTP_
 write_load() {
   cat > "$LOAD" <<'EOF'
 #!/usr/bin/env python3
-# Usage: load.py port ip count. Sends count GET requests from source address ip (keep-alive), prints the status codes
-# received as JSON, in the order of the requests as well.
+# Usage: load.py port count ip... Sends count GET requests from each source address ip in turn (keep-alive), prints
+# the status codes received as JSON, and the number of the first request with each code.
 import collections, http.client, json, sys
-port, ip, n = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+port, n, ips = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
 status = collections.Counter()
 seq = []
 errors = 0
-conn = None
-for i in range(n):
-    try:
-        if conn is None:
-            conn = http.client.HTTPConnection('127.0.0.1', port, source_address=(ip, 0), timeout=10)
-        conn.request('GET', '/', headers={'User-Agent': 'repudiator-peer-test'})
-        r = conn.getresponse()
-        r.read()
-        status[str(r.status)] += 1
-        seq.append(r.status)
-        if r.will_close:
-            conn.close()
+for ip in ips:
+    conn = None
+    for i in range(n):
+        try:
+            if conn is None:
+                conn = http.client.HTTPConnection('127.0.0.1', port, source_address=(ip, 0), timeout=10)
+            conn.request('GET', '/', headers={'User-Agent': 'repudiator-peer-test'})
+            r = conn.getresponse()
+            r.read()
+            status[str(r.status)] += 1
+            seq.append(r.status)
+            if r.will_close:
+                conn.close()
+                conn = None
+        except Exception:
+            errors += 1
+            if conn is not None:
+                conn.close()
             conn = None
-    except Exception:
-        errors += 1
-        if conn is not None:
-            conn.close()
-        conn = None
-if conn is not None:
-    conn.close()
+    if conn is not None:
+        conn.close()
 first = {}
 for i, s in enumerate(seq):
     first.setdefault(str(s), i + 1)
@@ -215,8 +234,17 @@ EOF
 # load a|b ip count: sets RESULT (JSON)
 load() {
   write_load
-  RESULT=$(python3 "$LOAD" "${HTTP_PORT[$1]}" "$2" "$3")
+  RESULT=$(python3 "$LOAD" "${HTTP_PORT[$1]}" "$3" "$2")
   info "node ${1^^}, $2 x $3: $(jq -c '.status' <<< "$RESULT"), first: $(jq -c '.first' <<< "$RESULT")"
+}
+
+# load_net a|b prefix n count: count requests from each of the addresses prefix.1 to prefix.n in turn
+load_net() {
+  write_load
+  local ips=()
+  for ((k = 1; k <= $3; ++k)); do ips+=("$2.$k"); done
+  RESULT=$(python3 "$LOAD" "${HTTP_PORT[$1]}" "$4" "${ips[@]}")
+  info "node ${1^^}, $3 addresses $2.x x $4: $(jq -c '.status' <<< "$RESULT"), first: $(jq -c '.first' <<< "$RESULT")"
 }
 
 # status code count of the last load
@@ -239,6 +267,10 @@ declare -A TESTS=(
   [PC-5]="different modes: packets ignored, counted and logged once"
   [PC-6]="counters mode with RepudiatorPeerWeight 0.5 on B"
   [PC-7]="counters mode: fewer requests than RepudiatorPeerMinCount are not sent"
+  [PC-9]="counters mode: requests of a network add up over the nodes (clients below MinCount each)"
+  [PC-10]="counters mode: requests of an ASN add up over the nodes (different networks)"
+  [PC-11]="verdict mode: networks are not shared"
+  [PC-12]="counters mode: network of an address not in the database (the address itself)"
 )
 
 test_PC-1() {
@@ -320,6 +352,47 @@ test_PC-7() {
   load a 127.10.7.1 1
   settle
   check_true "sent with the 5th request" test "$(peers a | jq '.entriesSent')" -gt "$before"
+}
+
+test_PC-9() {
+  MODE_A=counters MODE_B=counters PER_IP=0 PER_NET=-1 reset_nodes
+  # 40 clients with 3 requests each: no client reaches MinCount 5, the network 127.20.0.0/16 does
+  load_net a 127.20.0 40 3
+  check_true "A answers all 120 with 200" test "$(got 200)" = 120
+  settle
+  load_net b 127.20.1 40 3
+  # 120 of the network on A + 80 on B = 200
+  check_range "first 429 on B at request" "$(first 429)" 79 82
+}
+
+test_PC-10() {
+  MODE_A=counters MODE_B=counters PER_IP=0 PER_ASN=-1 reset_nodes
+  load_net a 127.20.0 40 3
+  settle
+  # Another network of the same ASN
+  load_net b 127.21.0 40 3
+  check_range "first 429 on B at request" "$(first 429)" 79 82
+}
+
+test_PC-11() {
+  MODE_A=verdict MODE_B=verdict PER_IP=0 PER_NET=-1 reset_nodes
+  load_net a 127.20.0 40 3
+  settle
+  load_net b 127.20.1 40 3
+  check_true "B answers all 120 with 200 (own network count 120)" test "$(got 200)" = 120
+}
+
+test_PC-12() {
+  MODE_A=counters MODE_B=counters PER_IP=0 PER_NET=-1 reset_nodes
+  # Not in the database: the network is the address; it is not sent as a network, B takes the client's count
+  load a 127.10.12.1 120
+  settle
+  load b 127.10.12.1 120
+  check_range "first 429 on B at request" "$(first 429)" 79 82
+  local pa
+  pa=$(peers a)
+  check_true "one entry per packet, no extra network entry ($(jq -c '{packetsSent, entriesSent}' <<< "$pa"))" \
+    test "$(jq '.entriesSent' <<< "$pa")" = "$(jq '.packetsSent' <<< "$pa")"
 }
 
 # --------------------------------------------------------------------------------------------------------------------
