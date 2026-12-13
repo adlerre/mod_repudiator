@@ -48,6 +48,8 @@ Runtime (APR), libmaxminddb and, optionally, PCRE2.
   connection limit per IP, penalties for slow requests (Slowloris, slow POST)
 - optional reputation exchange between several proxy servers (peers) over
   signed UDP packets
+- optional emergency mode under volumetric attacks: a stricter POW range and
+  early reject from the WARN state while the request rate of all nodes is high
 - optional signed tokens for external services (partners) that dampen their
   reputation
 - optional export of request and connection events to a statistics server
@@ -1170,6 +1172,72 @@ shared. Default: `5`.
 Maximum packets per send and peer (`1` to `1024`, 28 clients per packet). If
 more clients are queued, the worst are sent. Default: `64`.
 
+## Emergency mode
+
+Under a volumetric attack (many clients, each with few requests) the request
+rate of the whole site rises before single clients reach the BLOCK state. The
+emergency mode reacts to the total rate: while it is active,
+
+- `RepudiatorEmergencyPOWAbove` replaces `RepudiatorPOWAboveReputation`, so
+  clients have to solve the POW challenge at a better reputation than usual;
+- with `RepudiatorEarlyReject true`, connections of clients in the WARN state
+  are rejected early as well, not only those in the BLOCK state. As always,
+  clients in the POW range are not rejected early: they can still pass by
+  solving the challenge.
+
+Nothing else changes: the reputation rules, the thresholds and the token
+limits stay the same. The mode is **disabled by default**. It is enabled by
+`RepudiatorEmergencyRate`.
+
+### How it works
+
+- The rate counts the requests the module checks (including the POW challenge
+  and rejected requests) and the connections rejected early. Counting the
+  rejected connections keeps the rate high while the attack lasts, even though
+  the early reject takes load off the node.
+- A daemon process (the one of the [peer exchange](#peer-exchange), started for
+  the emergency mode alone if needed) measures the rate of its node once per
+  second. With peers configured, it sends the rate to them in a signed status
+  packet, whatever `RepudiatorPeerMode` is set to, and adds the rates of the
+  peers to its own. A peer whose status packet is older than 3 seconds no
+  longer counts.
+- The mode starts when the average total rate of the last 5 seconds reaches
+  `RepudiatorEmergencyRate`, and ends when the total rate stayed below 80 % of
+  it for 60 seconds.
+- Each node decides itself. With the same `RepudiatorEmergencyRate` on all
+  nodes they see the same total rate and switch at about the same time. Set it
+  on all nodes: a node without it sends no rate to the others.
+- If the daemon is not running, the emergency mode is not active.
+
+Choose the threshold from the normal peak rate of all nodes together, for
+example two to three times the highest rate of a busy day. The `emergency`
+object of the [statistics handler](#statistics-handler) shows the current rate.
+
+#### `RepudiatorEmergencyRate`
+
+Requests per second of all nodes together from which on the emergency mode
+starts. `0` disables it. Global only.
+
+Default:
+
+```apache
+RepudiatorEmergencyRate 0
+```
+
+#### `RepudiatorEmergencyPOWAbove`
+
+Replaces `RepudiatorPOWAboveReputation` while the emergency mode is active (see
+[POW configuration](#repudiatorpowbelowreputation)). If it is not set, the POW
+range stays the same. Inherited by virtual hosts unless set there.
+
+Example:
+
+```apache
+RepudiatorEmergencyRate 5000
+RepudiatorEmergencyPOWAbove -50
+RepudiatorEarlyReject true
+```
+
 ## Tokens for external services
 
 External services (partners) that send many requests, e.g. to a tile or an API
@@ -1346,11 +1414,11 @@ override it. The effective configuration of a virtual host is built as follows:
 | `RepudiatorASNReputation`, `RepudiatorCountryReputation`, `RepudiatorStatusReputation` | Virtual-host rules take precedence. A global rule with the same key (ASN, country code, status code) is replaced; all other global rules remain in effect. |
 | `RepudiatorWarnReputation`, `RepudiatorBlockReputation`, `RepudiatorPerIPReputation`, `RepudiatorPerNetReputation`, `RepudiatorPerASNReputation`, `RepudiatorScanTime` | Inherited unless set in the virtual host. |
 | `RepudiatorWarnHttpReply`, `RepudiatorBlockHttpReply` | Inherited unless set in the virtual host. |
-| `RepudiatorPOWUri`, `RepudiatorPOWDifficulty`, `RepudiatorPOWCookieMaxAge`, `RepudiatorPOWAboveReputation`, `RepudiatorPOWBelowReputation` | Inherited unless set in the virtual host. |
+| `RepudiatorPOWUri`, `RepudiatorPOWDifficulty`, `RepudiatorPOWCookieMaxAge`, `RepudiatorPOWAboveReputation`, `RepudiatorPOWBelowReputation`, `RepudiatorEmergencyPOWAbove` | Inherited unless set in the virtual host. |
 | `RepudiatorStateTemplateFile`, `RepudiatorPOWTemplateFile` | Inherited unless a template was loaded successfully in the virtual host. |
 | `RepudiatorPOWCookiePassphrase` | The virtual-host value if set, otherwise the global value. |
 | `RepudiatorASNDatabase`, `RepudiatorCountryDatabase` | Global only. Always taken from the global configuration; settings in a virtual host are ignored. |
-| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio`, `RepudiatorPeer*`, `RepudiatorTokenSecret`, `RepudiatorTokenHeader`, `RepudiatorTokenRevokeFile`, `RepudiatorTokenSuspend`, `RepudiatorTokenSuspendStatus` | Global only. Rejected inside a virtual host (configuration error). |
+| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio`, `RepudiatorPeer*`, `RepudiatorEmergencyRate`, `RepudiatorTokenSecret`, `RepudiatorTokenHeader`, `RepudiatorTokenRevokeFile`, `RepudiatorTokenSuspend`, `RepudiatorTokenSuspendStatus` | Global only. Rejected inside a virtual host (configuration error). |
 | `RepudiatorEarlyReject`, `RepudiatorMaxConnsPerIP`, `RepudiatorConnLimitReputation`, `RepudiatorSlowReputation` | Inherited unless set in the virtual host. Only effective in the server that accepts the connection (global or first virtual host of an address), see [Connection level protection](#connection-level-protection). |
 | `RepudiatorConnExempt` | Additive: global and virtual-host entries all apply. |
 | `RepudiatorErrorRatio`, `RepudiatorErrorReputation`, `RepudiatorPerBackendSecondReputation` | Inherited unless set in the virtual host. The counters are kept per IP across all virtual hosts. |
@@ -1573,6 +1641,24 @@ With the peer exchange enabled, the response contains a `peers` object as well:
 }
 ```
 
+With the emergency mode enabled, it contains an `emergency` object:
+
+```json
+"emergency": {
+  "active": false,
+  "threshold": 5000,
+  "localRate": 412,
+  "totalRate": 1650,
+  "since": 1726500000,
+  "activations": 1
+}
+```
+
+`localRate` is the request rate of this node, `totalRate` that of this node and
+its peers (requests per second, measured once per second). `since` is the start
+of the current or last emergency mode (Unix time, `0` if there was none),
+`activations` counts how often it started since httpd was started.
+
 With the statistics export enabled, it contains an `export` object:
 
 ```json
@@ -1732,7 +1818,7 @@ One JSON object per line:
 | `requestLength` | `Content-Length` of the request                                                                          |
 | `reputation`    | Reputation used for the decision, `null` for requests of the POW challenge and token limits              |
 | `abuse`         | Abuse reputation of the client; connections: the penalty of the event                                    |
-| `flags`         | Only if set: `token`, `powPassed` (passed the challenge), `powSolved`, `powFailed` (client check failed)  |
+| `flags`         | Only if set: `token`, `powPassed` (passed the challenge), `powSolved`, `powFailed` (client check failed), `emergency` (emergency mode active) |
 | `sample`        | Only for sampled requests: the share that is exported (`RepudiatorStatsSample`, `RepudiatorStatsSamplePOW`) |
 
 Strings are truncated without cutting a UTF-8 sequence; invalid UTF-8 is
@@ -2111,7 +2197,8 @@ A normal log entry contains information such as:
 A build with `REP_DEBUG` additionally logs the individual reputation
 components and request counters.
 
-The connection level checks log `connection rejected (BLOCK)` and
+The connection level checks log `connection rejected (BLOCK)` (in the
+emergency mode `connection rejected (emergency mode)`) and
 `too many connections` at level `info`, and `slow request header` or
 `slow request body` at level `notice`.
 
@@ -2123,6 +2210,10 @@ a backend outage are logged at level `notice` as `backend outage detected` and
 The peer exchange logs `repudiatord started` at level `notice`, `repudiatord
 (pid ...) exited, restarting it` and `repudiatord not running, reputation is not
 shared with the peers` at level `warning`.
+
+The emergency mode logs `repudiatord: emergency mode started` with the average
+rate and `repudiatord: emergency mode ended` with its duration at level
+`warning`.
 
 Tokens: `invalid token (<reason>)` is logged at level `notice`; an expired or
 revoked token (`token <id> expired, ignored`), a valid token in the POW range

@@ -83,6 +83,7 @@ static const char *const stats_state_names[] = {"OK", "WARN", "BLOCK", "POW", "4
 #define STATS_FLAG_POW_PASSED       0x02 // reputation in the POW range, but the client passed the challenge
 #define STATS_FLAG_POW_SOLVED       0x04 // the challenge was solved with this request
 #define STATS_FLAG_POW_FAILED       0x08 // a solution was sent, but the client information was rejected
+#define STATS_FLAG_EMERGENCY        0x10 // the emergency mode was active
 
 // How the client IP is exported
 enum {
@@ -240,7 +241,7 @@ static void statsDecide(request_rec *r, const int state, const unsigned int flag
 
     stats_decision_t *d = apr_pcalloc(r->pool, sizeof(*d));
     d->state = state;
-    d->flags = flags;
+    d->flags = flags | (emergencyActive() ? STATS_FLAG_EMERGENCY : 0);
     if (req != NULL) {
         d->hasReputation = 1;
         d->reputation = req->reputation;
@@ -404,6 +405,7 @@ static void statsConnectionEvent(const conn_rec *c, const int state, const doubl
     memset(&ev, 0, sizeof(ev));
     ev.kind = STATS_KIND_CONNECTION;
     ev.state = (uint8_t) state;
+    ev.flags = emergencyActive() ? STATS_FLAG_EMERGENCY : 0;
     ev.time = apr_time_now();
     ev.abuse = abuse;
 
@@ -622,7 +624,7 @@ static size_t statsFormat(const stats_event_t *ev, const char *node, char *buf, 
             const char *name;
         } names[] = {
             {STATS_FLAG_TOKEN, "token"}, {STATS_FLAG_POW_PASSED, "powPassed"}, {STATS_FLAG_POW_SOLVED, "powSolved"},
-            {STATS_FLAG_POW_FAILED, "powFailed"},
+            {STATS_FLAG_POW_FAILED, "powFailed"}, {STATS_FLAG_EMERGENCY, "emergency"},
         };
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
             if (ev->flags & names[i].flag) {
