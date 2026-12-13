@@ -1,3 +1,14 @@
+# [1.29.0](https://github.com/adlerre/mod_repudiator/compare/v1.28.1...v1.29.0) (2026-12-13)
+
+
+### Features
+
+* cluster-wide token limits in counters mode ([c6a4cf1](https://github.com/adlerre/mod_repudiator/commit/c6a4cf147040fd7d703693c54c9860b31e4f3a32))
+* counters mode for the peer exchange ([2b36315](https://github.com/adlerre/mod_repudiator/commit/2b36315078e0c9f2fe6398c85bc8dd1e82c0b372))
+* emergency mode under volumetric attacks ([70887fd](https://github.com/adlerre/mod_repudiator/commit/70887fda98d479dcf4b9285b8f1e856691673689))
+* share network and ASN counts in counters mode ([61ab38d](https://github.com/adlerre/mod_repudiator/commit/61ab38d2bea283f036a9b60b92b8e8249f9c16b1))
+* show the emergency mode in repudiator-statd and the dashboard ([b0606c1](https://github.com/adlerre/mod_repudiator/commit/b0606c1674b7020bdec9a6299702de1b2fb53dd9))
+
 ## [1.28.1](https://github.com/adlerre/mod_repudiator/compare/v1.28.0...v1.28.1) (2026-12-13)
 
 
