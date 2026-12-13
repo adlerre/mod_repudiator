@@ -30,6 +30,9 @@
 // counts of the networks and ASNs of its clients that reach RepudiatorPeerMinCount. The receiving node adds the
 // weighted counters of the peers to its own, as if it had seen their requests itself; so a client (or a network or ASN)
 // spreading its requests over the nodes is judged by all of them. Again only own values are sent, never received ones.
+// With tokens, each node also sends the requests it admitted per token since its last send and its requests in
+// progress; the receiving nodes take them from their bucket and add them to the concurrency, so the limits of a token
+// apply to the cluster (roughly: lost packets let more requests through, never fewer).
 //
 // Included by mod_repudiator.c after the state store; uses its types and functions.
 
@@ -54,6 +57,7 @@
 #define PEER_KIND_IP                1
 #define PEER_KIND_NET               2
 #define PEER_KIND_ASN               3
+#define PEER_KIND_TOKEN             4
 #define PEER_FLAG_POW_PASSED        0x04   // bits 0-1: verdict (REP_OK, REP_WARN, REP_BLOCK)
 #define PEER_MAX_CLOCK_SKEW         30     // seconds a packet may be older or newer than the local clock
 #define PEER_SCALE                  1000.0 // reputation values are sent as integers of a thousandth
@@ -620,6 +624,19 @@ static void writeCountEntry(unsigned char *p, const ip_node_t *addr, const uint3
     putU16(p + 36, ttl);
 }
 
+// Writes the requests a token was admitted for since the last send, its requests in progress and its rate limit
+// (counters mode): rate and burst in thousandths, so a node that has not seen the token yet can set up its bucket
+static void writeTokenEntry(unsigned char *p, const token_node_t *node, const uint32_t requests, const uint16_t ttl) {
+    memset(p, 0, PEER_ENTRY_SIZE);
+    p[0] = PEER_KIND_TOKEN;
+    memcpy(p + 4, node->idHash, TOKEN_HASH_SIZE);
+    putU32(p + 20, requests);
+    putU32(p + 24, node->active);
+    putU32(p + 28, node->limited && node->rate > 0.0 ? (uint32_t) (node->rate * PEER_SCALE + 0.5) : 0);
+    putU32(p + 32, node->limited && node->rate > 0.0 ? (uint32_t) (node->burst * PEER_SCALE + 0.5) : 0);
+    putU16(p + 36, ttl);
+}
+
 // Parses the key of an entry into *ip (client, or network address and mask) and *asn. Returns the kind, or -1 if the
 // entry is invalid.
 static int readEntry(const unsigned char *p, ip_node_t *ip, uint32_t *asn) {
@@ -953,6 +970,95 @@ static int peerIndex(const apr_sockaddr_t *from) {
     return -1;
 }
 
+// Takes over what peer reported about a token: its admitted requests are taken from the bucket (set up with the
+// peer's rate and burst if the token has not been used here yet), its requests in progress count for the concurrency
+// until ttl
+static void storePeerToken(const int peer, const unsigned char *idHash, const uint32_t requests, const uint32_t active,
+                           const double rate, const double burst, const time_t now, const time_t ttl) {
+    const shm_table_t *t = &repudiator_state.tokens;
+    if (!tokensEnabled() || t->hdr == NULL || shmTableLock(t) != APR_SUCCESS) {
+        return;
+    }
+
+    int created;
+    token_node_t *node = shmTableUpsert(t, hashTokenKey(idHash), idHash, matchToken, now, &created);
+    if (created) {
+        memcpy(node->idHash, idHash, TOKEN_HASH_SIZE);
+        node->e.lastSeen = now;
+        node->e.expires = now + TOKEN_TABLE_TTL;
+    }
+
+    const apr_time_t nowUsec = apr_time_now();
+    if (!node->limited && rate > 0.0) {
+        node->limited = 1;
+        node->rate = rate;
+        node->burst = burst;
+        node->tokens = burst;
+        node->refilled = nowUsec;
+    }
+    node->peerDebt += (double) requests;
+    if (node->limited) {
+        if (node->rate > 0.0) {
+            refillToken(node, nowUsec);
+        } else {
+            node->peerDebt = 0.0; // no rate limit
+        }
+    }
+    node->peerActive[peer] = active;
+    node->peerActiveExpires[peer] = now + ttl;
+
+    shmTableUnlock(t);
+}
+
+// Sends the requests admitted per token since the last send and the requests in progress (counters mode). Tokens with
+// requests in progress are sent on each flush, so the peers keep counting them; once more when they reached 0.
+static void sendTokenCounts(daemon_ctx_t *ctx, const time_t now) {
+    const shm_table_t *t = &repudiator_state.tokens;
+    if (!tokensEnabled() || t->hdr == NULL) {
+        return;
+    }
+
+    // Requests in progress stay valid at the peers for a few sends
+    const long ttlMs = repudiator_peer.interval * 3;
+    const uint16_t ttl = ttlMs < 2000 ? 2 : ttlMs / 1000 > UINT16_MAX ? UINT16_MAX : (uint16_t) ((ttlMs + 999) / 1000);
+
+    unsigned char buf[PEER_PACKET_MAX];
+    int inPacket = 0;
+    long packets = 0;
+
+    if (shmTableLock(t) != APR_SUCCESS) {
+        return;
+    }
+    for (size_t i = 0; i < t->hdr->capacity && packets < repudiator_peer.maxPackets; ++i) {
+        token_node_t *node = (token_node_t *) shmTableSlot(t, i);
+        if (node->e.expires == 0 || node->e.expires < now || node->id[0] == '\0') {
+            continue;
+        }
+        const uint32_t requests = node->requests - node->sentRequests;
+        if (requests == 0 && node->active == 0 && node->sentActive == 0) {
+            continue;
+        }
+        writeTokenEntry(buf + PEER_HEADER_SIZE + inPacket * PEER_ENTRY_SIZE, node, requests, ttl);
+        node->sentRequests = node->requests;
+        node->sentActive = node->active;
+        if (++inPacket == PEER_ENTRIES_PER_PACKET) {
+            // Not under the lock of the table
+            shmTableUnlock(t);
+            sendPacket(ctx, buf, inPacket);
+            packets++;
+            inPacket = 0;
+            if (shmTableLock(t) != APR_SUCCESS) {
+                return;
+            }
+        }
+    }
+    shmTableUnlock(t);
+
+    if (inPacket > 0) {
+        sendPacket(ctx, buf, inPacket);
+    }
+}
+
 // Validates a packet and stores its entries in the peer table. Returns 0 if it was accepted, -2 if it is a valid packet
 // of the other mode, otherwise -1.
 static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const unsigned char *buf, const size_t len,
@@ -1018,6 +1124,14 @@ static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const un
     daemon_hdr_t *d = repudiator_state.daemon;
     for (uint16_t i = 0; i < count; ++i) {
         const unsigned char *e = buf + PEER_HEADER_SIZE + (size_t) i * PEER_ENTRY_SIZE;
+        if (e[0] == PEER_KIND_TOKEN) {
+            if (counters) {
+                storePeerToken(peer, e + 4, getU32(e + 20), getU32(e + 24), (double) getU32(e + 28) / PEER_SCALE,
+                               (double) getU32(e + 32) / PEER_SCALE, now, getU16(e + 36));
+                d->entriesReceived++;
+            }
+            continue;
+        }
         ip_node_t ip;
         uint32_t asn;
         const int kind = readEntry(e, &ip, &asn);
@@ -1141,6 +1255,9 @@ static void daemonLoop(daemon_ctx_t *ctx) {
 
         if (peersEnabled() && apr_time_now() >= nextFlush) {
             flushOutbox(ctx, stateNow());
+            if (repudiator_peer.counters) {
+                sendTokenCounts(ctx, stateNow());
+            }
             nextFlush = apr_time_now() + interval;
         }
     }

@@ -552,15 +552,30 @@ static void stripToken(request_rec *r) {
 }
 
 // --------------------------------------------------------------------------------------------------------------------
-// Limits per token (shared by the processes of this node)
+// Limits per token (shared by the processes of this node; in RepudiatorPeerMode counters with the peers as well)
 // --------------------------------------------------------------------------------------------------------------------
+
+#define TOKEN_HASH_SIZE             16
 
 typedef struct {
     shm_entry_t e;
-    char id[TOKEN_MAX_ID + 1];
+    // Key: the first bytes of SHA-256 of the id, the same on all nodes (the peers send it instead of the id)
+    unsigned char idHash[TOKEN_HASH_SIZE];
+    char id[TOKEN_MAX_ID + 1]; // empty while only the peers reported the token
+    int limited;         // a request with limits was seen here: the bucket is set up, rate and burst are known
+    double rate;         // limits of the last request
+    double burst;
     double tokens;       // fill level of the bucket
     apr_time_t refilled; // last refill of the bucket
     uint32_t active;     // requests in progress
+    // Peer exchange (counters mode): requests admitted here (sent to the peers as the difference to sentRequests),
+    // requests of the peers not yet taken from the bucket, and the requests in progress on each peer
+    uint32_t requests;
+    uint32_t sentRequests;
+    uint32_t sentActive;
+    double peerDebt;
+    uint32_t peerActive[PEER_MAX];
+    time_t peerActiveExpires[PEER_MAX];
     // Responses within the current window and those with a status of RepudiatorTokenSuspendStatus
     time_t windowStart;
     uint32_t responses;
@@ -581,12 +596,66 @@ static void tokenStateInit(char *base) {
     shmTableInit(&repudiator_state.tokens, base, tokenTableCapacity(), sizeof(token_node_t));
 }
 
-static uint64_t hashTokenKey(const char *id) {
-    return hashKey(id, strlen(id));
+// The key of the token id: the first TOKEN_HASH_SIZE bytes of its SHA-256
+static void tokenIdHash(const char *id, unsigned char out[TOKEN_HASH_SIZE]) {
+    sha256 sha;
+    sha256_init(&sha);
+    sha256_append(&sha, id, strlen(id));
+    sha256_finalize(&sha);
+    for (int i = 0; i < TOKEN_HASH_SIZE; ++i) {
+        out[i] = (unsigned char) (sha.state[i / 4] >> (24 - 8 * (i % 4)));
+    }
+}
+
+static uint64_t hashTokenKey(const unsigned char *idHash) {
+    return hashKey(idHash, TOKEN_HASH_SIZE);
 }
 
 static int matchToken(const void *elem, const void *key) {
-    return strcmp(((const token_node_t *) elem)->id, key) == 0;
+    return memcmp(((const token_node_t *) elem)->idHash, key, TOKEN_HASH_SIZE) == 0;
+}
+
+// Finds or creates the entry of the token id; t must be locked
+static token_node_t *upsertToken(const shm_table_t *t, const char *id, const time_t now) {
+    unsigned char h[TOKEN_HASH_SIZE];
+    tokenIdHash(id, h);
+    int created;
+    token_node_t *node = shmTableUpsert(t, hashTokenKey(h), h, matchToken, now, &created);
+    if (created) {
+        memcpy(node->idHash, h, TOKEN_HASH_SIZE);
+    }
+    if (node->id[0] == '\0') {
+        apr_cpystrn(node->id, id, sizeof(node->id));
+    }
+    return node;
+}
+
+// Refills the bucket with rate per second up to burst, then takes the requests the peers reported since; never below
+// -burst, so a burst of the peers doesn't lock the token out for long
+static void refillToken(token_node_t *node, const apr_time_t nowUsec) {
+    const double elapsed = (double) (nowUsec - node->refilled) / (double) APR_USEC_PER_SEC;
+    node->tokens += elapsed > 0.0 ? elapsed * node->rate : 0.0;
+    if (node->tokens > node->burst) {
+        node->tokens = node->burst;
+    }
+    node->refilled = nowUsec;
+
+    node->tokens -= node->peerDebt;
+    node->peerDebt = 0.0;
+    if (node->tokens < -node->burst) {
+        node->tokens = -node->burst;
+    }
+}
+
+// Requests in progress on the peers (counters mode)
+static uint32_t peerActiveRequests(const token_node_t *node, const time_t now) {
+    uint32_t active = 0;
+    for (int i = 0; i < PEER_MAX; ++i) {
+        if (node->peerActiveExpires[i] >= now) {
+            active += node->peerActive[i];
+        }
+    }
+    return active;
 }
 
 typedef struct {
@@ -601,7 +670,9 @@ static apr_status_t releaseToken(void *data) {
         return APR_SUCCESS;
     }
 
-    token_node_t *node = shmTableFind(t, hashTokenKey(rel->id), rel->id, matchToken, stateNow());
+    unsigned char h[TOKEN_HASH_SIZE];
+    tokenIdHash(rel->id, h);
+    token_node_t *node = shmTableFind(t, hashTokenKey(h), h, matchToken, stateNow());
     if (node != NULL && node->active > 0) {
         node->active--;
     }
@@ -626,24 +697,23 @@ static long checkTokenLimits(request_rec *r, const token_t *tok, const char **wh
     const time_t now = (time_t) apr_time_sec(nowUsec);
     long retryAfter = 0;
 
-    int created;
-    token_node_t *node = shmTableUpsert(t, hashTokenKey(tok->id), tok->id, matchToken, now, &created);
-    if (created) {
-        apr_cpystrn(node->id, tok->id, sizeof(node->id));
+    token_node_t *node = upsertToken(t, tok->id, now);
+    if (!node->limited) {
+        // First request with limits here (the entry may exist already: suspension; a token the peers reported with
+        // a rate limit has its bucket already)
+        node->limited = 1;
         node->tokens = tok->burst;
         node->refilled = nowUsec;
     }
+    node->rate = tok->rate;
+    node->burst = tok->burst;
     node->e.lastSeen = now;
-    node->e.expires = now + TOKEN_TABLE_TTL;
+    node->e.expires = now + TOKEN_TABLE_TTL > node->e.expires ? now + TOKEN_TABLE_TTL : node->e.expires;
 
     if (tok->rate > 0.0) {
-        // Token bucket: refills with rate per second up to burst; each request takes one
-        const double elapsed = (double) (nowUsec - node->refilled) / (double) APR_USEC_PER_SEC;
-        node->tokens += elapsed > 0.0 ? elapsed * tok->rate : 0.0;
-        if (node->tokens > tok->burst) {
-            node->tokens = tok->burst;
-        }
-        node->refilled = nowUsec;
+        // Token bucket: refills with rate per second up to burst; each request takes one, the requests the peers
+        // reported as well
+        refillToken(node, nowUsec);
 
         if (node->tokens < 1.0) {
             const double wait = (1.0 - node->tokens) / tok->rate;
@@ -652,7 +722,7 @@ static long checkTokenLimits(request_rec *r, const token_t *tok, const char **wh
         }
     }
 
-    if (retryAfter == 0 && tok->conc > 0 && node->active >= (uint32_t) tok->conc) {
+    if (retryAfter == 0 && tok->conc > 0 && node->active + peerActiveRequests(node, now) >= (uint32_t) tok->conc) {
         retryAfter = 1;
         *which = "concurrency";
     }
@@ -664,6 +734,7 @@ static long checkTokenLimits(request_rec *r, const token_t *tok, const char **wh
         if (tok->conc > 0) {
             node->active++;
         }
+        node->requests++;
     }
 
     shmTableUnlock(t);
@@ -702,7 +773,9 @@ static int tokenSuspended(const char *id) {
     }
 
     const time_t now = stateNow();
-    const token_node_t *node = shmTableFind(t, hashTokenKey(id), id, matchToken, now);
+    unsigned char h[TOKEN_HASH_SIZE];
+    tokenIdHash(id, h);
+    const token_node_t *node = shmTableFind(t, hashTokenKey(h), h, matchToken, now);
     const int suspended = node != NULL && node->suspendedUntil > now;
 
     shmTableUnlock(t);
@@ -725,13 +798,7 @@ static void recordTokenResponse(const request_rec *r, const char *id, const int 
     }
 
     const time_t now = stateNow();
-    int created;
-    token_node_t *node = shmTableUpsert(t, hashTokenKey(id), id, matchToken, now, &created);
-    if (created) {
-        apr_cpystrn(node->id, id, sizeof(node->id));
-        node->refilled = apr_time_now();
-        node->tokens = 1e9; // a full bucket: capped to the burst of the token by the next request
-    }
+    token_node_t *node = upsertToken(t, id, now);
 
     if (now - node->windowStart >= scanTime) {
         node->windowStart = now;
