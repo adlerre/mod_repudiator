@@ -1,0 +1,9 @@
+Subject: Token {{id}} revoked: quota exceeded
+
+The token {{id}} exceeded its quota and has been revoked:
+
+  Holder:        {{name}} <{{email}}>
+  Organization:  {{organization}}
+  Requests:      {{used}} (quota {{quota}} per {{period}}, UTC)
+
+The holder was notified. Admin view: {{link}}

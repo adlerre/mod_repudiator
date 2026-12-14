@@ -186,6 +186,169 @@ static JsonValue *requestBody(api_req_t *req) {
 }
 
 // POST /api/request
+// Tells AdminMail about a request that waits for a decision (renews: id of the token it renews, or NULL)
+static void requestNotifyAdmin(apr_pool_t *p, const sqlite3_int64 id, const char *name, const char *email,
+                               const char *org, const char *purpose, const char *nets, const char *rate,
+                               const char *renews) {
+    if (tokend_cfg.adminMail == NULL) {
+        return;
+    }
+    const char *const vars[] = {"id", apr_ltoa(p, (long) id), "name", name, "email", email, "organization", org,
+                                "purpose", purpose, "nets", nets, "rate", rate, "renews", renews != NULL ? renews : "-",
+                                "link", apr_pstrcat(p, tokend_cfg.publicUrl, "admin/", NULL), NULL};
+    mailSend(p, tokend_cfg.adminMail, "admin", "pending", vars);
+}
+
+// The token a renewal link (code of the reminder mail) belongs to: its row id, token id, email and language of the
+// request. Returns 0, or -1 if the link is invalid, expired or used.
+typedef struct {
+    sqlite3_int64 token;
+    sqlite3_int64 request;
+    const char *tokenId;
+    const char *payload;
+    apr_int64_t exp;
+    const char *name;
+    const char *email;
+    const char *organization;
+    const char *purpose;
+    const char *lang;
+    double rate; // -1: none
+} request_renewal_t;
+
+static int requestRenewal(api_req_t *req, const char *code, request_renewal_t *out) {
+    if (code == NULL || strlen(code) != 43) {
+        return -1;
+    }
+    sqlite3_stmt *s = storePrepare(
+        "SELECT t.id, t.request, t.token_id, t.payload, t.exp, r.name, r.email, r.organization, r.purpose, r.lang,"
+        " r.rate FROM tokens t JOIN requests r ON r.id = t.request"
+        " WHERE t.renew_hash = ? AND t.renew_expires > ? AND t.status <> 'revoked'");
+    if (s == NULL) {
+        return -1;
+    }
+    sqlite3_bind_text(s, 1, tokenHash(req->pool, code), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(s, 2, req->now);
+    int rc = -1;
+    if (sqlite3_step(s) == SQLITE_ROW) {
+        out->token = sqlite3_column_int64(s, 0);
+        out->request = sqlite3_column_int64(s, 1);
+        out->tokenId = apr_pstrdup(req->pool, (const char *) sqlite3_column_text(s, 2));
+        out->payload = apr_pstrdup(req->pool, (const char *) sqlite3_column_text(s, 3));
+        out->exp = sqlite3_column_int64(s, 4);
+        out->name = apr_pstrdup(req->pool, (const char *) sqlite3_column_text(s, 5));
+        out->email = apr_pstrdup(req->pool, (const char *) sqlite3_column_text(s, 6));
+        out->organization = apr_pstrdup(req->pool, (const char *) sqlite3_column_text(s, 7));
+        out->purpose = apr_pstrdup(req->pool, (const char *) sqlite3_column_text(s, 8));
+        out->lang = apr_pstrdup(req->pool, (const char *) sqlite3_column_text(s, 9));
+        out->rate = sqlite3_column_type(s, 10) == SQLITE_NULL ? -1.0 : sqlite3_column_double(s, 10);
+        rc = 0;
+    }
+    sqlite3_finalize(s);
+    return rc;
+}
+
+// POST /api/renewal {"code"}: the values of the token for the prefilled renewal form
+static int apiRenewal(api_req_t *req, api_buf_t *b) {
+    JsonValue *obj = requestBody(req);
+    if (obj == NULL) {
+        return strcmp(req->method, MHD_HTTP_METHOD_POST) != 0 ? MHD_HTTP_METHOD_NOT_ALLOWED : MHD_HTTP_BAD_REQUEST;
+    }
+    const char *code = requestField(req->pool, obj, "code");
+    freeJsonValue(obj);
+    request_renewal_t r;
+    if (requestRenewal(req, code, &r) != 0) {
+        req->error = "invalid or expired link";
+        return MHD_HTTP_NOT_FOUND;
+    }
+    bufStr(b, "{\"tokenId\": ");
+    bufJsonString(b, r.tokenId);
+    bufPrintf(b, ", \"exp\": %" APR_INT64_T_FMT ", \"name\": ", r.exp);
+    bufJsonString(b, r.name);
+    bufStr(b, ", \"email\": ");
+    bufJsonString(b, r.email);
+    bufStr(b, ", \"organization\": ");
+    bufJsonString(b, r.organization);
+    bufStr(b, ", \"purpose\": ");
+    bufJsonString(b, r.purpose);
+    // The current values of the token: its networks and rate (the rate asked for if the token has none)
+    JsonValue *payload = parseJson(r.payload);
+    const JsonValue *nets = payload != NULL ? getValue(payload, "nets") : NULL;
+    const JsonValue *rate = payload != NULL ? getValue(payload, "rate") : NULL;
+    bufStr(b, ", \"nets\": [");
+    for (size_t i = 0; nets != NULL && nets->type == TYPE_ARRAY && i < nets->arrayValue.count; ++i) {
+        if (i > 0) {
+            bufStr(b, ", ");
+        }
+        bufJsonString(b, nets->arrayValue.items[i]->stringValue);
+    }
+    char num[32] = "null";
+    if (rate != NULL && rate->type == TYPE_NUMBER) {
+        snprintf(num, sizeof(num), "%.15g", rate->numberValue);
+    } else if (r.rate >= 0.0) {
+        snprintf(num, sizeof(num), "%.15g", r.rate);
+    }
+    bufPrintf(b, "], \"rate\": %s}", num);
+    if (payload != NULL) {
+        freeJsonValue(payload);
+    }
+    return MHD_HTTP_OK;
+}
+
+// A renewal request (the form opened with the link of the reminder mail): the e-mail address is known, so it needs no
+// confirmation and goes to the admin at once. The link is used up then.
+static int requestRenew(api_req_t *req, api_buf_t *b, const request_renewal_t *t, const char *name, const char *org,
+                        const char *purpose, const char *nets, const double rate, const char *lang, const char *ip) {
+    if (storeExec("BEGIN IMMEDIATE") != 0) {
+        req->error = "internal error";
+        return MHD_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    sqlite3_stmt *s = storePrepare(
+        "INSERT INTO requests (created, status, name, email, organization, purpose, nets, rate, lang, client_ip, renews)"
+        " VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    int ok = s != NULL;
+    if (ok) {
+        sqlite3_bind_int64(s, 1, req->now);
+        sqlite3_bind_text(s, 2, name, -1, SQLITE_STATIC);
+        sqlite3_bind_text(s, 3, t->email, -1, SQLITE_STATIC);
+        sqlite3_bind_text(s, 4, org, -1, SQLITE_STATIC);
+        sqlite3_bind_text(s, 5, purpose, -1, SQLITE_STATIC);
+        if (*nets != '\0') {
+            sqlite3_bind_text(s, 6, nets, -1, SQLITE_STATIC);
+        }
+        if (rate >= 0.0) {
+            sqlite3_bind_double(s, 7, rate);
+        }
+        sqlite3_bind_text(s, 8, lang, -1, SQLITE_STATIC);
+        sqlite3_bind_text(s, 9, ip, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(s, 10, t->token);
+        ok = sqlite3_step(s) == SQLITE_DONE;
+    }
+    sqlite3_finalize(s);
+    const sqlite3_int64 id = sqlite3_last_insert_rowid(store_db);
+    if (ok) {
+        char sql[96];
+        snprintf(sql, sizeof(sql), "UPDATE tokens SET renew_hash = NULL WHERE id = %lld", (long long) t->token);
+        ok = storeExec(sql) == 0;
+    }
+    if (ok) {
+        storeAudit(t->email, "renewal request", id, t->token, ip);
+    }
+    if (!ok || storeExec("COMMIT") != 0) {
+        storeExec("ROLLBACK");
+        req->error = "internal error";
+        return MHD_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    logMsg(LOG_INFO, "request %lld from %s (%s): renewal of token %s", (long long) id, t->email, ip, t->tokenId);
+    char rateText[32] = "-";
+    if (rate >= 0.0) {
+        snprintf(rateText, sizeof(rateText), "%g", rate);
+    }
+    requestNotifyAdmin(req->pool, id, name, t->email, org, purpose, *nets != '\0' ? nets : "-", rateText,
+                       t->tokenId);
+    bufStr(b, "{\"status\": \"pending\"}");
+    return MHD_HTTP_OK;
+}
+
 static int apiRequest(api_req_t *req, api_buf_t *b) {
     JsonValue *obj = requestBody(req);
     if (obj == NULL) {
@@ -198,6 +361,7 @@ static int apiRequest(api_req_t *req, api_buf_t *b) {
     const char *purpose = requestText(req, obj, "purpose", REQUEST_MAX_PURPOSE, 1);
     const char *nets = requestNets(req, obj);
     const char *lang = requestField(req->pool, obj, "lang");
+    const char *renew = requestField(req->pool, obj, "renew");
     // Optional: a number from 0 to TOKEN_MAX_LIMIT, or null; -1 if missing
     const JsonValue *rateValue = getValue(obj, "rate");
     double rate = -1.0;
@@ -210,6 +374,16 @@ static int apiRequest(api_req_t *req, api_buf_t *b) {
         }
     }
     freeJsonValue(obj);
+
+    // A renewal: the e-mail address is the one of the token (the form shows it read-only)
+    request_renewal_t renewal;
+    if (renew != NULL && *renew != '\0') {
+        if (requestRenewal(req, renew, &renewal) != 0) {
+            req->error = "invalid or expired link";
+            return MHD_HTTP_NOT_FOUND;
+        }
+        email = apr_pstrdup(req->pool, renewal.email);
+    }
 
     if (req->error == NULL && email != NULL) {
         for (char *c = email; *c != '\0'; ++c) {
@@ -231,6 +405,9 @@ static int apiRequest(api_req_t *req, api_buf_t *b) {
         logMsg(LOG_NOTICE, "request from %s (%s) dropped: honeypot field filled in", email, ip);
         bufStr(b, "{\"status\": \"sent\"}");
         return MHD_HTTP_OK;
+    }
+    if (renew != NULL && *renew != '\0') {
+        return requestRenew(req, b, &renewal, name, org, purpose, nets, rate, lang, ip);
     }
     if (requestOpenCount("email", email) >= tokend_cfg.maxOpenPerEmail
         || (*ip != '\0' && requestOpenCount("client_ip", ip) >= tokend_cfg.maxOpenPerIp)) {
@@ -336,12 +513,7 @@ static int apiConfirm(api_req_t *req, api_buf_t *b) {
     storeAudit(email, "confirm", id, 0, NULL);
     logMsg(LOG_INFO, "request %lld confirmed by %s", (long long) id, email);
 
-    if (tokend_cfg.adminMail != NULL) {
-        const char *const vars[] = {"id", apr_ltoa(req->pool, (long) id), "name", name, "email", email,
-                                    "organization", org, "purpose", purpose, "nets", nets, "rate", rate,
-                                    "link", apr_pstrcat(req->pool, tokend_cfg.publicUrl, "admin/", NULL), NULL};
-        mailSend(req->pool, tokend_cfg.adminMail, "admin", "pending", vars);
-    }
+    requestNotifyAdmin(req->pool, id, name, email, org, purpose, nets, rate, NULL);
     bufStr(b, "{\"status\": \"confirmed\"}");
     return MHD_HTTP_OK;
 }

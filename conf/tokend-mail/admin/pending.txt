@@ -8,6 +8,7 @@ A confirmed token request waits for a decision:
   Organization:  {{organization}}
   Networks:      {{nets}}
   Rate (req/s):  {{rate}}
+  Renews token:  {{renews}}
 
 Purpose:
 {{purpose}}

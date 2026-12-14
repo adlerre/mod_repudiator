@@ -177,6 +177,8 @@ static api_result_t apiHandler(__attribute__((unused)) void *cls, struct MHD_Con
         status = apiRequest(&req, &b);
     } else if (strcmp(url, "/api/confirm") == 0) {
         status = apiConfirm(&req, &b);
+    } else if (strcmp(url, "/api/renewal") == 0) {
+        status = apiRenewal(&req, &b);
     } else if (strcmp(url, "/api/retrieve") == 0) {
         status = apiRetrieve(&req, &b);
     } else if (strncmp(url, "/api/admin/", 11) == 0) {
@@ -186,7 +188,7 @@ static api_result_t apiHandler(__attribute__((unused)) void *cls, struct MHD_Con
         } admin[] = {
             {"config", adminConfig}, {"requests", adminRequests}, {"tokens", adminTokens}, {"audit", adminAuditLog},
             {"approve", adminApprove}, {"reject", adminReject}, {"revoke", adminRevoke}, {"link", adminLink},
-            {"renew", adminRenew},
+            {"renew", adminRenew}, {"quota", adminSetQuota},
         };
         status = MHD_HTTP_NOT_FOUND;
         req.error = "unknown endpoint";
@@ -263,6 +265,7 @@ static struct MHD_Daemon *apiStartDaemon(const apr_sockaddr_t *addr, const char 
 }
 
 #include "revoke.c"
+#include "maintain.c"
 
 static int apiStart(void) {
     apr_pool_create(&api_pool, tokend_pool);

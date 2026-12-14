@@ -23,8 +23,8 @@
 static const char *const mail_langs[] = {"de", "en"};
 
 // Names of the templates per language, and of the admin templates; all must exist at the start
-static const char *const mail_user_templates[] = {"confirm", "approved", "rejected", "revoked"};
-static const char *const mail_admin_templates[] = {"pending"};
+static const char *const mail_user_templates[] = {"confirm", "approved", "rejected", "revoked", "quota", "reminder"};
+static const char *const mail_admin_templates[] = {"pending", "quota"};
 
 // A template: the subject and the text
 typedef struct {

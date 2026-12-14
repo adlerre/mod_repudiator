@@ -1,0 +1,15 @@
+Subject: Your access token {{id}} expires on {{expires}}
+
+Hello {{name}},
+
+the access token {{id}} for {{organization}} is only valid until {{expires}}.
+
+If you still need it, please request a renewal with this link; the form is
+filled in with your previous details:
+
+{{link}}
+
+After the review you will receive a link to a new token. The current one stays
+valid until then.
+
+This e-mail was sent automatically.

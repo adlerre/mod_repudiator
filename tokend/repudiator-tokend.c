@@ -196,6 +196,7 @@ int main(int argc, const char *const argv[]) {
     while (!tokend_stop) {
         apiPoll(apr_time_from_msec(500));
         requestTick(apr_time_now());
+        maintainTick(apr_time_now());
     }
 
     apiStop();

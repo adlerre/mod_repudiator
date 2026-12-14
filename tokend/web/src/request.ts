@@ -13,7 +13,7 @@
 // Request form: posts the fields to api/request and shows the result
 
 import "./tokend.scss";
-import {post} from "./api";
+import {ApiError, post} from "./api";
 import {errorText, showAlert} from "./common";
 import {lang, t, translateDom} from "./i18n";
 
@@ -24,8 +24,56 @@ const alert = document.getElementById("error")!;
 const done = document.getElementById("done")!;
 const submit = form.querySelector<HTMLButtonElement>("button[type=submit]")!;
 
+function field(name: string): HTMLInputElement | HTMLTextAreaElement {
+    return form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
+}
+
 function value(name: string): string {
-    return (form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement).value.trim();
+    return field(name).value.trim();
+}
+
+// Renewal: the link of the reminder mail opens the form with #renew=<code>; the form is filled in with the values of
+// the token, the e-mail address can't be changed, and the request needs no confirmation
+interface Renewal {
+    tokenId: string;
+    exp: number;
+    name: string;
+    email: string;
+    organization: string;
+    purpose: string;
+    nets: string[];
+    rate: number | null;
+}
+
+const renewMatch = /^#renew=([A-Za-z0-9_-]{43})$/.exec(location.hash);
+const renew = renewMatch?.[1] ?? "";
+
+async function startRenewal(): Promise<void> {
+    try {
+        const r = await post<Renewal>("renewal", {code: renew});
+        field("name").value = r.name;
+        field("email").value = r.email;
+        field("email").readOnly = true;
+        field("organization").value = r.organization;
+        field("purpose").value = r.purpose;
+        field("nets").value = r.nets.join(", ");
+        field("rate").value = r.rate === null ? "" : String(r.rate);
+        const box = document.getElementById("renewal")!;
+        box.textContent = t("request.renewal", {
+            id: r.tokenId,
+            date: new Date(r.exp * 1000).toLocaleDateString(lang, {year: "numeric", month: "long", day: "numeric"}),
+        });
+        box.hidden = false;
+        document.getElementById("intro")!.hidden = true; // speaks of the confirmation, which a renewal doesn't need
+        document.querySelector("h2")!.textContent = t("request.renewalHeading");
+    } catch (e) {
+        form.hidden = true;
+        showAlert(alert, e instanceof ApiError && e.status === 404 ? t("request.renewalInvalid") : errorText(e));
+    }
+}
+
+if (renew !== "") {
+    void startRenewal();
 }
 
 form.addEventListener("submit", async ev => {
@@ -41,12 +89,18 @@ form.addEventListener("submit", async ev => {
         rate: rate === "" ? null : Number(rate.replace(",", ".")),
         lang,
         website: value("website"),
+        ...(renew !== "" ? {renew} : {}),
     };
     submit.disabled = true;
     submit.textContent = t("request.sending");
     try {
-        await post("request", body);
+        const r = await post<{ status: string }>("request", body);
         form.hidden = true;
+        document.getElementById("renewal")!.hidden = true;
+        if (r.status === "pending") {
+            done.textContent = t("request.renewalSent");
+            history.replaceState(null, "", location.pathname + location.search);
+        }
         done.hidden = false;
     } catch (e) {
         showAlert(alert, errorText(e));

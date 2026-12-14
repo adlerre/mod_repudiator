@@ -905,14 +905,6 @@ typedef struct {
     int failing;      // the last fetch failed (logged once until it works again)
 } revoke_fetch_t;
 
-static int constantTimeEqual(const char *a, const char *b, const size_t len) {
-    unsigned char diff = 0;
-    for (size_t i = 0; i < len; ++i) {
-        diff |= (unsigned char) (a[i] ^ b[i]);
-    }
-    return diff == 0;
-}
-
 // Checks a revocation list (NUL terminated). Returns NULL and sets *time and *ids (the id lines) if it is valid, the
 // reason otherwise.
 static const char *verifyRevokeList(apr_pool_t *p, const char *list, apr_time_t *time, const char **ids) {
@@ -972,7 +964,7 @@ static const char *verifyRevokeList(apr_pool_t *p, const char *list, apr_time_t 
     hmacSha256((const unsigned char *) secret, strlen(secret), (const unsigned char *) msg, strlen(msg), mac);
     char hex[SHA256_BYTES_SIZE * 2 + 1];
     hexEncode(mac, sizeof(mac), hex);
-    if (!constantTimeEqual(hex, macLine + 5, hexLen)) {
+    if (!constTimeEquals(hex, macLine + 5, hexLen)) {
         return "wrong signature";
     }
 

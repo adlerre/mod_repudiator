@@ -1,0 +1,9 @@
+Subject: Your access token {{id}} exceeded its quota
+
+Hello {{name}},
+
+the access token {{id}} for {{organization}} exceeded its quota of {{quota}}
+requests per {{period}} ({{used}} requests) and has therefore been revoked. It
+is no longer valid.
+
+If you need more requests, please reply to this e-mail.
