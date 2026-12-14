@@ -1,0 +1,14 @@
+Subject: Bitte bestätigen Sie Ihren Antrag auf ein Zugangs-Token
+
+Guten Tag {{name}},
+
+wir haben einen Antrag auf ein Zugangs-Token für {{organization}} mit dieser
+E-Mail-Adresse erhalten. Bitte bestätigen Sie ihn innerhalb von {{hours}} Stunden
+über diesen Link:
+
+{{link}}
+
+Erst nach der Bestätigung wird der Antrag geprüft. Wenn Sie keinen Antrag
+gestellt haben, ignorieren Sie diese E-Mail; er wird dann gelöscht.
+
+Diese E-Mail wurde automatisch erstellt.

@@ -1,0 +1,147 @@
+// Pages of repudiator-tokend; colors and logo as on the state page and the dashboard
+// color.scss brings the variables of the state page (:root) along
+@use "../../../templates/src/scss/color";
+
+:root {
+  --ui-border: #dee2e6;
+  --ui-surface: #f8f9fa;
+  --ui-muted-text: #6c757d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ui-border: #30363d;
+    --ui-surface: #161b22;
+    --ui-muted-text: #8b949e;
+  }
+}
+
+*, *:before, *:after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--ui-body-bg);
+  color: var(--ui-body-color);
+  font-family: var(--ui-body-font-family);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.75rem 1.5rem;
+  border-bottom: 1px solid var(--ui-border);
+
+  h1 {
+    font-size: 1.25rem;
+    margin: 0;
+  }
+
+  .logo {
+    width: 40px;
+    height: 34px;
+    background-color: var(--ui-logo-color);
+    mask: url("../../../templates/src/assets/simple-logo.svg") no-repeat center / contain;
+  }
+
+  .langs {
+    margin-left: auto;
+
+    a {
+      color: var(--ui-muted-text);
+      text-decoration: none;
+      padding: 0 0.25rem;
+
+      &.active {
+        color: var(--ui-body-color);
+        font-weight: 600;
+      }
+    }
+  }
+}
+
+main {
+  padding: 1rem 1.5rem 2rem;
+  max-width: 42rem;
+  margin: 0 auto;
+}
+
+h2 {
+  font-size: 1.125rem;
+  margin: 0.5rem 0 0.75rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 2px solid var(--ui-primary);
+}
+
+.hint, small {
+  color: var(--ui-muted-text);
+  font-size: 0.875rem;
+}
+
+.alert, .notice {
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  border-radius: 0.375rem;
+}
+
+.alert {
+  border: 1px solid var(--ui-danger);
+  color: var(--ui-danger);
+}
+
+.notice {
+  border: 1px solid var(--ui-success);
+  color: var(--ui-success);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-bottom: 1rem;
+
+  > span {
+    font-weight: 600;
+  }
+}
+
+input, textarea, button {
+  font: inherit;
+  padding: 0.375rem 0.5rem;
+  border: 1px solid var(--ui-border);
+  border-radius: 0.375rem;
+  background: var(--ui-body-bg);
+  color: var(--ui-body-color);
+  width: 100%;
+}
+
+textarea {
+  resize: vertical;
+}
+
+button {
+  width: auto;
+  background: var(--ui-primary);
+  border-color: var(--ui-primary);
+  color: black;
+  cursor: pointer;
+  padding: 0.375rem 1rem;
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+}
+
+// Honeypot field: off screen, not display: none (some bots skip hidden fields)
+.hp {
+  position: absolute;
+  left: -10000px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
