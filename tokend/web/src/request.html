@@ -1,0 +1,71 @@
+<!--
+  ~ This program is free software; you can use it, redistribute it
+  ~ and / or modify it under the terms of the GNU General Public License
+  ~ (GPL) as published by the Free Software Foundation; either version 3
+  ~ of the License or (at your option) any later version.
+  ~
+  ~ This program is distributed in the hope that it will be useful, but
+  ~ WITHOUT ANY WARRANTY; without even the implied warranty of
+  ~ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  ~ GNU General Public License for more details.
+  -->
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <meta name="referrer" content="no-referrer">
+    <!-- Base URL of the repudiator-tokend API, relative to this page -->
+    <meta name="repudiator-api" content="api/">
+    <title><%= htmlWebpackPlugin.options.title %></title>
+</head>
+<body>
+<header class="page-header">
+    <span class="logo"></span>
+    <h1 data-i18n="title"></h1>
+    <nav class="langs"><a data-lang="de">DE</a> <a data-lang="en">EN</a></nav>
+</header>
+
+<main>
+    <h2 data-i18n="request.heading"></h2>
+    <p class="hint" data-i18n="request.intro"></p>
+    <div id="error" class="alert" role="alert" hidden></div>
+    <div id="done" class="notice" role="status" data-i18n="request.sent" hidden></div>
+
+    <form id="request-form" novalidate>
+        <label class="field">
+            <span data-i18n="request.name"></span>
+            <input name="name" autocomplete="name" maxlength="100" required>
+        </label>
+        <label class="field">
+            <span data-i18n="request.email"></span>
+            <input name="email" type="email" autocomplete="email" maxlength="254" required>
+        </label>
+        <label class="field">
+            <span data-i18n="request.organization"></span>
+            <input name="organization" autocomplete="organization" maxlength="200" required>
+        </label>
+        <label class="field">
+            <span data-i18n="request.purpose"></span>
+            <textarea name="purpose" rows="5" maxlength="2000" required></textarea>
+            <small data-i18n="request.purposeHint"></small>
+        </label>
+        <label class="field">
+            <span data-i18n="request.nets"></span>
+            <textarea name="nets" rows="2" placeholder="203.0.113.0/24, 2001:db8::/48"></textarea>
+            <small data-i18n="request.netsHint"></small>
+        </label>
+        <label class="field">
+            <span data-i18n="request.rate"></span>
+            <input name="rate" inputmode="decimal" maxlength="12">
+            <small data-i18n="request.rateHint"></small>
+        </label>
+        <!-- Honeypot: hidden from people, filled in by some bots; such requests are dropped -->
+        <label class="hp" aria-hidden="true">Website <input name="website" tabindex="-1" autocomplete="off"></label>
+        <button type="submit" data-i18n="request.submit"></button>
+    </form>
+</main>
+</body>
+</html>

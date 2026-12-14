@@ -1,0 +1,15 @@
+Subject: New token request {{id}} from {{organization}}
+
+A confirmed token request waits for a decision:
+
+  Request:       {{id}}
+  Name:          {{name}}
+  E-mail:        {{email}}
+  Organization:  {{organization}}
+  Networks:      {{nets}}
+  Rate (req/s):  {{rate}}
+
+Purpose:
+{{purpose}}
+
+Admin view: {{link}}

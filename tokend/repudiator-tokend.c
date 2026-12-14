@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -33,6 +34,7 @@
 #include "apr.h"
 #include "apr_general.h"
 #include "apr_getopt.h"
+#include "apr_hash.h"
 #include "apr_lib.h"
 #include "apr_network_io.h"
 #include "apr_pools.h"
@@ -78,6 +80,7 @@ static void logMsg(const int level, const char *fmt, ...) {
 #include "config.c"
 #include "token.c"
 #include "store.c"
+#include "mail.c"
 #include "api.c"
 
 static void onSignal(__attribute__((unused)) int sig) {
@@ -167,6 +170,11 @@ int main(int argc, const char *const argv[]) {
     if (gen) {
         return generate(argv + opt->ind, argc - opt->ind);
     }
+    err = mailLoadTemplates(tokend_pool);
+    if (err != NULL) {
+        logMsg(LOG_ERR, "%s", err);
+        return 1;
+    }
     if (testOnly) {
         printf("%s: OK (%d keys, sign key %s, api %s, database %s)\n", configPath, tokend_cfg.keys->nelts,
                tokend_cfg.signKey->kid, tokend_cfg.apiListenName, tokend_cfg.database);
@@ -186,6 +194,7 @@ int main(int argc, const char *const argv[]) {
 
     while (!tokend_stop) {
         apiPoll(apr_time_from_msec(500));
+        requestTick(apr_time_now());
     }
 
     apiStop();

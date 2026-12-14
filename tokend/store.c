@@ -19,8 +19,9 @@
 #define STORE_SCHEMA_VERSION 1
 
 static const char *const store_schema =
+    // AUTOINCREMENT: ids of deleted requests (expired, unconfirmed) are never reused, the audit log refers to them
     "CREATE TABLE IF NOT EXISTS requests ("
-    " id INTEGER PRIMARY KEY,"
+    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
     " created INTEGER NOT NULL,"
     " status TEXT NOT NULL,"
     " name TEXT NOT NULL, email TEXT NOT NULL, organization TEXT NOT NULL, purpose TEXT NOT NULL,"
@@ -36,7 +37,7 @@ static const char *const store_schema =
     "CREATE INDEX IF NOT EXISTS requests_email ON requests(email, status);"
     "CREATE INDEX IF NOT EXISTS requests_client ON requests(client_ip, status);"
     "CREATE TABLE IF NOT EXISTS tokens ("
-    " id INTEGER PRIMARY KEY,"
+    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
     " request INTEGER REFERENCES requests(id),"
     " token_id TEXT NOT NULL UNIQUE," // id in the payload, in logs and in the revoke list
     " kid TEXT NOT NULL,"

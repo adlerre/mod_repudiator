@@ -1,0 +1,84 @@
+{
+  "de": {
+    "pageTitle": "Zugangs-Token beantragen",
+    "title": "Zugangs-Token",
+    "request": {
+      "heading": "Zugangs-Token beantragen",
+      "intro": "Mit einem Zugangs-Token werden die Anfragen eines Dienstes (z. B. Harvester, Monitoring, Partneranwendung) nicht als automatisierter Zugriff gesperrt. Der Antrag wird nach der Bestätigung Ihrer E-Mail-Adresse von uns geprüft.",
+      "name": "Name",
+      "email": "E-Mail-Adresse",
+      "organization": "Einrichtung / Firma",
+      "purpose": "Zweck",
+      "purposeHint": "Welcher Dienst greift zu, worauf und wie oft?",
+      "nets": "Netze (optional)",
+      "netsHint": "Adressen oder Netze (CIDR), von denen der Dienst zugreift, durch Komma oder Zeilenumbruch getrennt. Das Token gilt dann nur von dort.",
+      "rate": "Anfragen pro Sekunde (optional)",
+      "rateHint": "Durchschnittliche Zahl der Anfragen, die Sie erwarten.",
+      "submit": "Antrag absenden",
+      "sending": "Wird gesendet …",
+      "sent": "Fast geschafft: Wir haben Ihnen eine E-Mail mit einem Bestätigungslink geschickt. Erst nach der Bestätigung wird der Antrag geprüft."
+    },
+    "confirm": {
+      "heading": "Antrag bestätigen",
+      "intro": "Bitte bestätigen Sie Ihren Antrag auf ein Zugangs-Token.",
+      "submit": "Antrag bestätigen",
+      "sending": "Wird bestätigt …",
+      "done": "Vielen Dank, Ihr Antrag ist bestätigt. Sie erhalten eine E-Mail, sobald er geprüft wurde.",
+      "noCode": "Der Link ist unvollständig. Bitte öffnen Sie ihn genau so, wie er in der E-Mail steht."
+    },
+    "errors": {
+      "invalid name": "Bitte geben Sie Ihren Namen an.",
+      "invalid email": "Bitte geben Sie eine gültige E-Mail-Adresse an.",
+      "invalid organization": "Bitte geben Sie Ihre Einrichtung oder Firma an.",
+      "invalid purpose": "Bitte beschreiben Sie den Zweck (höchstens 2000 Zeichen).",
+      "invalid nets": "Mindestens ein Netz ist ungültig (Beispiel: 203.0.113.0/24, höchstens 32 Netze).",
+      "invalid rate": "Bitte geben Sie eine Zahl von 0 bis 1000000 an.",
+      "too many open requests": "Für diese E-Mail-Adresse oder von Ihrem Anschluss sind bereits zu viele Anträge offen. Bitte warten Sie, bis sie bearbeitet wurden.",
+      "the mail could not be sent": "Die E-Mail konnte nicht versendet werden. Bitte versuchen Sie es später erneut.",
+      "invalid or expired link": "Der Link ist ungültig, abgelaufen oder wurde bereits verwendet.",
+      "network": "Der Server ist nicht erreichbar. Bitte versuchen Sie es später erneut.",
+      "other": "Es ist ein Fehler aufgetreten ({msg})."
+    }
+  },
+  "en": {
+    "pageTitle": "Request an access token",
+    "title": "Access token",
+    "request": {
+      "heading": "Request an access token",
+      "intro": "With an access token, the requests of a service (e.g. a harvester, monitoring or a partner application) are not blocked as automated access. We review the request after you have confirmed your e-mail address.",
+      "name": "Name",
+      "email": "E-mail address",
+      "organization": "Institution / company",
+      "purpose": "Purpose",
+      "purposeHint": "Which service accesses what, and how often?",
+      "nets": "Networks (optional)",
+      "netsHint": "Addresses or networks (CIDR) the service connects from, separated by commas or line breaks. The token is then only valid from there.",
+      "rate": "Requests per second (optional)",
+      "rateHint": "The average number of requests you expect.",
+      "submit": "Send request",
+      "sending": "Sending …",
+      "sent": "Almost done: we have sent you an e-mail with a confirmation link. The request is only reviewed after the confirmation."
+    },
+    "confirm": {
+      "heading": "Confirm the request",
+      "intro": "Please confirm your request for an access token.",
+      "submit": "Confirm the request",
+      "sending": "Confirming …",
+      "done": "Thank you, your request is confirmed. You will receive an e-mail once it has been reviewed.",
+      "noCode": "The link is incomplete. Please open it exactly as it is in the e-mail."
+    },
+    "errors": {
+      "invalid name": "Please enter your name.",
+      "invalid email": "Please enter a valid e-mail address.",
+      "invalid organization": "Please enter your institution or company.",
+      "invalid purpose": "Please describe the purpose (at most 2000 characters).",
+      "invalid nets": "At least one network is invalid (example: 203.0.113.0/24, at most 32 networks).",
+      "invalid rate": "Please enter a number from 0 to 1000000.",
+      "too many open requests": "There are already too many open requests for this e-mail address or from your connection. Please wait until they have been processed.",
+      "the mail could not be sent": "The e-mail could not be sent. Please try again later.",
+      "invalid or expired link": "The link is invalid, has expired or has already been used.",
+      "network": "The server can't be reached. Please try again later.",
+      "other": "An error occurred ({msg})."
+    }
+  }
+}

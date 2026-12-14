@@ -81,6 +81,8 @@ static int apiStatus(api_req_t *req, api_buf_t *b) {
     return MHD_HTTP_OK;
 }
 
+#include "request.c"
+
 // --------------------------------------------------------------------------------------------------------------------
 // Server
 // --------------------------------------------------------------------------------------------------------------------
@@ -163,6 +165,10 @@ static api_result_t apiHandler(__attribute__((unused)) void *cls, struct MHD_Con
     const char *type = "application/json";
     if (strcmp(url, "/api/status") == 0) {
         status = apiStatus(&req, &b);
+    } else if (strcmp(url, "/api/request") == 0) {
+        status = apiRequest(&req, &b);
+    } else if (strcmp(url, "/api/confirm") == 0) {
+        status = apiConfirm(&req, &b);
     } else {
         status = MHD_HTTP_NOT_FOUND;
         req.error = "unknown endpoint";

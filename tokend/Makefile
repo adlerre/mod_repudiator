@@ -11,7 +11,7 @@ CFLAGS += -std=gnu11 -Wall -Wextra -Wno-unused-function
 CPPFLAGS += $(shell $(PKG_CONFIG) --cflags apr-1 sqlite3 libmicrohttpd) -DTOKEND_VERSION='"$(VERSION)"'
 LDLIBS += $(shell $(PKG_CONFIG) --libs apr-1 sqlite3 libmicrohttpd)
 
-SOURCES = repudiator-tokend.c config.c token.c store.c api.c \
+SOURCES = repudiator-tokend.c config.c token.c store.c mail.c request.c api.c \
           ../src/sha256.c ../src/hmac.c ../src/json.c ../src/api_buf.c
 
 repudiator-tokend: $(SOURCES)

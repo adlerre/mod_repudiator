@@ -1,0 +1,13 @@
+Subject: Please confirm your request for an access token
+
+Hello {{name}},
+
+we have received a request for an access token for {{organization}} with this
+e-mail address. Please confirm it within {{hours}} hours with this link:
+
+{{link}}
+
+The request is only reviewed after the confirmation. If you did not make this
+request, ignore this e-mail; it will then be deleted.
+
+This e-mail was sent automatically.
