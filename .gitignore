@@ -19,3 +19,5 @@
 /packaging/selinux/*.pp
 /statd/repudiator-statd
 /statd/repudiator-statd.dSYM/
+/tokend/repudiator-tokend
+/tokend/repudiator-tokend.dSYM/
