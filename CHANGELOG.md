@@ -1,3 +1,17 @@
+# [1.30.0](https://github.com/adlerre/mod_repudiator/compare/v1.29.0...v1.30.0) (2026-12-14)
+
+
+### Bug Fixes
+
+* license of the RPM packages is GPLv3+ ([4ddfdad](https://github.com/adlerre/mod_repudiator/commit/4ddfdad401d65f564eadf99cf22e33d6c4ccdad9))
+* top lists of the dashboard overflow on narrow screens ([a8f7104](https://github.com/adlerre/mod_repudiator/commit/a8f7104a610d891a8d35d2e8d4140bb7b29514f1))
+
+
+### Features
+
+* country flags in the dashboard's top list ([5a2ced0](https://github.com/adlerre/mod_repudiator/commit/5a2ced0e7f81d1abeabb435ccb6753f11e051d39))
+* Debian packages for Debian 13 and Ubuntu 24.04 ([413e732](https://github.com/adlerre/mod_repudiator/commit/413e7329d0160e2ec8a8ad1cab704c32ad7952bd))
+
 # [1.29.0](https://github.com/adlerre/mod_repudiator/compare/v1.28.1...v1.29.0) (2026-12-13)
 
 
