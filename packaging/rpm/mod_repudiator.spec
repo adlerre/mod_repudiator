@@ -38,6 +38,8 @@ mkdir -pm 755 \
 install -pm 755 src/.libs/mod_repudiator.so $RPM_BUILD_ROOT%{_libdir}/httpd/modules/
 install -pm 644 conf/mod_repudiator.conf $RPM_BUILD_ROOT%{_sysconfdir}/httpd/conf.d/
 install -pm 755 tools/repudiator-token $RPM_BUILD_ROOT%{_sbindir}/
+# Cache of the revocation list (RepudiatorTokenRevokeCache), written by the daemon as the httpd user
+install -d -m 750 $RPM_BUILD_ROOT%{_sharedstatedir}/mod_repudiator
 
 
 %clean
@@ -49,6 +51,7 @@ rm -rf $RPM_BUILD_ROOT
 %config(noreplace) %{_sysconfdir}/httpd/conf.d/*
 %{_libdir}/httpd/modules/*
 %{_sbindir}/repudiator-token
+%dir %attr(0750,apache,apache) %{_sharedstatedir}/mod_repudiator
 
 
 %changelog
