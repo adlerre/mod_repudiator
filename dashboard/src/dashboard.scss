@@ -356,7 +356,8 @@ h3 {
 
 .top-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(24rem, 1fr));
+  // min(): on narrow screens (phones) one column of the available width instead of overflowing
+  grid-template-columns: repeat(auto-fill, minmax(min(24rem, 100%), 1fr));
   gap: 1rem;
 
   .wide {
