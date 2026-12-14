@@ -335,7 +335,7 @@ body.admin {
     color: var(--ui-success);
   }
 
-  &.badge-rejected, &.badge-revoked {
+  &.badge-rejected, &.badge-revoked, &.badge-suspended {
     border-color: var(--ui-danger);
     color: var(--ui-danger);
   }

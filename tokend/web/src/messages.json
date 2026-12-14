@@ -92,7 +92,8 @@
         "issued": "ausgestellt",
         "delivered": "abgerufen",
         "revoked": "widerrufen",
-        "expired": "abgelaufen"
+        "expired": "abgelaufen",
+        "suspended": "gesperrt"
       },
       "noRequests": "Keine Anträge.",
       "noTokens": "Keine Tokens.",
@@ -185,13 +186,15 @@
         "revoke": "widerrufen",
         "quota": "Kontingent",
         "reminder": "Erinnerung",
-        "renewal request": "Verlängerungsantrag"
+        "renewal request": "Verlängerungsantrag",
+        "suspend": "gesperrt",
+        "resume": "Sperre beendet"
       },
       "approveRenewal": "Verlängerungsantrag: Das neue Token ersetzt {id}; das alte wird widerrufen, sobald das neue abgerufen ist.",
       "quota": {
         "label": "Kontingent",
         "limit": "Anfragen",
-        "hint": "Wird es überschritten, wird das Token widerrufen.",
+        "hint": "Wird es überschritten, ist das Token bis zum Beginn des nächsten Tages bzw. Monats gesperrt.",
         "invalid": "Bitte eine ganze Zahl ab 1 als Kontingent angeben.",
         "period": {
           "label": "Kontingent pro",
@@ -208,7 +211,9 @@
         "edit": "Kontingent …",
         "editTitle": "Kontingent von {id}",
         "save": "Speichern",
-        "saved": "Kontingent von {id} gespeichert."
+        "saved": "Kontingent von {id} gespeichert.",
+        "suspended": "Gesperrt",
+        "suspendedUntil": "bis {time} (Kontingent überschritten; ein neues Kontingent hebt die Sperre auf)"
       }
     }
   },
@@ -305,7 +310,8 @@
         "issued": "issued",
         "delivered": "retrieved",
         "revoked": "revoked",
-        "expired": "expired"
+        "expired": "expired",
+        "suspended": "suspended"
       },
       "noRequests": "No requests.",
       "noTokens": "No tokens.",
@@ -398,13 +404,15 @@
         "revoke": "revoked",
         "quota": "quota",
         "reminder": "reminder",
-        "renewal request": "renewal request"
+        "renewal request": "renewal request",
+        "suspend": "suspended",
+        "resume": "suspension ended"
       },
       "approveRenewal": "Renewal request: the new token replaces {id}; the old one is revoked once the new one is retrieved.",
       "quota": {
         "label": "Quota",
         "limit": "Requests",
-        "hint": "If it is exceeded, the token is revoked.",
+        "hint": "If it is exceeded, the token is suspended until the next day or month starts.",
         "invalid": "Please enter a whole number from 1 as the quota.",
         "period": {
           "label": "Quota per",
@@ -421,7 +429,9 @@
         "edit": "Quota …",
         "editTitle": "Quota of {id}",
         "save": "Save",
-        "saved": "Quota of {id} saved."
+        "saved": "Quota of {id} saved.",
+        "suspended": "Suspended",
+        "suspendedUntil": "until {time} (quota exceeded; a new quota ends the suspension)"
       }
     }
   }

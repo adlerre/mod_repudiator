@@ -51,6 +51,7 @@ static const char *const store_schema =
     " revoked INTEGER, revoked_by TEXT, revoke_reason TEXT,"
     " quota REAL, quota_period TEXT," // requests per day or month (quota_period day or month), NULL: none
     " quota_used REAL, quota_checked INTEGER," // requests in the current period, as last counted by statd
+    " suspended_until INTEGER,"       // over its quota: in the revocation list until the next period starts
     " reminded INTEGER,"              // reminder mail before the expiry sent
     " renew_hash TEXT, renew_expires INTEGER," // link of the reminder to a renewal request; NULL once used
     " replaces INTEGER REFERENCES tokens(id));"

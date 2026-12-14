@@ -1,9 +1,9 @@
-Subject: Your access token {{id}} exceeded its quota
+Subject: Your access token {{id}} is suspended until {{until}}
 
 Hello {{name}},
 
 the access token {{id}} for {{organization}} exceeded its quota of {{quota}}
-requests per {{period}} ({{used}} requests) and has therefore been revoked. It
-is no longer valid.
+requests per {{period}} ({{used}} requests). It is therefore suspended until
+{{until}} and valid again automatically afterwards.
 
-If you need more requests, please reply to this e-mail.
+If you need more requests permanently, please reply to this e-mail.

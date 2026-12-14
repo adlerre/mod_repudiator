@@ -85,6 +85,7 @@ interface Token {
     quotaUsed: number | null;
     quotaChecked: number | null;
     reminded: number | null;
+    suspendedUntil: number | null;
     name: string;
     email: string;
     organization: string;
@@ -397,7 +398,11 @@ function requestCard(r: Request): HTMLElement {
 // --------------------------------------------------------------------------------------------------------------------
 
 function tokenStatus(tk: Token): string {
-    return tk.status !== "revoked" && tk.exp <= config.now ? "expired" : tk.status;
+    if (tk.status !== "revoked" && tk.exp <= config.now) {
+        return "expired";
+    }
+    return tk.status !== "revoked" && tk.suspendedUntil !== null && tk.suspendedUntil > config.now
+        ? "suspended" : tk.status;
 }
 
 function limits(p: Payload): string {
@@ -423,6 +428,8 @@ function tokenCard(tk: Token): HTMLElement {
             [t("admin.req.nets"), p.nets?.length ? p.nets.join(", ") : t("admin.req.anyNet")],
             [t("admin.tok.limits"), limits(p)],
             [t("admin.quota.label"), quotaText(tk)],
+            [t("admin.quota.suspended"), status === "suspended"
+                ? t("admin.quota.suspendedUntil", {time: dateTime(tk.suspendedUntil)}) : ""],
             [t("admin.tok.created"), `${tk.createdBy}, ${dateTime(tk.created)} · ${tk.kid}`],
             [t("admin.tok.link"), tk.status === "issued" ? t("admin.tok.linkUntil", {date: dateTime(tk.retrieveExpires)}) : ""],
             [t("admin.tok.delivered"), tk.delivered ? dateTime(tk.delivered) : ""],

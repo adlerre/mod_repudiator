@@ -485,6 +485,7 @@ static int adminTokens(api_req_t *req, api_buf_t *b) {
         " t.created_by AS createdBy, t.retrieve_expires AS retrieveExpires, t.delivered, t.revoked,"
         " t.revoked_by AS revokedBy, t.revoke_reason AS revokeReason, t.quota, t.quota_period AS quotaPeriod,"
         " t.quota_used AS quotaUsed, t.quota_checked AS quotaChecked, t.reminded,"
+        " t.suspended_until AS suspendedUntil,"
         " (SELECT token_id FROM tokens o WHERE o.id = t.replaces) AS replaces,"
         " (SELECT token_id FROM tokens n WHERE n.replaces = t.id) AS replacedBy,"
         " r.name, r.email, r.organization"
@@ -797,7 +798,8 @@ static int adminRenew(api_req_t *req, api_buf_t *b) {
     return MHD_HTTP_OK;
 }
 
-// POST /api/admin/quota: sets or removes the quota of a token; the next count of statd checks it
+// POST /api/admin/quota: sets or removes the quota of a token and ends its suspension; the next count of statd checks
+// the new quota
 static int adminSetQuota(api_req_t *req, api_buf_t *b) {
     const char *actor;
     JsonValue *obj = adminPost(req, &actor);
@@ -819,8 +821,9 @@ static int adminSetQuota(api_req_t *req, api_buf_t *b) {
     if (req->error != NULL) {
         return adminFailed(req);
     }
+    // A new quota ends a suspension for the old one at once (the next revocation list leaves the token out)
     sqlite3_stmt *s = storePrepare("UPDATE tokens SET quota = ?, quota_period = ?, quota_used = NULL,"
-                                   " quota_checked = NULL WHERE id = ?");
+                                   " quota_checked = NULL, suspended_until = NULL WHERE id = ?");
     int ok = s != NULL;
     if (ok) {
         if (quota > 0) {

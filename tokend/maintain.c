@@ -13,8 +13,9 @@
 //
 // - Quotas (with StatsApi): every QUOTA_INTERVAL the requests of all tokens since the start of the month (UTC) are read
 //   from repudiator-statd in one query (/api/timeseries?by=token&step=hour, sampled requests already scaled up) and
-//   summed per day or month. A token over its quota is revoked (reason "quota"), the user and AdminMail get a mail.
-//   If statd can't be reached, nothing is revoked (logged once until it works again).
+//   summed per day or month. A token over its quota is suspended until the next period starts (in the revocation list
+//   until then, so the proxies refuse it for that time), the user and AdminMail get a mail. If statd can't be
+//   reached, nothing is suspended (logged once until it works again); suspensions still end on time.
 // - Reminders (ReminderDays): once per token, ReminderDays before its expiry, the user gets a mail with a link to a
 //   prefilled renewal request (the form with #renew=<code>), valid until RENEW_LINK_GRACE after the expiry.
 //
@@ -167,15 +168,38 @@ static apr_hash_t *quotaUsage(apr_pool_t *p, const char *body, const apr_int64_t
     return usage;
 }
 
-// Revokes a token over its quota and tells the user and AdminMail
-static void quotaRevoke(apr_pool_t *p, const sqlite3_int64 id, const sqlite3_int64 request, const char *tokenId,
-                        const double used, const double quota, const char *period, const apr_int64_t now) {
-    sqlite3_stmt *s = storePrepare("UPDATE tokens SET status = 'revoked', revoked = ?, revoked_by = 'system',"
-                                   " revoke_reason = 'quota', retrieve_hash = NULL, renew_hash = NULL"
-                                   " WHERE id = ? AND status <> 'revoked'");
+// End of the current quota period (UTC): the next midnight or the start of the next month
+static apr_int64_t quotaPeriodEnd(const char *period, const apr_int64_t now) {
+    if (strcmp(period, "day") == 0) {
+        return now - now % 86400 + 86400;
+    }
+    const time_t t = (time_t) now;
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    tm.tm_mon += 1; // timegm() normalizes December + 1
+    tm.tm_mday = 1;
+    tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+    return (apr_int64_t) timegm(&tm);
+}
+
+// A time for the mails: YYYY-MM-DD HH:MM UTC
+static const char *quotaTime(apr_pool_t *p, const apr_int64_t t) {
+    const time_t tt = (time_t) t;
+    struct tm tm;
+    char buf[32];
+    gmtime_r(&tt, &tm);
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M UTC", &tm);
+    return apr_pstrdup(p, buf);
+}
+
+// Suspends a token over its quota until the period ends and tells the user and AdminMail
+static void quotaSuspend(apr_pool_t *p, const sqlite3_int64 id, const sqlite3_int64 request, const char *tokenId,
+                         const double used, const double quota, const char *period, const apr_int64_t now) {
+    const apr_int64_t until = quotaPeriodEnd(period, now);
+    sqlite3_stmt *s = storePrepare("UPDATE tokens SET suspended_until = ? WHERE id = ? AND status <> 'revoked'");
     int changed = 0;
     if (s != NULL) {
-        sqlite3_bind_int64(s, 1, now);
+        sqlite3_bind_int64(s, 1, until);
         sqlite3_bind_int64(s, 2, id);
         changed = sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(store_db) > 0;
     }
@@ -185,9 +209,11 @@ static void quotaRevoke(apr_pool_t *p, const sqlite3_int64 id, const sqlite3_int
     }
     const char *usedText = apr_psprintf(p, "%.0f", used);
     const char *quotaText = apr_psprintf(p, "%.0f", quota);
-    storeAudit("system", "revoke", request, id,
-               apr_psprintf(p, "quota: %s of %s requests per %s", usedText, quotaText, period));
-    logMsg(LOG_NOTICE, "token %s revoked: %s of %s requests per %s", tokenId, usedText, quotaText, period);
+    const char *untilText = quotaTime(p, until);
+    storeAudit("system", "suspend", request, id,
+               apr_psprintf(p, "quota: %s of %s requests per %s, until %s", usedText, quotaText, period, untilText));
+    logMsg(LOG_NOTICE, "token %s suspended until %s: %s of %s requests per %s", tokenId, untilText, usedText,
+           quotaText, period);
 
     s = storePrepare("SELECT name, email, organization, lang FROM requests WHERE id = ?");
     if (s == NULL) {
@@ -202,11 +228,12 @@ static void quotaRevoke(apr_pool_t *p, const sqlite3_int64 id, const sqlite3_int
         const int de = strcmp(lang, "de") == 0;
         const char *periodText = strcmp(period, "day") == 0 ? (de ? "Tag" : "day") : (de ? "Monat" : "month");
         const char *const vars[] = {"name", name, "organization", org, "id", tokenId, "used", usedText,
-                                    "quota", quotaText, "period", periodText, NULL};
+                                    "quota", quotaText, "period", periodText, "until", untilText, NULL};
         mailSend(p, email, lang, "quota", vars);
         if (tokend_cfg.adminMail != NULL) {
             const char *const adminVars[] = {"name", name, "email", email, "organization", org, "id", tokenId,
                                              "used", usedText, "quota", quotaText, "period", period,
+                                             "until", untilText,
                                              "link", apr_pstrcat(p, tokend_cfg.publicUrl, "admin/#tokens", NULL),
                                              NULL};
             mailSend(p, tokend_cfg.adminMail, "admin", "quota", adminVars);
@@ -215,7 +242,31 @@ static void quotaRevoke(apr_pool_t *p, const sqlite3_int64 id, const sqlite3_int
     sqlite3_finalize(s);
 }
 
+// Ends the suspensions whose period is over (the revocation list leaves them out already); for the log and audit
+static void quotaResume(apr_pool_t *p, const apr_int64_t now) {
+    sqlite3_stmt *s = storePrepare("SELECT id, request, token_id FROM tokens WHERE suspended_until <= ?");
+    if (s == NULL) {
+        return;
+    }
+    sqlite3_bind_int64(s, 1, now);
+    apr_array_header_t *ids = apr_array_make(p, 4, sizeof(sqlite3_int64));
+    while (sqlite3_step(s) == SQLITE_ROW) {
+        storeAudit("system", "resume", sqlite3_column_int64(s, 1), sqlite3_column_int64(s, 0), NULL);
+        logMsg(LOG_NOTICE, "token %s: suspension ended", (const char *) sqlite3_column_text(s, 2));
+        APR_ARRAY_PUSH(ids, sqlite3_int64) = sqlite3_column_int64(s, 0);
+    }
+    sqlite3_finalize(s);
+    for (int i = 0; i < ids->nelts; ++i) {
+        char sql[96];
+        snprintf(sql, sizeof(sql), "UPDATE tokens SET suspended_until = NULL WHERE id = %lld",
+                 (long long) APR_ARRAY_IDX(ids, i, sqlite3_int64));
+        storeExec(sql);
+    }
+}
+
 static void quotaCheck(apr_pool_t *p, const apr_int64_t now) {
+    quotaResume(p, now);
+
     // Only if a valid token has a quota
     sqlite3_stmt *s = storePrepare("SELECT count(*) FROM tokens WHERE quota IS NOT NULL AND status <> 'revoked'"
                                    " AND exp > ?");
@@ -243,8 +294,8 @@ static void quotaCheck(apr_pool_t *p, const apr_int64_t now) {
     if (err != NULL) {
         if (!quota_failing) {
             quota_failing = 1;
-            logMsg(LOG_ERR, "quotas: can't read the requests of the tokens from %s: %s; nothing is revoked until it "
-                   "works again", tokend_cfg.statsApi, err);
+            logMsg(LOG_ERR, "quotas: can't read the requests of the tokens from %s: %s; nothing is suspended until "
+                   "it works again", tokend_cfg.statsApi, err);
         }
         return;
     }
@@ -253,7 +304,7 @@ static void quotaCheck(apr_pool_t *p, const apr_int64_t now) {
         logMsg(LOG_NOTICE, "quotas: %s reachable again", tokend_cfg.statsApi);
     }
 
-    s = storePrepare("SELECT id, request, token_id, quota, quota_period FROM tokens"
+    s = storePrepare("SELECT id, request, token_id, quota, quota_period, suspended_until FROM tokens"
                      " WHERE quota IS NOT NULL AND status <> 'revoked' AND exp > ?");
     sqlite3_stmt *update = storePrepare("UPDATE tokens SET quota_used = ?, quota_checked = ? WHERE id = ?");
     if (s == NULL || update == NULL) {
@@ -283,7 +334,8 @@ static void quotaCheck(apr_pool_t *p, const apr_int64_t now) {
         sqlite3_bind_int64(update, 3, sqlite3_column_int64(s, 0));
         sqlite3_step(update);
         sqlite3_reset(update);
-        if (used > quota) {
+        const int suspended = sqlite3_column_type(s, 5) != SQLITE_NULL; // until its period ends
+        if (used > quota && !suspended) {
             over_t *o = apr_array_push(over);
             o->id = sqlite3_column_int64(s, 0);
             o->request = sqlite3_column_int64(s, 1);
@@ -298,7 +350,7 @@ static void quotaCheck(apr_pool_t *p, const apr_int64_t now) {
     storeExec("COMMIT");
     for (int i = 0; i < over->nelts; ++i) {
         const over_t *o = &APR_ARRAY_IDX(over, i, over_t);
-        quotaRevoke(p, o->id, o->request, o->tokenId, o->used, o->quota, o->period, now);
+        quotaSuspend(p, o->id, o->request, o->tokenId, o->used, o->quota, o->period, now);
     }
 }
 
