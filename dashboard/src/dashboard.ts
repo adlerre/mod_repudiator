@@ -231,6 +231,11 @@ function renderTop(dim: string, top: Top): void {
         const key = cell(row, "", "key");
         const label = dim === "ip" ? el("a", "", e.key) : el("span", "", e.key);
         label.title = e.key;
+        const code = e.key.toLowerCase();
+        if (dim === "country" && /^[a-z]{2}$/.test(code)) {
+            // flag in front of the ISO code; codes without a flag file just show no flag
+            label.prepend(el("span", `fi fi-${code}`));
+        }
         if (dim === "ip") {
             label.setAttribute("href", "#drilldown");
             label.addEventListener("click", ev => {

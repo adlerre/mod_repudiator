@@ -24,7 +24,15 @@ module.exports = {
                 exclude: /node_modules/,
             },
             {
+                // flag-icons: one file per flag, loaded by the browser only for the countries shown
                 test: /\.svg$/i,
+                include: /node_modules[\\/]flag-icons/,
+                type: "asset/resource",
+                generator: {filename: "flags/[name].[contenthash:8][ext]"},
+            },
+            {
+                test: /\.svg$/i,
+                exclude: /node_modules[\\/]flag-icons/,
                 type: "asset/inline",
             },
             {

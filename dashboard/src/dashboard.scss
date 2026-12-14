@@ -1,6 +1,10 @@
 // Dashboard of repudiator-statd; colors and logo as on the state page
 // color.scss brings the variables of the state page (:root) along
 @use "../../templates/src/scss/color";
+@use "flag-icons/sass/flag-icons" with (
+  $flag-icons-path: "flag-icons/flags",
+  $flag-icons-use-square: false,
+);
 
 :root {
   --ui-purple: #6f42c1;
@@ -390,6 +394,12 @@ h3 {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+
+    // country flag in front of the code
+    .fi {
+      display: inline-block;
+      margin-right: 0.4em;
     }
 
     a {
