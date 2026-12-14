@@ -1,9 +1,10 @@
-Subject: Token {{id}} revoked: quota exceeded
+Subject: Token {{id}} suspended until {{until}}: quota exceeded
 
-The token {{id}} exceeded its quota and has been revoked:
+The token {{id}} exceeded its quota and is suspended until {{until}}:
 
   Holder:        {{name}} <{{email}}>
   Organization:  {{organization}}
   Requests:      {{used}} (quota {{quota}} per {{period}}, UTC)
 
-The holder was notified. Admin view: {{link}}
+The holder was notified. Changing or removing the quota in the admin view ends
+the suspension at once: {{link}}

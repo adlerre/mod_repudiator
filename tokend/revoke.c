@@ -20,18 +20,21 @@
 //   partner-b.2
 //   #mac <hex HMAC-SHA256(secret of kid, "revoke|" + everything before this line)>
 //
-// Listed are the revoked tokens that haven't expired a day ago (older ones are refused for their exp anyway). The time
+// Listed are the revoked tokens that haven't expired a day ago (older ones are refused for their exp anyway) and the
+// tokens suspended for their quota until the next period starts (then they drop out of the list again). The time
 // lets repudiatord refuse a list older than the one it has, the key is the SignKey: no secret of its own is needed.
 
 #define REVOKE_EXPIRED_GRACE 86400
 
 // The signed list; NULL on a database error
 static const char *revokeList(apr_pool_t *p, const apr_int64_t now) {
-    sqlite3_stmt *s = storePrepare("SELECT token_id FROM tokens WHERE status = 'revoked' AND exp > ? ORDER BY token_id");
+    sqlite3_stmt *s = storePrepare("SELECT token_id FROM tokens WHERE exp > ?1"
+                                   " AND (status = 'revoked' OR suspended_until > ?2) ORDER BY token_id");
     if (s == NULL) {
         return NULL;
     }
     sqlite3_bind_int64(s, 1, now - REVOKE_EXPIRED_GRACE);
+    sqlite3_bind_int64(s, 2, now);
     api_buf_t b = {NULL, 0, 0, 0};
     bufPrintf(&b, "# repudiator-tokend revoked tokens\n#time %" APR_INT64_T_FMT "\n#kid %s\n", now,
               tokend_cfg.signKey->kid);

@@ -1,9 +1,10 @@
-Subject: Ihr Zugangs-Token {{id}} hat sein Kontingent überschritten
+Subject: Ihr Zugangs-Token {{id}} ist bis {{until}} gesperrt
 
 Guten Tag {{name}},
 
 das Zugangs-Token {{id}} für {{organization}} hat sein Kontingent von {{quota}}
-Anfragen pro {{period}} überschritten ({{used}} Anfragen) und wurde deshalb
-widerrufen. Es ist ab sofort nicht mehr gültig.
+Anfragen pro {{period}} überschritten ({{used}} Anfragen). Es ist deshalb bis
+{{until}} gesperrt und gilt danach automatisch wieder.
 
-Wenn Sie mehr Anfragen benötigen, antworten Sie bitte auf diese E-Mail.
+Wenn Sie dauerhaft mehr Anfragen benötigen, antworten Sie bitte auf diese
+E-Mail.
