@@ -1,0 +1,11 @@
+Subject: Your request for an access token
+
+Hello {{name}},
+
+unfortunately, your request for an access token for {{organization}} has been
+rejected.
+
+Reason:
+{{reason}}
+
+If you have questions, please reply to this e-mail.

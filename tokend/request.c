@@ -101,8 +101,10 @@ static const char *requestNets(api_req_t *req, JsonValue *obj) {
     return out;
 }
 
-// Address of the client: the last X-Forwarded-For entry if the connection comes from a TrustedProxy, else the peer
-static const char *requestClientIp(const api_req_t *req) {
+// Address of the peer of the connection (the web server in front, as a rule) as text; sets *trusted if it is one of
+// the TrustedProxy addresses
+static const char *requestPeer(const api_req_t *req, int *trusted) {
+    *trusted = 0;
     const union MHD_ConnectionInfo *info = MHD_get_connection_info(req->conn, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
     if (info == NULL || info->client_addr == NULL) {
         return "";
@@ -115,22 +117,28 @@ static const char *requestClientIp(const api_req_t *req) {
         inet_ntop(AF_INET6, &((const struct sockaddr_in6 *) sa)->sin6_addr, peer, sizeof(peer));
     }
     apr_sockaddr_t *addr;
-    int trusted = 0;
     if (apr_sockaddr_info_get(&addr, peer, APR_UNSPEC, 0, APR_IPV4_ADDR_OK, req->pool) == APR_SUCCESS) {
-        for (int i = 0; i < tokend_cfg.numProxies && !trusted; ++i) {
-            trusted = apr_ipsubnet_test(tokend_cfg.proxies[i], addr);
+        for (int i = 0; i < tokend_cfg.numProxies && !*trusted; ++i) {
+            *trusted = apr_ipsubnet_test(tokend_cfg.proxies[i], addr);
         }
     }
+    return apr_pstrdup(req->pool, peer);
+}
+
+// Address of the client: the last X-Forwarded-For entry if the connection comes from a TrustedProxy, else the peer
+static const char *requestClientIp(const api_req_t *req) {
+    int trusted;
+    const char *peer = requestPeer(req, &trusted);
     const char *xff = trusted ? MHD_lookup_connection_value(req->conn, MHD_HEADER_KIND, "X-Forwarded-For") : NULL;
     if (xff == NULL) {
-        return apr_pstrdup(req->pool, peer);
+        return peer;
     }
     const char *last = strrchr(xff, ',');
     last = last != NULL ? last + 1 : xff;
     last += strspn(last, " \t");
     size_t len = strcspn(last, " \t");
     if (len == 0 || len > 45) {
-        return apr_pstrdup(req->pool, peer);
+        return peer;
     }
     return apr_pstrmemdup(req->pool, last, len);
 }

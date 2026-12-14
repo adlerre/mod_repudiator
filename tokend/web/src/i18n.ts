@@ -60,7 +60,7 @@ export function has(key: string): boolean {
 // Fills the elements with data-i18n (text) and data-i18n-placeholder (attribute); marks the active language link
 export function translateDom(root: ParentNode = document): void {
     document.documentElement.lang = lang;
-    document.title = t("pageTitle");
+    document.title = t(document.body.dataset.title ?? "pageTitle");
     root.querySelectorAll<HTMLElement>("[data-i18n]").forEach(e => e.textContent = t(e.dataset.i18n!));
     root.querySelectorAll<HTMLInputElement>("[data-i18n-placeholder]")
         .forEach(e => e.placeholder = t(e.dataset.i18nPlaceholder!));

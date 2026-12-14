@@ -23,13 +23,22 @@ export class ApiError extends Error {
 
 // POSTs body as JSON; resolves with the JSON answer, rejects with an ApiError (status 0: network error)
 export async function post<T>(path: string, body: unknown): Promise<T> {
+    return request<T>(path, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+    });
+}
+
+// GETs path; resolves with the JSON answer, rejects with an ApiError
+export async function get<T>(path: string): Promise<T> {
+    return request<T>(path, {method: "GET", cache: "no-store"});
+}
+
+async function request<T>(path: string, init: RequestInit): Promise<T> {
     let res: Response;
     try {
-        res = await fetch(base + path, {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify(body),
-        });
+        res = await fetch(base + path, init);
     } catch (e) {
         throw new ApiError(0, String(e));
     }

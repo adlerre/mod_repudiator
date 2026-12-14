@@ -138,13 +138,8 @@ static void hexEncode(const unsigned char *in, const size_t len, char *out) {
     out[len * 2] = '\0';
 }
 
-// Creates the token of spec, signed with key. Returns NULL and sets *err if a value is invalid.
-static const char *tokenCreate(apr_pool_t *p, const tokend_key_t *key, const token_spec_t *spec, const char **err) {
-    *err = tokenSpecCheck(p, spec);
-    if (*err != NULL) {
-        return NULL;
-    }
-    const char *json = tokenPayload(p, spec);
+// The token of a payload (JSON), signed with key: also recreates the token of a stored payload
+static const char *tokenFromPayload(apr_pool_t *p, const tokend_key_t *key, const char *json) {
     const char *head = apr_pstrcat(p, "v1.", key->kid, ".",
                                    base64url(p, (const unsigned char *) json, strlen(json)), NULL);
     const char *msg = apr_pstrcat(p, "token|", head, NULL);
@@ -154,6 +149,15 @@ static const char *tokenCreate(apr_pool_t *p, const tokend_key_t *key, const tok
     char hex[SHA256_BYTES_SIZE * 2 + 1];
     hexEncode(mac, sizeof(mac), hex);
     return apr_pstrcat(p, head, ".", hex, NULL);
+}
+
+// Creates the token of spec, signed with key. Returns NULL and sets *err if a value is invalid.
+static const char *tokenCreate(apr_pool_t *p, const tokend_key_t *key, const token_spec_t *spec, const char **err) {
+    *err = tokenSpecCheck(p, spec);
+    if (*err != NULL) {
+        return NULL;
+    }
+    return tokenFromPayload(p, key, tokenPayload(p, spec));
 }
 
 // SHA-256 of a token or a link value as hex: stored instead of the value itself

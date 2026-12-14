@@ -1,0 +1,48 @@
+<!--
+  ~ This program is free software; you can use it, redistribute it
+  ~ and / or modify it under the terms of the GNU General Public License
+  ~ (GPL) as published by the Free Software Foundation; either version 3
+  ~ of the License or (at your option) any later version.
+  ~
+  ~ This program is distributed in the hope that it will be useful, but
+  ~ WITHOUT ANY WARRANTY; without even the implied warranty of
+  ~ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  ~ GNU General Public License for more details.
+  -->
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <meta name="referrer" content="no-referrer">
+    <!-- Base URL of the repudiator-tokend API, relative to this page (admin/) -->
+    <meta name="repudiator-api" content="../api/">
+    <title><%= htmlWebpackPlugin.options.title %></title>
+</head>
+<body class="admin" data-title="admin.title">
+<header class="page-header">
+    <span class="logo"></span>
+    <h1 data-i18n="admin.title"></h1>
+    <nav class="tabs">
+        <a href="#requests" data-tab="requests" data-i18n="admin.tabRequests"></a>
+        <a href="#tokens" data-tab="tokens" data-i18n="admin.tabTokens"></a>
+        <a href="#audit" data-tab="audit" data-i18n="admin.tabAudit"></a>
+    </nav>
+    <span id="user" class="hint"></span>
+    <nav class="langs"><a data-lang="de">DE</a> <a data-lang="en">EN</a></nav>
+</header>
+
+<main>
+    <div id="error" class="alert" role="alert" hidden></div>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <div class="toolbar">
+        <label><span data-i18n="admin.show"></span> <select id="filter"></select></label>
+        <span id="filter-extra" class="hint"></span>
+        <button type="button" id="reload" class="secondary" data-i18n="admin.reload"></button>
+    </div>
+    <div id="list"></div>
+</main>
+</body>
+</html>
