@@ -146,15 +146,16 @@ rejected by the POW validation path.
 
 ## Packages
 
-Every release on GitHub carries packages of the module and of the statistics
-server [repudiator-statd](#statistics-server-repudiator-statd), built with
-PCRE2:
+Every release on GitHub carries packages of the module, of the statistics
+server [repudiator-statd](#statistics-server-repudiator-statd) and of the token
+self-service [repudiator-tokend](#token-self-service-repudiator-tokend), built
+with PCRE2:
 
-| Distribution     | Release asset                          | Packages                                                                                 |
-|------------------|----------------------------------------|------------------------------------------------------------------------------------------|
-| Rocky Linux 8, 9 | `*.el8.*.rpm`, `*.el9.*.rpm`           | `mod_repudiator`, `mod_repudiator-selinux`, `repudiator-statd` (need EPEL)               |
-| Debian 13        | `*.debian13_amd64.deb`                 | `libapache2-mod-repudiator`, `repudiator-statd`                                          |
-| Ubuntu 24.04     | `*.ubuntu24.04_amd64.deb`              | `libapache2-mod-repudiator`, `repudiator-statd`                                          |
+| Distribution     | Release asset                          | Packages                                                                                      |
+|------------------|----------------------------------------|-----------------------------------------------------------------------------------------------|
+| Rocky Linux 8, 9 | `*.el8.*.rpm`, `*.el9.*.rpm`           | `mod_repudiator`, `mod_repudiator-selinux`, `repudiator-statd`, `repudiator-tokend` (need EPEL) |
+| Debian 13        | `*.debian13_amd64.deb`                 | `libapache2-mod-repudiator`, `repudiator-statd`, `repudiator-tokend`                          |
+| Ubuntu 24.04     | `*.ubuntu24.04_amd64.deb`              | `libapache2-mod-repudiator`, `repudiator-statd`, `repudiator-tokend`                          |
 
 On Debian and Ubuntu the module is enabled on installation (`a2enmod
 repudiator`); its configuration is `/etc/apache2/mods-available/repudiator.conf`:
@@ -1106,9 +1107,11 @@ semanage port -a -t repudiator_port_t -p udp 7946
 Use the port of `RepudiatorPeerListen`; a port listed by `semanage port -l`
 must be changed with `-m` instead of `-a`. Avoid ports below 1024. Removing the
 package also removes the port labels of its port types (`repudiator_port_t`,
-`repudiator_stats_port_t`, `repudiator_statd_api_port_t`). The same module
-confines `repudiator-statd` (see
-[SELinux of repudiator-statd](#selinux-of-repudiator-statd)).
+`repudiator_stats_port_t`, `repudiator_statd_api_port_t`,
+`repudiator_tokend_port_t`). The same module confines `repudiator-statd` (see
+[SELinux of repudiator-statd](#selinux-of-repudiator-statd)) and
+`repudiator-tokend` (see
+[SELinux of repudiator-tokend](#selinux-of-repudiator-tokend)).
 
 Without the package, build and load the module by hand (in `packaging/selinux/`):
 
@@ -1271,9 +1274,10 @@ token in a request header; a valid token dampens the reputation of its
 requests.
 
 Tokens are stateless and signed with HMAC-SHA256: every node with the same
-secret accepts them, without a database. They can be issued by a self-service
-application or with the script `tools/repudiator-token` (installed by the
-packages as `/usr/sbin/repudiator-token`; it needs `openssl`).
+secret accepts them, without a database. They can be issued by the self-service
+[repudiator-tokend](#token-self-service-repudiator-tokend) or with the script
+`tools/repudiator-token` (installed by the packages as
+`/usr/sbin/repudiator-token`; it needs `openssl`).
 
 The feature is **disabled by default**. It is enabled by
 `RepudiatorTokenSecret`.
@@ -1424,7 +1428,8 @@ RepudiatorTokenRevokeURL http://tokens.example.org:9611/revoked
 
 File repudiatord keeps the list of `RepudiatorTokenRevokeURL` in. Its directory
 must exist and be writable for the httpd user; httpd doesn't start otherwise.
-Default: `/var/lib/mod_repudiator/revoked-url.txt`. Global only.
+The packages create the default directory. Default:
+`/var/lib/mod_repudiator/revoked-url.txt`. Global only.
 
 #### `RepudiatorTokenSuspend`
 
@@ -2239,6 +2244,249 @@ labeled `repudiator_statd_api_port_t` (see
 Everything the page shows from the API is inserted as text, never as HTML:
 user agents, paths and host names come from clients.
 
+## Token self-service (repudiator-tokend)
+
+`repudiator-tokend` issues the [tokens](#tokens-for-external-services) without
+manual work on the command line:
+
+1. A partner applies through a form (name, e-mail address, organization,
+   purpose, optionally networks and the requests needed) and confirms the
+   e-mail address with the link of a mail (valid `ConfirmHours`).
+2. The admin gets a mail (`AdminMail`), checks the request in the admin view,
+   sets the token id, expiry, networks, limits and an optional quota, and
+   approves or rejects it.
+3. The partner gets a retrieval link (valid `RetrieveDays`) and sees the token
+   once. Only a hash of the link is stored, not the token: a lost token is
+   issued anew.
+
+It also serves the signed revocation list the proxies fetch
+(`RepudiatorTokenRevokeURL`), reminds the holders before the expiry with a link
+to a prefilled renewal request and, with
+[repudiator-statd](#statistics-server-repudiator-statd), suspends tokens over
+their quota. It is a standalone service with an SQLite database; the pages are
+served by a web server in front of it, which also does TLS and the login of
+the admins.
+
+### Installation
+
+The package `repudiator-tokend` (RPM for Rocky Linux 8 and 9, needs EPEL and,
+for libmicrohttpd, CRB or PowerTools; DEB for Debian 13 and Ubuntu 24.04, see
+[Packages](#packages)) installs the service, a systemd unit, the mail templates
+and the pages. It needs a local MTA (`sendmail`). It neither enables nor starts
+the service, the keys have to be configured first:
+
+```sh
+dnf install repudiator-tokend           # or: apt install ./repudiator-tokend_<version>-1.debian13_amd64.deb
+vi /etc/repudiator-tokend.conf          # TokenSecret, PublicUrl, MailFrom, AdminMail
+repudiator-tokend -t                    # check the configuration
+systemctl enable --now repudiator-tokend
+journalctl -u repudiator-tokend
+```
+
+| Path                                                    | Content                                                         |
+|---------------------------------------------------------|-----------------------------------------------------------------|
+| `/usr/sbin/repudiator-tokend`                           | Service                                                         |
+| `/etc/repudiator-tokend.conf`                           | Configuration (`root:repudiator-tokend`, `0640`: it holds the token secrets) |
+| `/etc/repudiator-tokend/mail/`                          | Mail templates (`de/`, `en/` for the users, `admin/`)           |
+| `/var/lib/repudiator-tokend/`                           | Database (owned by the user `repudiator-tokend`)                |
+| `/usr/share/repudiator-tokend/web/`                     | Pages: form, confirmation, retrieval, admin view (`admin/`)     |
+| `/usr/share/doc/repudiator-tokend/repudiator-tokend-httpd.conf` | Example for the Apache in front of the pages            |
+
+The unit runs the service as the user `repudiator-tokend`, with `/usr` and
+`/etc` read-only and its own `/tmp`. It is less strict than the unit of
+`repudiator-statd`: `sendmail` needs its setuid or setgid bit (`postdrop` of
+Postfix, `exim4`), which `NoNewPrivileges=` and the options implying it would
+switch off. On SELinux systems the policy module confines the service (see
+below). It checks the configuration before the start (`-t`) and restarts the
+service after a failure; an upgrade restarts a running service.
+
+Use the same key id and secret as `RepudiatorTokenSecret` on the proxies for
+`TokenSecret`. To use the revocation list, set `RevokeListen`, open its port
+for the proxies only and configure them:
+
+```apache
+RepudiatorTokenRevokeURL http://tokens.example.org:9611/revoked
+```
+
+The packages of the module create the directory of
+`RepudiatorTokenRevokeCache`, `/var/lib/mod_repudiator`, owned by the httpd
+user.
+
+### Apache in front
+
+The example `repudiator-tokend-httpd.conf` serves the pages under `/tokens/`
+and passes `/tokens/api/` to `ApiListen`. The form, the confirmation and the
+retrieval are public. `/tokens/admin/` and `/tokens/api/admin/` need a login
+(Basic authentication in the example; LDAP, OpenID Connect or Shibboleth work
+as long as they set `REMOTE_USER`); for the admin API, Apache passes the user
+in `X-Remote-User` (`AdminUserHeader`) and removes that header from all other
+requests. The admin view shows the user and writes it to the audit log.
+
+```sh
+cp /usr/share/doc/repudiator-tokend/repudiator-tokend-httpd.conf /etc/httpd/conf.d/
+htpasswd -c /etc/httpd/tokens.htpasswd <admin>
+systemctl reload httpd
+```
+
+On Debian and Ubuntu the example is for `/etc/apache2/conf-available/`
+(`a2enmod proxy_http headers && a2enconf repudiator-tokend-httpd`). Set
+`PublicUrl` to the URL of `/tokens/` as the users reach it, e.g.
+`https://tokens.example.org/tokens/`; the links in the mails are built from it.
+
+`repudiator-tokend` takes the admin header and `X-Forwarded-For` only from a
+`TrustedProxy` (default: localhost). The API has no login of its own: keep
+`ApiListen` on localhost, and keep in mind that every local user of the host
+can reach the admin API with a forged header.
+
+#### SELinux of repudiator-tokend
+
+The module of `mod_repudiator-selinux` (see [SELinux](#selinux)) confines the
+service in the domain `repudiator_tokend_t`: it may read its configuration
+and mail templates, write its database, bind the ports labeled
+`repudiator_tokend_port_t` (`ApiListen` and `RevokeListen`), connect to the API
+port of statd (`repudiator_statd_api_port_t`, for the quotas, also on another
+host) and send mails through `sendmail`. httpd may connect to
+`repudiator_tokend_port_t`, for the `ProxyPass` and for the daemon of the
+module fetching the revocation list; the pages are labeled
+`httpd_sys_content_t` and `/var/lib/mod_repudiator` `httpd_var_lib_t`. Install
+the package and label the ports:
+
+```sh
+dnf install mod_repudiator-selinux
+semanage port -a -t repudiator_tokend_port_t -p tcp 9610
+semanage port -a -t repudiator_tokend_port_t -p tcp 9611
+restorecon -R /usr/sbin/repudiator-tokend /etc/repudiator-tokend.conf /etc/repudiator-tokend \
+    /var/lib/repudiator-tokend /usr/share/repudiator-tokend /var/lib/mod_repudiator
+systemctl restart repudiator-tokend
+```
+
+With quotas and statd on another host, label its API port on this host as
+well (`semanage port -a -t repudiator_statd_api_port_t -p tcp 9601`). The
+`restorecon` is only needed if the packages were installed before the policy
+module. Check with `ps -eZ | grep repudiator-tokend` (`repudiator_tokend_t`);
+denials show up in `ausearch -m AVC -ts recent`.
+
+### Building
+
+Needs the same development files as [repudiator-statd](#building) and
+Node.js for the pages:
+
+```sh
+make -C tokend
+npm run tokend                                            # pages to dist/tokend
+tokend/repudiator-tokend -c conf/repudiator-tokend.conf -t   # check the configuration
+tokend/repudiator-tokend -c conf/repudiator-tokend.conf      # runs in the foreground, logs to stderr
+```
+
+Options: `-c` configuration file (default `/etc/repudiator-tokend.conf`), `-t`
+check the configuration, `-d` debug log, `-v` version, and `-g id=ID
+(exp=TIME | days=N) [nets=CIDR,...] [damp=F] [rate=R] [burst=B] [conc=C]
+[kid=KID]` to print a token signed with the configured key without storing it
+(like `repudiator-token`). It stops on `SIGTERM` or `SIGINT`.
+
+### Configuration
+
+One directive per line, `#` starts a comment (see
+[`conf/repudiator-tokend.conf`](conf/repudiator-tokend.conf)):
+
+| Directive                  | Default                                | Description                                                              |
+|----------------------------|----------------------------------------|--------------------------------------------------------------------------|
+| `ApiListen host:port`      | `127.0.0.1:9610`                       | Address of the HTTP API for the pages; no login, keep it on localhost    |
+| `RevokeListen host:port`   | off                                    | Address of the revocation list for the proxies (`GET /revoked`)          |
+| `Database path`            | `/var/lib/repudiator-tokend/tokend.db` | SQLite database, created if missing (WAL mode)                           |
+| `TokenSecret kid secret`   | –                                      | Key of the tokens, as `RepudiatorTokenSecret` (at least 32 characters); repeatable |
+| `SignKey kid`              | first `TokenSecret`                    | Key that signs new tokens and the revocation list                        |
+| `PublicUrl url`            | –                                      | URL of the pages as the users reach them; for the links in the mails     |
+| `MailFrom address`         | –                                      | Sender of the mails                                                      |
+| `AdminMail address`        | –                                      | Gets the confirmed requests, renewal requests and suspensions            |
+| `Sendmail path`            | `/usr/sbin/sendmail`                   | Called as `sendmail -t -i`                                               |
+| `MailTemplates dir`        | `/etc/repudiator-tokend/mail`          | Mail templates                                                           |
+| `TrustedProxy addr ...`    | `127.0.0.1 ::1`                        | Peers whose `X-Forwarded-For` and admin header are taken                 |
+| `AdminUserHeader name`     | `X-Remote-User`                        | Header with the login of the admin; without it the admin API answers 403 |
+| `MaxOpenPerEmail n`        | `3`                                    | Open requests per e-mail address                                         |
+| `MaxOpenPerIp n`           | `10`                                   | Open requests per client address                                         |
+| `ConfirmHours n`           | `24`                                   | Validity of the confirmation link                                        |
+| `RetrieveDays n`           | `7`                                    | Validity of the retrieval link                                           |
+| `TokenDays n`              | `365`                                  | Validity of a new token proposed in the admin view                       |
+| `TokenHeader name`         | `X-Repudiator-Token`                   | `RepudiatorTokenHeader` of the proxies, for the example on the retrieval page |
+| `StatsApi http://host:port`| off                                    | API of repudiator-statd (its `ApiListen`); enables the quotas            |
+| `ReminderDays n`           | `14`                                   | Days before the expiry the holder is reminded; `0` turns it off          |
+
+`TokenSecret`, `PublicUrl` and `MailFrom` are required.
+
+### Admin view
+
+`/tokens/admin/` lists the requests (open first), the tokens and the audit log.
+For a request, the admin sets the token id (letters, digits, `.`, `-`, `_`),
+expiry, networks, `damp`, `rate`, `burst`, `conc` and the quota, or rejects it
+with a reason for the user. For a token, the admin can
+
+- send a new retrieval link, as long as it wasn't retrieved,
+- renew it: a new token with a new expiry (default id `<id>.2`, `<id>.3`, ...);
+  the old one is revoked when the new one is retrieved, so the partner can
+  switch without a gap,
+- set or remove the quota, which also ends a suspension,
+- revoke it, with or without a mail to the holder.
+
+Every action is written to the audit log with the admin's login.
+`GET /tokens/api/status` answers the version and the number of requests and
+tokens, for monitoring.
+
+### Revocation list
+
+`GET /revoked` on `RevokeListen` answers the ids of the revoked tokens (until
+one day after their expiry) and of the suspended ones, signed with the
+`SignKey`:
+
+```text
+# repudiator-tokend revoked tokens
+#time 1797244355
+#kid k1
+partner-a
+#mac <hex HMAC-SHA256(secret, "revoke|" + everything before this line)>
+```
+
+The proxies fetch it every 60 seconds (see
+[`RepudiatorTokenRevokeURL`](#repudiatortokenrevokeurl)); a revocation is in
+force on all of them after at most about 70 seconds.
+
+### Quotas
+
+With `StatsApi`, the admin can give a token a quota of requests per day or
+calendar month (UTC). Every 5 minutes, the service reads the requests per token
+from statd (`/api/timeseries?by=token`). A token over its quota is suspended
+until the next day or month starts: it is in the revocation list until then,
+the holder and `AdminMail` get a mail with the end of the suspension. Raising
+or removing the quota ends a suspension at once. If statd can't be reached,
+nothing is suspended and an error is logged once until it works again.
+
+### Reminders and renewal
+
+`ReminderDays` before the expiry of a retrieved token, the holder gets a mail
+with a link to a renewal request (valid until 30 days after the expiry). The
+form is prefilled with the values of the token; the request goes to the admin
+without another confirmation and names the token it renews. Approving it
+issues the successor as described above.
+
+### Mail templates
+
+One file per mail and language in `MailTemplates`: `de/` and `en/` for the users
+(the language of the form), `admin/` for `AdminMail`. The first line is
+`Subject: ...`, then an empty line and the text; `{{name}}`, `{{link}}` etc. are
+replaced (see the templates for the variables of each mail). The files are
+configuration files: an upgrade keeps local changes.
+
+| Template            | Sent when                                                  |
+|---------------------|------------------------------------------------------------|
+| `confirm`           | A request was submitted: link to confirm the e-mail address |
+| `approved`          | The request was approved: retrieval link                   |
+| `rejected`          | The request was rejected, with the reason                  |
+| `revoked`           | The token was revoked (if the admin chose to notify)       |
+| `quota`             | The token is suspended over its quota                      |
+| `reminder`          | The token expires soon: renewal link                       |
+| `admin/pending`     | A request was confirmed or a renewal was requested         |
+| `admin/quota`       | A token is suspended over its quota                        |
+
 ## Logging
 
 The module logs reputation decisions through the Apache error log.
@@ -2334,19 +2582,25 @@ Adjust `logpath` for systems where Apache uses a different error-log location.
 │   └── pow_template.c, state_template.c   # generated, not in the repository
 ├── statd/                      # statistics server repudiator-statd (make -C statd)
 ├── dashboard/                  # dashboard of repudiator-statd (TypeScript, SCSS; npm run dashboard)
+├── tokend/                     # token self-service repudiator-tokend (make -C tokend)
+│   └── web/                    # its pages (TypeScript, SCSS; npm run tokend)
 ├── templates/                  # POW and state pages (TypeScript, SCSS), hexembed.js
 ├── conf/
 │   ├── mod_repudiator.conf     # example configuration
 │   ├── repudiator-statd.conf   # example configuration of the statistics server
-│   └── repudiator-statd-httpd.conf   # Apache in front of the dashboard
+│   ├── repudiator-statd-httpd.conf   # Apache in front of the dashboard
+│   ├── repudiator-tokend.conf  # example configuration of the token self-service
+│   ├── repudiator-tokend-httpd.conf  # Apache in front of its pages
+│   └── tokend-mail/            # its mail templates
 ├── packaging/
-│   ├── rpm/                    # mod_repudiator.spec, mod_repudiator-selinux.spec, repudiator-statd.spec
-│   ├── debian/                 # Debian packaging (libapache2-mod-repudiator, repudiator-statd), see .github/workflows/deb_build.sh
+│   ├── rpm/                    # mod_repudiator.spec, mod_repudiator-selinux.spec, repudiator-statd.spec, repudiator-tokend.spec
+│   ├── debian/                 # Debian packaging (libapache2-mod-repudiator, repudiator-statd, repudiator-tokend), see .github/workflows/deb_build.sh
 │   ├── systemd/
-│   │   └── repudiator-statd.service
+│   │   ├── repudiator-statd.service
+│   │   └── repudiator-tokend.service
 │   └── selinux/
-│       ├── repudiator.te       # SELinux policy module: daemon ports, repudiator-statd domain
-│       └── repudiator.fc       # file contexts of repudiator-statd
+│       ├── repudiator.te       # SELinux policy module: daemon ports, repudiator-statd and repudiator-tokend domains
+│       └── repudiator.fc       # file contexts of repudiator-statd and repudiator-tokend
 ├── tools/
 │   ├── repudiator-token        # creates tokens
 │   └── check_repudiator_stats  # Nagios/Icinga plugin
@@ -2420,6 +2674,10 @@ Anyone who knows a `RepudiatorTokenSecret` can issue tokens: keep the secrets
 out of world readable files, bind tokens to the partner's networks where
 possible and keep their lifetime short. A token is sent in clear text unless the
 connection uses TLS.
+
+The API of `repudiator-tokend` trusts the admin login its web server passes
+(`AdminUserHeader`) from localhost: keep `ApiListen` on localhost, protect the
+admin paths in the web server and don't run untrusted local users on that host.
 
 ## Development
 

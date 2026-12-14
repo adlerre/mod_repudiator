@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    adduser --system --group --quiet --home /var/lib/repudiator-tokend --no-create-home \
+        --gecos "Token self-service of mod_repudiator" repudiator-tokend
+    install -d -o repudiator-tokend -g repudiator-tokend -m 0750 /var/lib/repudiator-tokend
+    # Holds the secrets of the tokens
+    if ! dpkg-statoverride --list /etc/repudiator-tokend.conf >/dev/null; then
+        chown root:repudiator-tokend /etc/repudiator-tokend.conf
+        chmod 0640 /etc/repudiator-tokend.conf
+    fi
+fi
+
+#DEBHELPER#
+
+# Upgrade: restart only if it runs (installation leaves it disabled and stopped)
+if [ "$1" = "configure" ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke try-restart repudiator-tokend.service >/dev/null || true
+fi
+
+exit 0

@@ -16,6 +16,14 @@
 # and the API port (repudiator_statd_api_port_t). httpd_t may connect to the API port, for the ProxyPass in front of
 # the dashboard, whose files are labeled httpd_sys_content_t. The file contexts are in repudiator.fc.
 #
+# The token self-service repudiator-tokend runs in the domain repudiator_tokend_t: it reads its configuration and mail
+# templates (repudiator_tokend_etc_t, holds the token secrets), writes its SQLite database
+# (repudiator_tokend_var_lib_t), binds its API and revocation list ports (repudiator_tokend_port_t), connects to the
+# API of repudiator-statd for the quotas and sends mails through the sendmail of the MTA (domain system_mail_t).
+# httpd_t may connect to repudiator_tokend_port_t: the ProxyPass in front of the pages and the daemon of the module
+# that fetches the revocation list (RepudiatorTokenRevokeURL). The daemon keeps the list in /var/lib/mod_repudiator,
+# labeled httpd_var_lib_t.
+#
 # Build and install (needs selinux-policy-devel):
 #
 #   make -f /usr/share/selinux/devel/Makefile repudiator.pp
@@ -23,12 +31,14 @@
 #   semanage port -a -t repudiator_port_t -p udp <port of RepudiatorPeerListen>
 #   semanage port -a -t repudiator_stats_port_t -p tcp <port of RepudiatorStatsServer, Listen of repudiator-statd>
 #   semanage port -a -t repudiator_statd_api_port_t -p tcp <ApiListen port of repudiator-statd>
+#   semanage port -a -t repudiator_tokend_port_t -p tcp <ApiListen and RevokeListen ports of repudiator-tokend>
 #   restorecon -R /usr/sbin/repudiator-statd /etc/repudiator-statd.conf /var/lib/repudiator-statd \
-#       /usr/share/repudiator-statd
+#       /usr/share/repudiator-statd /usr/sbin/repudiator-tokend /etc/repudiator-tokend.conf /etc/repudiator-tokend \
+#       /var/lib/repudiator-tokend /usr/share/repudiator-tokend /var/lib/mod_repudiator
 #
 # A port that is already labeled (semanage port -l) must be changed with -m instead of -a.
 
-policy_module(repudiator, 1.2.0)
+policy_module(repudiator, 1.3.0)
 
 require {
     type httpd_t;
@@ -92,3 +102,56 @@ logging_send_syslog_msg(repudiator_statd_t)
 
 # ProxyPass of the dashboard to the API
 allow httpd_t repudiator_statd_api_port_t:tcp_socket name_connect;
+
+########################################
+# repudiator-tokend
+
+type repudiator_tokend_t;
+type repudiator_tokend_exec_t;
+init_daemon_domain(repudiator_tokend_t, repudiator_tokend_exec_t)
+
+type repudiator_tokend_etc_t;
+files_config_file(repudiator_tokend_etc_t)
+
+type repudiator_tokend_var_lib_t;
+files_type(repudiator_tokend_var_lib_t)
+
+type repudiator_tokend_port_t;
+corenet_port(repudiator_tokend_port_t)
+
+# libmicrohttpd and the pipe to sendmail
+allow repudiator_tokend_t self:fifo_file rw_fifo_file_perms;
+allow repudiator_tokend_t self:tcp_socket create_stream_socket_perms;
+allow repudiator_tokend_t self:netlink_route_socket create_netlink_socket_perms;
+
+# The configuration and the directory of the mail templates
+files_search_etc(repudiator_tokend_t)
+list_dirs_pattern(repudiator_tokend_t, repudiator_tokend_etc_t, repudiator_tokend_etc_t)
+read_files_pattern(repudiator_tokend_t, repudiator_tokend_etc_t, repudiator_tokend_etc_t)
+
+# SQLite: the database, its -wal and -shm files
+files_search_var_lib(repudiator_tokend_t)
+manage_dirs_pattern(repudiator_tokend_t, repudiator_tokend_var_lib_t, repudiator_tokend_var_lib_t)
+manage_files_pattern(repudiator_tokend_t, repudiator_tokend_var_lib_t, repudiator_tokend_var_lib_t)
+allow repudiator_tokend_t repudiator_tokend_var_lib_t:file map;
+
+allow repudiator_tokend_t repudiator_tokend_port_t:tcp_socket name_bind;
+corenet_tcp_bind_generic_node(repudiator_tokend_t)
+
+# Quotas: the API of repudiator-statd, also on another host
+allow repudiator_tokend_t repudiator_statd_api_port_t:tcp_socket name_connect;
+sysnet_dns_name_resolve(repudiator_tokend_t)
+
+# Mails: sendmail -t -i runs in system_mail_t
+mta_send_mail(repudiator_tokend_t)
+
+dev_read_urand(repudiator_tokend_t)
+dev_read_sysfs(repudiator_tokend_t)
+kernel_read_system_state(repudiator_tokend_t)
+files_read_etc_files(repudiator_tokend_t)
+miscfiles_read_localization(repudiator_tokend_t)
+sysnet_read_config(repudiator_tokend_t)
+logging_send_syslog_msg(repudiator_tokend_t)
+
+# ProxyPass of the pages to the API, and the revocation list for the daemon of the module
+allow httpd_t repudiator_tokend_port_t:tcp_socket name_connect;

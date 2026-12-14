@@ -1,6 +1,7 @@
 #!/usr/bin/make -f
-# Builds libapache2-mod-repudiator (the module, PCRE2) and repudiator-statd. The source tree must carry the
-# generated templates (src/*_template.c) and the built dashboard (dist/dashboard), see .github/workflows/deb_build.sh.
+# Builds libapache2-mod-repudiator (the module, PCRE2), repudiator-statd and repudiator-tokend. The source tree must
+# carry the generated templates (src/*_template.c), the built dashboard (dist/dashboard) and the built pages of the
+# token self-service (dist/tokend), see .github/workflows/deb_build.sh.
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 
@@ -9,6 +10,7 @@ include /usr/share/dpkg/pkg-info.mk
 MODDIR := $(shell apxs -q LIBEXECDIR)
 MOD := debian/libapache2-mod-repudiator
 STATD := debian/repudiator-statd
+TOKEND := debian/repudiator-tokend
 
 %:
 	dh $@ --with apache2
@@ -20,11 +22,14 @@ override_dh_auto_build:
 	apxs -c -DPCRE2 -DREP_VERSION='"$(DEB_VERSION_UPSTREAM)"' -Wc,"$(CPPFLAGS) $(CFLAGS)" -Wl,"$(LDFLAGS)" \
 		-lmaxminddb -lpcre2-8 src/mod_repudiator.c
 	$(MAKE) -C statd VERSION=$(DEB_VERSION_UPSTREAM)
+	$(MAKE) -C tokend VERSION=$(DEB_VERSION_UPSTREAM)
 	# Debian layout: LoadModule in repudiator.load, the rest in repudiator.conf (a2enmod repudiator)
 	echo "LoadModule repudiator_module $(MODDIR)/mod_repudiator.so" > debian/repudiator.load
 	grep -v '^LoadModule' conf/mod_repudiator.conf | sed 's|/etc/httpd/|/etc/apache2/|g' > debian/repudiator.conf
 	sed -e 's|^# /etc/httpd/conf\.d/, |# /etc/apache2/conf-available/, enable it and mod_proxy_http\n#\n#   a2enmod proxy_http \&\& a2enconf repudiator-statd-httpd\n#\n# |' \
 		-e 's|/etc/httpd/|/etc/apache2/|g' conf/repudiator-statd-httpd.conf > debian/repudiator-statd-httpd.conf
+	sed -e 's|^# /etc/httpd/conf\.d/, |# /etc/apache2/conf-available/, enable it, mod_proxy_http and mod_headers\n#\n#   a2enmod proxy_http headers \&\& a2enconf repudiator-tokend-httpd\n#\n# |' \
+		-e 's|/etc/httpd/|/etc/apache2/|g' conf/repudiator-tokend-httpd.conf > debian/repudiator-tokend-httpd.conf
 
 override_dh_auto_install:
 	install -D -m 644 src/.libs/mod_repudiator.so $(MOD)$(MODDIR)/mod_repudiator.so
@@ -35,20 +40,34 @@ override_dh_auto_install:
 	cp -r dist/dashboard/. $(STATD)/usr/share/repudiator-statd/dashboard/
 	find $(STATD)/usr/share/repudiator-statd/dashboard -type d -exec chmod 755 {} +
 	find $(STATD)/usr/share/repudiator-statd/dashboard -type f -exec chmod 644 {} +
+	install -D -m 755 tokend/repudiator-tokend $(TOKEND)/usr/sbin/repudiator-tokend
+	install -D -m 640 conf/repudiator-tokend.conf $(TOKEND)/etc/repudiator-tokend.conf
+	install -D -m 644 packaging/systemd/repudiator-tokend.service $(TOKEND)/usr/lib/systemd/system/repudiator-tokend.service
+	for d in de en admin; do \
+		install -d -m 755 $(TOKEND)/etc/repudiator-tokend/mail/$$d && \
+		install -m 644 conf/tokend-mail/$$d/*.txt $(TOKEND)/etc/repudiator-tokend/mail/$$d/; \
+	done
+	install -d -m 755 $(TOKEND)/usr/share/repudiator-tokend/web
+	cp -r dist/tokend/. $(TOKEND)/usr/share/repudiator-tokend/web/
+	find $(TOKEND)/usr/share/repudiator-tokend/web -type d -exec chmod 755 {} +
+	find $(TOKEND)/usr/share/repudiator-tokend/web -type f -exec chmod 644 {} +
 
 override_dh_auto_test:
 	statd/repudiator-statd -v
+	tokend/repudiator-tokend -v
 
-# Like the RPM: neither enabled nor started on installation (the secrets of the nodes have to be configured first),
+# Like the RPM: neither enabled nor started on installation (the secrets have to be configured first),
 # restarted on upgrades if it runs (postinst), stopped on removal (prerm)
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start --no-stop-on-upgrade
 
-# /etc/repudiator-statd.conf holds the secrets of the nodes: root:repudiator-statd 0640, set in postinst
+# /etc/repudiator-statd.conf and /etc/repudiator-tokend.conf hold secrets: root:<service user> 0640, set in postinst
 override_dh_fixperms:
-	dh_fixperms -X etc/repudiator-statd.conf
+	dh_fixperms -X etc/repudiator-statd.conf -X etc/repudiator-tokend.conf
 
 override_dh_auto_clean:
 	rm -rf src/.libs src/*.lo src/*.la src/*.slo src/*.o
 	$(MAKE) -C statd clean
-	rm -f debian/repudiator.load debian/repudiator.conf debian/repudiator-statd-httpd.conf
+	$(MAKE) -C tokend clean
+	rm -f debian/repudiator.load debian/repudiator.conf debian/repudiator-statd-httpd.conf \
+		debian/repudiator-tokend-httpd.conf

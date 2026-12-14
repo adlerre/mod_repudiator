@@ -1,0 +1,31 @@
+[Unit]
+Description=Token self-service of mod_repudiator
+Documentation=https://github.com/adlerre/mod_repudiator#token-self-service-repudiator-tokend
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=repudiator-tokend
+Group=repudiator-tokend
+ExecStartPre=/usr/sbin/repudiator-tokend -t
+ExecStart=/usr/sbin/repudiator-tokend
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# The mails go through the sendmail of the local MTA, which needs its setuid or setgid bit (postdrop of Postfix,
+# exim4): no NoNewPrivileges= and none of the options that imply it (SystemCallFilter=, RestrictAddressFamilies=,
+# PrivateDevices=, ProtectKernel*=, MemoryDenyWriteExecute=, ...), no CapabilityBoundingSet=, and /var/spool stays
+# writable (ProtectSystem=full, not strict). exim4 delivers local mails from this process, into the home directories
+# of the users as well: ProtectHome=read-only, not yes. On SELinux systems the policy module confines the service.
+StateDirectory=repudiator-tokend
+StateDirectoryMode=0750
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectControlGroups=yes
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

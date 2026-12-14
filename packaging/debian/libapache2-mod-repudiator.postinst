@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+# Cache of the revocation list (RepudiatorTokenRevokeCache), written by the daemon as the Apache user
+if [ "$1" = "configure" ]; then
+    install -d -o www-data -g www-data -m 0750 /var/lib/mod_repudiator
+fi
+
+#DEBHELPER#
+
+exit 0
