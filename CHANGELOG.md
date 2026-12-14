@@ -1,3 +1,16 @@
+# [1.31.0](https://github.com/adlerre/mod_repudiator/compare/v1.30.0...v1.31.0) (2026-12-14)
+
+
+### Features
+
+* admin view and token retrieval in repudiator-tokend ([af42bf2](https://github.com/adlerre/mod_repudiator/commit/af42bf2e42b15665a6fd1d3329e8b312c3c6dd97))
+* packages, systemd unit and SELinux policy for repudiator-tokend ([74df916](https://github.com/adlerre/mod_repudiator/commit/74df91614dc915ba3b0199f06665935d4ab26699))
+* quotas, reminders and renewal requests in repudiator-tokend ([3a14883](https://github.com/adlerre/mod_repudiator/commit/3a14883dd14eb0d59f402f2cfea2756afbd61c26))
+* repudiator-tokend skeleton (configuration, database, token creation, API) ([1edb132](https://github.com/adlerre/mod_repudiator/commit/1edb132f5676b1a1b53bd223e708b6396e565502))
+* revocation list of repudiator-tokend fetched by repudiatord ([77e0b54](https://github.com/adlerre/mod_repudiator/commit/77e0b54b2c1c8cc53407c5ed01d8cd48d5e65ce1))
+* suspend tokens over their quota until the period ends instead of revoking them ([75796e7](https://github.com/adlerre/mod_repudiator/commit/75796e78cac6e0601fd97898f2b096b086f26022))
+* token requests in repudiator-tokend (form, confirmation mail) ([ef64e8c](https://github.com/adlerre/mod_repudiator/commit/ef64e8c2bd6ecb0a6ca1cc23b05653bb8ba7f00f))
+
 # [1.30.0](https://github.com/adlerre/mod_repudiator/compare/v1.29.0...v1.30.0) (2026-12-14)
 
 
