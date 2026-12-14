@@ -4,7 +4,7 @@ Release:        1%{?dist}
 Summary:        Reputation-based limiting/blocking of malicious clients for Apache
 
 Group:          System Environment/Daemons
-License:        GPLv2+
+License:        GPLv3+
 URL:            https://github.com/adlerre/mod_repudiator
 # Created by the workflow: the files of the repository and the generated templates (src/*_template.c)
 Source0:        %{name}-%{version}.tar.gz

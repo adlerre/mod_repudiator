@@ -3,7 +3,7 @@ Version:        0.0.0
 Release:        1%{?dist}
 Summary:        Statistics server and dashboard of mod_repudiator
 
-License:        GPLv2+
+License:        GPLv3+
 URL:            https://github.com/adlerre/mod_repudiator
 # The source tarball of mod_repudiator, created by the workflow; it carries the built dashboard (dist/dashboard)
 Source0:        mod_repudiator-%{version}.tar.gz
