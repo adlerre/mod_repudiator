@@ -1,0 +1,17 @@
+Subject: Your access token is ready
+
+Hello {{name}},
+
+your request for an access token for {{organization}} has been approved.
+
+  Token id:     {{id}}
+  Valid until:  {{expires}}
+
+You can retrieve the token once within {{days}} days with this link:
+
+{{link}}
+
+For security reasons, the token is not part of this e-mail. Keep it safe after
+the retrieval; the link is no longer valid then.
+
+This e-mail was sent automatically.

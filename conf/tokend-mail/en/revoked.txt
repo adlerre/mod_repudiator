@@ -1,0 +1,11 @@
+Subject: Your access token {{id}} has been revoked
+
+Hello {{name}},
+
+the access token {{id}} for {{organization}} has been revoked and is no longer
+valid.
+
+Reason:
+{{reason}}
+
+If you have questions, please reply to this e-mail.

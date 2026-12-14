@@ -18,6 +18,8 @@
 #define TOKEND_MIN_SECRET           32
 #define TOKEND_MAX_KID              32
 #define TOKEND_MAX_PROXIES          8
+#define TOKEND_DEFAULT_TOKEN_HEADER "X-Repudiator-Token"
+#define TOKEND_DEFAULT_ADMIN_HEADER "X-Remote-User"
 
 // A key of the tokens: the same kid and secret as RepudiatorTokenSecret on the proxies
 typedef struct {
@@ -42,6 +44,10 @@ typedef struct {
     int maxOpenPerEmail;         // unconfirmed and pending requests of one e-mail address
     int maxOpenPerIp;            // ... of one client address
     int confirmHours;            // validity of the confirmation link
+    int retrieveDays;            // validity of the retrieval link
+    int tokenDays;               // validity of a new token proposed in the admin view
+    const char *tokenHeader;     // RepudiatorTokenHeader of the proxies, shown on the retrieval page
+    const char *adminHeader;     // header with the login of the admin, set by the web server in front
 } tokend_config_t;
 
 static tokend_config_t tokend_cfg;
@@ -191,6 +197,22 @@ static const char *parseDirective(apr_pool_t *p, char **args, const int argc, co
     if (strcasecmp(key, "ConfirmHours") == 0) {
         return parseInt(value, 1, 720, &tokend_cfg.confirmHours);
     }
+    if (strcasecmp(key, "RetrieveDays") == 0) {
+        return parseInt(value, 1, 90, &tokend_cfg.retrieveDays);
+    }
+    if (strcasecmp(key, "TokenDays") == 0) {
+        return parseInt(value, 1, 3650, &tokend_cfg.tokenDays);
+    }
+    if (strcasecmp(key, "TokenHeader") == 0 || strcasecmp(key, "AdminUserHeader") == 0) {
+        for (const char *c = value; *c != '\0'; ++c) {
+            if (!apr_isalnum(*c) && *c != '-' && *c != '_') {
+                return "invalid header name";
+            }
+        }
+        *(strcasecmp(key, "TokenHeader") == 0 ? &tokend_cfg.tokenHeader : &tokend_cfg.adminHeader) =
+            apr_pstrdup(p, value);
+        return NULL;
+    }
     return "unknown directive";
 }
 
@@ -205,6 +227,10 @@ static const char *loadConfig(apr_pool_t *p, const char *path) {
     tokend_cfg.maxOpenPerEmail = 3;
     tokend_cfg.maxOpenPerIp = 10;
     tokend_cfg.confirmHours = 24;
+    tokend_cfg.retrieveDays = 7;
+    tokend_cfg.tokenDays = 365;
+    tokend_cfg.tokenHeader = TOKEND_DEFAULT_TOKEN_HEADER;
+    tokend_cfg.adminHeader = TOKEND_DEFAULT_ADMIN_HEADER;
 
     FILE *f = fopen(path, "r");
     if (f == NULL) {

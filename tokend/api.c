@@ -82,6 +82,7 @@ static int apiStatus(api_req_t *req, api_buf_t *b) {
 }
 
 #include "request.c"
+#include "admin.c"
 
 // --------------------------------------------------------------------------------------------------------------------
 // Server
@@ -151,6 +152,12 @@ static api_result_t apiHandler(__attribute__((unused)) void *cls, struct MHD_Con
             bufStr(&b, "{\"error\": \"request too large\"}");
             return apiRespond(conn, 413, "application/json", &b); // name differs between libmicrohttpd versions
         }
+        // Only JSON: a form of another site can't send it without a CORS preflight (protection against CSRF)
+        const char *type = MHD_lookup_connection_value(conn, MHD_HEADER_KIND, MHD_HTTP_HEADER_CONTENT_TYPE);
+        if (type == NULL || strncasecmp(type, "application/json", 16) != 0) {
+            bufStr(&b, "{\"error\": \"expected Content-Type: application/json\"}");
+            return apiRespond(conn, MHD_HTTP_UNSUPPORTED_MEDIA_TYPE, "application/json", &b);
+        }
     } else if (*uploadSize != 0) {
         bufStr(&b, "{\"error\": \"GET without a body\"}");
         return apiRespond(conn, MHD_HTTP_BAD_REQUEST, "application/json", &b);
@@ -169,6 +176,26 @@ static api_result_t apiHandler(__attribute__((unused)) void *cls, struct MHD_Con
         status = apiRequest(&req, &b);
     } else if (strcmp(url, "/api/confirm") == 0) {
         status = apiConfirm(&req, &b);
+    } else if (strcmp(url, "/api/retrieve") == 0) {
+        status = apiRetrieve(&req, &b);
+    } else if (strncmp(url, "/api/admin/", 11) == 0) {
+        static const struct {
+            const char *name;
+            int (*handler)(api_req_t *, api_buf_t *);
+        } admin[] = {
+            {"config", adminConfig}, {"requests", adminRequests}, {"tokens", adminTokens}, {"audit", adminAuditLog},
+            {"approve", adminApprove}, {"reject", adminReject}, {"revoke", adminRevoke}, {"link", adminLink},
+            {"renew", adminRenew},
+        };
+        status = MHD_HTTP_NOT_FOUND;
+        req.error = "unknown endpoint";
+        for (size_t i = 0; i < sizeof(admin) / sizeof(admin[0]); ++i) {
+            if (strcmp(url + 11, admin[i].name) == 0) {
+                req.error = NULL;
+                status = admin[i].handler(&req, &b);
+                break;
+            }
+        }
     } else {
         status = MHD_HTTP_NOT_FOUND;
         req.error = "unknown endpoint";

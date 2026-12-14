@@ -1,0 +1,11 @@
+Subject: Ihr Zugangs-Token {{id}} wurde widerrufen
+
+Guten Tag {{name}},
+
+das Zugangs-Token {{id}} für {{organization}} wurde widerrufen und ist ab sofort
+nicht mehr gültig.
+
+Grund:
+{{reason}}
+
+Bei Fragen antworten Sie bitte auf diese E-Mail.

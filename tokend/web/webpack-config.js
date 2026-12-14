@@ -9,6 +9,9 @@ const CssMinimizerPlugin = require("css-minimizer-webpack-plugin");
 const pages = [
     {name: "request", file: "index.html"},
     {name: "confirm", file: "confirm.html"},
+    {name: "retrieve", file: "retrieve.html"},
+    // Protected by the login of the web server in front, as api/admin/; its scripts are one level up
+    {name: "admin", file: "admin/index.html", publicPath: "../"},
 ];
 
 module.exports = {
@@ -49,6 +52,7 @@ module.exports = {
             filename: p.file,
             template: `./src/${p.name}.html`,
             chunks: [p.name],
+            ...(p.publicPath ? {publicPath: p.publicPath} : {}),
         })),
         new MiniCssExtractPlugin({filename: "[name].css"}),
     ],

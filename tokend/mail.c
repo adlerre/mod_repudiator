@@ -23,7 +23,7 @@
 static const char *const mail_langs[] = {"de", "en"};
 
 // Names of the templates per language, and of the admin templates; all must exist at the start
-static const char *const mail_user_templates[] = {"confirm"};
+static const char *const mail_user_templates[] = {"confirm", "approved", "rejected", "revoked"};
 static const char *const mail_admin_templates[] = {"pending"};
 
 // A template: the subject and the text

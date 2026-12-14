@@ -1,0 +1,18 @@
+Subject: Ihr Zugangs-Token ist bereit
+
+Guten Tag {{name}},
+
+Ihr Antrag auf ein Zugangs-Token für {{organization}} wurde genehmigt.
+
+  Token-ID:    {{id}}
+  Gültig bis:  {{expires}}
+
+Sie können das Token innerhalb von {{days}} Tagen einmalig über diesen Link
+abrufen:
+
+{{link}}
+
+Das Token steht aus Sicherheitsgründen nicht in dieser E-Mail. Bewahren Sie es
+nach dem Abruf sicher auf; der Link ist danach nicht mehr gültig.
+
+Diese E-Mail wurde automatisch erstellt.
