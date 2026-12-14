@@ -113,6 +113,7 @@ jobs:
           cd mod_repudiator 
           npm run build
           npm run dashboard
+          npm run tokend
           popd
 
       - name: Build Includes
@@ -126,22 +127,25 @@ jobs:
         run: |
           VERSION="${{ steps.vars.outputs.sha_short }}"
           SPECS=mod_repudiator/packaging/rpm
-          sed -i "s/0.0.0/$VERSION/g" $SPECS/mod_repudiator.spec $SPECS/mod_repudiator-selinux.spec $SPECS/repudiator-statd.spec
+          sed -i "s/0.0.0/$VERSION/g" $SPECS/mod_repudiator.spec $SPECS/mod_repudiator-selinux.spec $SPECS/repudiator-statd.spec $SPECS/repudiator-tokend.spec
           mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md $SPECS/mod_repudiator.spec
           mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md $SPECS/mod_repudiator-selinux.spec
           mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md $SPECS/repudiator-statd.spec
+          mod_repudiator/.github/workflows/rpm_changelog.sh mod_repudiator/CHANGELOG.md $SPECS/repudiator-tokend.spec
           cat $SPECS/mod_repudiator.spec
-          # Source tarball for all specs: the files of the repository, the generated templates and the dashboard
+          # Source tarball for all specs: the files of the repository, the generated templates, the dashboard and the pages of tokend
           mkdir -p rpm-sources rpm-stage
           git -C mod_repudiator archive --prefix=mod_repudiator-$VERSION/ HEAD | tar -x -C rpm-stage
           cp mod_repudiator/src/pow_template.c mod_repudiator/src/state_template.c rpm-stage/mod_repudiator-$VERSION/src/
           mkdir -p rpm-stage/mod_repudiator-$VERSION/dist
           cp -r mod_repudiator/dist/dashboard rpm-stage/mod_repudiator-$VERSION/dist/
+          cp -r mod_repudiator/dist/tokend rpm-stage/mod_repudiator-$VERSION/dist/
           tar -czf rpm-sources/mod_repudiator-$VERSION.tar.gz -C rpm-stage mod_repudiator-$VERSION
           mkdir mock
           docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/rpm-sources:/root/rpm-sources -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/module --spec /root/mod_repudiator/packaging/rpm/mod_repudiator.spec --sources /root/rpm-sources"
           docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/rpm-sources:/root/rpm-sources -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/selinux --spec /root/mod_repudiator/packaging/rpm/mod_repudiator-selinux.spec --sources /root/rpm-sources"
           docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/rpm-sources:/root/rpm-sources -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/statd --spec /root/mod_repudiator/packaging/rpm/repudiator-statd.spec --sources /root/rpm-sources"
+          docker run --privileged --cap-add=SYS_ADMIN -t --rm -v $PWD/mod_repudiator:/root/mod_repudiator -v $PWD/rpm-sources:/root/rpm-sources -v $PWD/mock:/var/lib/mock mock:latest sh -c "mock -r rocky+epel-${{ matrix.version }}-x86_64 --resultdir /var/lib/mock/tokend --spec /root/mod_repudiator/packaging/rpm/repudiator-tokend.spec --sources /root/rpm-sources"
 
       - name: Upload RPM
         uses: actions/upload-artifact@v6
@@ -151,6 +155,7 @@ jobs:
             mock/module/mod_repudiator*.rpm
             mock/selinux/mod_repudiator-selinux*.rpm
             mock/statd/repudiator-statd*.rpm
+            mock/tokend/repudiator-tokend*.rpm
           if-no-files-found: error
 
   #########################################################################################
@@ -194,6 +199,7 @@ jobs:
           cd mod_repudiator
           npm run build
           npm run dashboard
+          npm run tokend
           popd
 
       - name: Build Includes
@@ -206,12 +212,13 @@ jobs:
       - name: Build DEB
         run: |
           VERSION="0.0.0+git${{ steps.vars.outputs.sha_short }}"
-          # Source tree as for the RPMs: the files of the repository, the generated templates and the dashboard
+          # Source tree as for the RPMs: the files of the repository, the generated templates, the dashboard and the pages of tokend
           mkdir -p deb-build
           git -C mod_repudiator archive --prefix=mod-repudiator-$VERSION/ HEAD | tar -x -C deb-build
           cp mod_repudiator/src/pow_template.c mod_repudiator/src/state_template.c deb-build/mod-repudiator-$VERSION/src/
           mkdir -p deb-build/mod-repudiator-$VERSION/dist
           cp -r mod_repudiator/dist/dashboard deb-build/mod-repudiator-$VERSION/dist/
+          cp -r mod_repudiator/dist/tokend deb-build/mod-repudiator-$VERSION/dist/
           docker run --rm -v $PWD/deb-build:/build ${{ matrix.dist.image }} \
             sh /build/mod-repudiator-$VERSION/.github/workflows/deb_build.sh /build/mod-repudiator-$VERSION $VERSION
           ls -la deb-build
@@ -223,6 +230,7 @@ jobs:
           path: |
             deb-build/libapache2-mod-repudiator_*.deb
             deb-build/repudiator-statd_*.deb
+            deb-build/repudiator-tokend_*.deb
           if-no-files-found: error
 
   #########################################################################################

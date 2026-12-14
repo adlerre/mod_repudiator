@@ -1,9 +1,10 @@
 #!/bin/sh
-# Builds the Debian packages (libapache2-mod-repudiator, repudiator-statd) inside a Debian/Ubuntu container.
+# Builds the Debian packages (libapache2-mod-repudiator, repudiator-statd, repudiator-tokend) inside a Debian/Ubuntu
+# container.
 #
 #   deb_build.sh <source dir> <version>
 #
-# The source dir is the staged tree of the RPM build (repository, generated templates, dist/dashboard); the
+# The source dir is the staged tree of the RPM build (repository, generated templates, dist/dashboard, dist/tokend); the
 # packages are written next to it. The Debian revision carries the distribution (1.29.0-1~debian13,
 # 1.29.0-1~ubuntu24.04), so the packages of the distributions can be told apart.
 set -eu
