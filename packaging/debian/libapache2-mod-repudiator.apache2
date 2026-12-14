@@ -1,0 +1,2 @@
+mod debian/repudiator.load
+mod debian/repudiator.conf

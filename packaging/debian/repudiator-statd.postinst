@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    adduser --system --group --quiet --home /var/lib/repudiator-statd --no-create-home \
+        --gecos "Statistics server of mod_repudiator" repudiator-statd
+    install -d -o repudiator-statd -g repudiator-statd -m 0750 /var/lib/repudiator-statd
+    # Holds the secrets of the nodes
+    if ! dpkg-statoverride --list /etc/repudiator-statd.conf >/dev/null; then
+        chown root:repudiator-statd /etc/repudiator-statd.conf
+        chmod 0640 /etc/repudiator-statd.conf
+    fi
+fi
+
+#DEBHELPER#
+
+# Upgrade: restart only if it runs (installation leaves it disabled and stopped)
+if [ "$1" = "configure" ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke try-restart repudiator-statd.service >/dev/null || true
+fi
+
+exit 0

@@ -1,0 +1,54 @@
+#!/usr/bin/make -f
+# Builds libapache2-mod-repudiator (the module, PCRE2) and repudiator-statd. The source tree must carry the
+# generated templates (src/*_template.c) and the built dashboard (dist/dashboard), see .github/workflows/deb_build.sh.
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+include /usr/share/dpkg/pkg-info.mk
+
+MODDIR := $(shell apxs -q LIBEXECDIR)
+MOD := debian/libapache2-mod-repudiator
+STATD := debian/repudiator-statd
+
+%:
+	dh $@ --with apache2
+
+# CMakeLists.txt is for the IDE only: no configure step
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	apxs -c -DPCRE2 -DREP_VERSION='"$(DEB_VERSION_UPSTREAM)"' -Wc,"$(CPPFLAGS) $(CFLAGS)" -Wl,"$(LDFLAGS)" \
+		-lmaxminddb -lpcre2-8 src/mod_repudiator.c
+	$(MAKE) -C statd VERSION=$(DEB_VERSION_UPSTREAM)
+	# Debian layout: LoadModule in repudiator.load, the rest in repudiator.conf (a2enmod repudiator)
+	echo "LoadModule repudiator_module $(MODDIR)/mod_repudiator.so" > debian/repudiator.load
+	grep -v '^LoadModule' conf/mod_repudiator.conf | sed 's|/etc/httpd/|/etc/apache2/|g' > debian/repudiator.conf
+	sed -e 's|^# /etc/httpd/conf\.d/, |# /etc/apache2/conf-available/, enable it and mod_proxy_http\n#\n#   a2enmod proxy_http \&\& a2enconf repudiator-statd-httpd\n#\n# |' \
+		-e 's|/etc/httpd/|/etc/apache2/|g' conf/repudiator-statd-httpd.conf > debian/repudiator-statd-httpd.conf
+
+override_dh_auto_install:
+	install -D -m 644 src/.libs/mod_repudiator.so $(MOD)$(MODDIR)/mod_repudiator.so
+	install -D -m 755 statd/repudiator-statd $(STATD)/usr/sbin/repudiator-statd
+	install -D -m 640 conf/repudiator-statd.conf $(STATD)/etc/repudiator-statd.conf
+	install -D -m 644 packaging/systemd/repudiator-statd.service $(STATD)/usr/lib/systemd/system/repudiator-statd.service
+	install -d -m 755 $(STATD)/usr/share/repudiator-statd/dashboard
+	cp -r dist/dashboard/. $(STATD)/usr/share/repudiator-statd/dashboard/
+	find $(STATD)/usr/share/repudiator-statd/dashboard -type d -exec chmod 755 {} +
+	find $(STATD)/usr/share/repudiator-statd/dashboard -type f -exec chmod 644 {} +
+
+override_dh_auto_test:
+	statd/repudiator-statd -v
+
+# Like the RPM: neither enabled nor started on installation (the secrets of the nodes have to be configured first),
+# restarted on upgrades if it runs (postinst), stopped on removal (prerm)
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --no-stop-on-upgrade
+
+# /etc/repudiator-statd.conf holds the secrets of the nodes: root:repudiator-statd 0640, set in postinst
+override_dh_fixperms:
+	dh_fixperms -X etc/repudiator-statd.conf
+
+override_dh_auto_clean:
+	rm -rf src/.libs src/*.lo src/*.la src/*.slo src/*.o
+	$(MAKE) -C statd clean
+	rm -f debian/repudiator.load debian/repudiator.conf debian/repudiator-statd-httpd.conf
