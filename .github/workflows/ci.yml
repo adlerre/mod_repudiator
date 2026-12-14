@@ -3,54 +3,6 @@ name: mod_repudiator CI
 on: [ push, pull_request ]
 
 jobs:
-  build-ubuntu:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        build: [ regex, pcre2 ]
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Set Variables
-        id: vars
-        run: |
-          echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-          echo "branch=$(echo ${{ github.ref_name }} | tr / __)" >> $GITHUB_OUTPUT
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
-
-      - name: Install dependencies
-        run: npm install --force
-
-      - name: Build Templates
-        run: npm run build
-
-      - name: Build Includes
-        run: npm run pow_template && npm run state_template
-
-      - name: Install dependencies
-        run: |
-          sudo apt update
-          sudo apt -y install gcc apache2-dev libmaxminddb-dev libpcre2-dev
-
-      - if: ${{ matrix.build == 'regex' }}
-        name: Build module
-        run: apxs -c -DREP_VERSION='"${{ steps.vars.outputs.branch }} (${{ steps.vars.outputs.sha_short }})"' -lmaxminddb src/mod_repudiator.c
-
-      - if: ${{ matrix.build == 'pcre2' }}
-        name: Build module
-        run: apxs -c -DPCRE2 -DREP_VERSION='"${{ steps.vars.outputs.branch }} (${{ steps.vars.outputs.sha_short }})"' -lmaxminddb -lpcre2-8 src/mod_repudiator.c
-
-      - name: Update generated-files cache on every commit
-        uses: actions/cache@v5
-        with:
-          path: |
-            src/.libs/mod_repudiator.so
-          key: generated-files-${{ github.run_id }}-ubuntu-${{ matrix.build }}
-          restore-keys: generated-files
-
   build-rocky:
     runs-on: ubuntu-latest
     strategy:
@@ -202,53 +154,80 @@ jobs:
           if-no-files-found: error
 
   #########################################################################################
-  ## Build Package
+  ## Build DEBs
   #########################################################################################
-  package-ubuntu:
+  deb:
     runs-on: ubuntu-latest
-    needs: build-ubuntu
     strategy:
       matrix:
-        build: [ regex, pcre2 ]
+        dist:
+          - { name: debian13, image: "debian:trixie" }
+          - { name: ubuntu24.04, image: "ubuntu:noble" }
     steps:
       - uses: actions/checkout@v6
-
-      - name: Update generated-files cache on every commit
-        uses: actions/cache@v5
         with:
-          path: |
-            src/.libs/mod_repudiator.so
-          key: generated-files-${{ github.run_id }}-ubuntu-${{ matrix.build }}
-          restore-keys: generated-files
-
-      - name: Update package cache on every commit
-        uses: actions/cache@v5
-        with:
-          path: package
-          key: package-${{ github.run_id }}-ubuntu-${{ matrix.build }}
-          restore-keys: package
+          path: mod_repudiator
 
       - name: Set Variables
         id: vars
         run: |
+          pushd .
+          cd mod_repudiator
           echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
           echo "branch=$(echo ${{ github.ref_name }} | tr / __)" >> $GITHUB_OUTPUT
+          popd
 
-      - name: Prepare package*.zip artifact
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Install dependencies
         run: |
-          rm -rf package
-          mkdir -p package
-          rm -rf package/*.zip
-          cp -f "src/.libs/mod_repudiator.so" "package/mod_repudiator.so"
-          cp -f "conf/mod_repudiator.conf" "package/mod_repudiator.conf"
-          cd ./package
+          pushd .
+          cd mod_repudiator
+          npm install --force
+          popd
 
-      - name: Upload package.zip artifact
+      - name: Build Templates
+        run: |
+          pushd .
+          cd mod_repudiator
+          npm run build
+          npm run dashboard
+          popd
+
+      - name: Build Includes
+        run: |
+          pushd .
+          cd mod_repudiator
+          npm run pow_template && npm run state_template
+          popd
+
+      - name: Build DEB
+        run: |
+          VERSION="0.0.0+git${{ steps.vars.outputs.sha_short }}"
+          # Source tree as for the RPMs: the files of the repository, the generated templates and the dashboard
+          mkdir -p deb-build
+          git -C mod_repudiator archive --prefix=mod-repudiator-$VERSION/ HEAD | tar -x -C deb-build
+          cp mod_repudiator/src/pow_template.c mod_repudiator/src/state_template.c deb-build/mod-repudiator-$VERSION/src/
+          mkdir -p deb-build/mod-repudiator-$VERSION/dist
+          cp -r mod_repudiator/dist/dashboard deb-build/mod-repudiator-$VERSION/dist/
+          docker run --rm -v $PWD/deb-build:/build ${{ matrix.dist.image }} \
+            sh /build/mod-repudiator-$VERSION/.github/workflows/deb_build.sh /build/mod-repudiator-$VERSION $VERSION
+          ls -la deb-build
+
+      - name: Upload DEB
         uses: actions/upload-artifact@v6
         with:
-          name: "mod_repudiator-ubuntu-${{ matrix.build }}-${{ steps.vars.outputs.branch }}_(${{ steps.vars.outputs.sha_short }})"
-          path: ./package
+          name: mod_repudiator-${{ matrix.dist.name }}-amd64-debs
+          path: |
+            deb-build/libapache2-mod-repudiator_*.deb
+            deb-build/repudiator-statd_*.deb
+          if-no-files-found: error
 
+  #########################################################################################
+  ## Build Package
+  #########################################################################################
   package-rocky:
     runs-on: ubuntu-latest
     needs: build-rocky

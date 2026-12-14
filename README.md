@@ -144,6 +144,28 @@ clients reporting WebDriver/headless operation, disabled cookies, zero
 hardware concurrency, a `0x0` screen resolution or zero colour depth are
 rejected by the POW validation path.
 
+## Packages
+
+Every release on GitHub carries packages of the module and of the statistics
+server [repudiator-statd](#statistics-server-repudiator-statd), built with
+PCRE2:
+
+| Distribution     | Release asset                          | Packages                                                                                 |
+|------------------|----------------------------------------|------------------------------------------------------------------------------------------|
+| Rocky Linux 8, 9 | `*.el8.*.rpm`, `*.el9.*.rpm`           | `mod_repudiator`, `mod_repudiator-selinux`, `repudiator-statd` (need EPEL)               |
+| Debian 13        | `*~debian13_amd64.deb`                 | `libapache2-mod-repudiator`, `repudiator-statd`                                          |
+| Ubuntu 24.04     | `*~ubuntu24.04_amd64.deb`              | `libapache2-mod-repudiator`, `repudiator-statd`                                          |
+
+On Debian and Ubuntu the module is enabled on installation (`a2enmod
+repudiator`); its configuration is `/etc/apache2/mods-available/repudiator.conf`:
+
+```bash
+apt install ./libapache2-mod-repudiator_<version>-1~debian13_amd64.deb
+apache2ctl -t && systemctl reload apache2
+```
+
+The RPM installs it as `/etc/httpd/conf.d/mod_repudiator.conf`.
+
 ## Requirements
 
 The following development packages are required:
@@ -1250,8 +1272,8 @@ requests.
 
 Tokens are stateless and signed with HMAC-SHA256: every node with the same
 secret accepts them, without a database. They can be issued by a self-service
-application or with the script `tools/repudiator-token` (installed by the RPM
-as `/usr/sbin/repudiator-token`; it needs `openssl`).
+application or with the script `tools/repudiator-token` (installed by the
+packages as `/usr/sbin/repudiator-token`; it needs `openssl`).
 
 The feature is **disabled by default**. It is enabled by
 `RepudiatorTokenSecret`.
@@ -1929,12 +1951,14 @@ It is a standalone service and can run on any host the nodes can reach.
 
 ### Installation
 
-The RPM `repudiator-statd` (Rocky Linux 8 and 9; needs EPEL and, for
-libmicrohttpd, CRB or PowerTools) installs the server, a systemd unit and the
-dashboard:
+The package `repudiator-statd` (RPM for Rocky Linux 8 and 9, needs EPEL and,
+for libmicrohttpd, CRB or PowerTools; DEB for Debian 13 and Ubuntu 24.04, see
+[Packages](#packages)) installs the server, a systemd unit and the dashboard.
+It neither enables nor starts the server, the nodes have to be configured
+first:
 
 ```sh
-dnf install repudiator-statd
+dnf install repudiator-statd           # or: apt install ./repudiator-statd_<version>-1~debian13_amd64.deb
 vi /etc/repudiator-statd.conf          # one Node line per node
 repudiator-statd -t                    # check the configuration
 systemctl enable --now repudiator-statd
@@ -1955,7 +1979,8 @@ system call filter. It checks the configuration before the start (`-t`) and
 restarts the server after a failure. A `Database` outside
 `/var/lib/repudiator-statd` needs `ReadWritePaths=` in a drop-in
 (`systemctl edit repudiator-statd`). Open the `Listen` port for the nodes in
-the firewall, e.g. `firewall-cmd --permanent --add-port=9600/tcp`.
+the firewall, e.g. `firewall-cmd --permanent --add-port=9600/tcp`. An upgrade
+restarts a running server.
 
 #### SELinux of repudiator-statd
 
@@ -2151,7 +2176,7 @@ npm install
 npm run dashboard
 ```
 
-The RPM `repudiator-statd` ships the built files in
+The package `repudiator-statd` ships the built files in
 `/usr/share/repudiator-statd/dashboard` and the Apache configuration below as
 `/usr/share/doc/repudiator-statd/repudiator-statd-httpd.conf`.
 
@@ -2287,6 +2312,7 @@ Adjust `logpath` for systems where Apache uses a different error-log location.
 │   └── repudiator-statd-httpd.conf   # Apache in front of the dashboard
 ├── packaging/
 │   ├── rpm/                    # mod_repudiator.spec, mod_repudiator-selinux.spec, repudiator-statd.spec
+│   ├── debian/                 # Debian packaging (libapache2-mod-repudiator, repudiator-statd), see .github/workflows/deb_build.sh
 │   ├── systemd/
 │   │   └── repudiator-statd.service
 │   └── selinux/

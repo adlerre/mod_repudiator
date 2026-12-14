@@ -1,0 +1,36 @@
+Source: mod-repudiator
+Section: httpd
+Priority: optional
+Maintainer: René Adler <rene.adler@uni-jena.de>
+Build-Depends: debhelper-compat (= 13),
+               dh-apache2,
+               apache2-dev,
+               libmaxminddb-dev,
+               libpcre2-dev,
+               libapr1-dev,
+               libsqlite3-dev (>= 3.25),
+               libmicrohttpd-dev (>= 0.9.59),
+               pkgconf
+Standards-Version: 4.7.0
+Homepage: https://github.com/adlerre/mod_repudiator
+Rules-Requires-Root: no
+
+Package: libapache2-mod-repudiator
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, openssl
+Description: Reputation-based limiting/blocking of malicious clients for Apache
+ mod_repudiator rates every client by the reputation of its address, network,
+ ASN, country, User-Agent and requested paths and limits or blocks the ones
+ below the configured thresholds. It includes the repudiator-token tool for
+ the tokens of external services.
+
+Package: repudiator-statd
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, adduser
+Description: Statistics server and dashboard of mod_repudiator
+ Receives the signed statistics batches of the mod_repudiator nodes
+ (RepudiatorStatsServer, RepudiatorStatsSecret), stores raw events and
+ aggregates in SQLite and serves them through an HTTP API on localhost. The
+ dashboard in /usr/share/repudiator-statd/dashboard is served by a web server
+ in front of it, which also does TLS and the login; see
+ /usr/share/doc/repudiator-statd/repudiator-statd-httpd.conf.
