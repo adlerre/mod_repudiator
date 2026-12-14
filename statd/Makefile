@@ -12,7 +12,7 @@ CPPFLAGS += $(shell $(PKG_CONFIG) --cflags apr-1 sqlite3 libmicrohttpd) -DSTATD_
 LDLIBS += $(shell $(PKG_CONFIG) --libs apr-1 sqlite3 libmicrohttpd)
 
 SOURCES = repudiator-statd.c config.c store.c topk.c aggregate.c receive.c api.c \
-          ../src/sha256.c ../src/hmac.c ../src/stats_batch.c ../src/json.c
+          ../src/sha256.c ../src/hmac.c ../src/stats_batch.c ../src/json.c ../src/api_buf.c
 
 repudiator-statd: $(SOURCES)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ repudiator-statd.c $(LDLIBS)

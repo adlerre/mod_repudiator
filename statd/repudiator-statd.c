@@ -44,6 +44,7 @@
 #include "../src/hmac.c"
 #include "../src/stats_batch.c"
 #include "../src/json.c"
+#include "../src/api_buf.c"
 
 #ifndef STATD_VERSION
 #define STATD_VERSION "dev"
