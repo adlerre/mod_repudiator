@@ -153,14 +153,14 @@ PCRE2:
 | Distribution     | Release asset                          | Packages                                                                                 |
 |------------------|----------------------------------------|------------------------------------------------------------------------------------------|
 | Rocky Linux 8, 9 | `*.el8.*.rpm`, `*.el9.*.rpm`           | `mod_repudiator`, `mod_repudiator-selinux`, `repudiator-statd` (need EPEL)               |
-| Debian 13        | `*~debian13_amd64.deb`                 | `libapache2-mod-repudiator`, `repudiator-statd`                                          |
-| Ubuntu 24.04     | `*~ubuntu24.04_amd64.deb`              | `libapache2-mod-repudiator`, `repudiator-statd`                                          |
+| Debian 13        | `*.debian13_amd64.deb`                 | `libapache2-mod-repudiator`, `repudiator-statd`                                          |
+| Ubuntu 24.04     | `*.ubuntu24.04_amd64.deb`              | `libapache2-mod-repudiator`, `repudiator-statd`                                          |
 
 On Debian and Ubuntu the module is enabled on installation (`a2enmod
 repudiator`); its configuration is `/etc/apache2/mods-available/repudiator.conf`:
 
 ```bash
-apt install ./libapache2-mod-repudiator_<version>-1~debian13_amd64.deb
+apt install ./libapache2-mod-repudiator_<version>-1.debian13_amd64.deb
 apache2ctl -t && systemctl reload apache2
 ```
 
@@ -1958,7 +1958,7 @@ It neither enables nor starts the server, the nodes have to be configured
 first:
 
 ```sh
-dnf install repudiator-statd           # or: apt install ./repudiator-statd_<version>-1~debian13_amd64.deb
+dnf install repudiator-statd           # or: apt install ./repudiator-statd_<version>-1.debian13_amd64.deb
 vi /etc/repudiator-statd.conf          # one Node line per node
 repudiator-statd -t                    # check the configuration
 systemctl enable --now repudiator-statd
