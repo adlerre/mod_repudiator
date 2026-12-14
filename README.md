@@ -1397,6 +1397,35 @@ servers, the file has to be distributed to all of them. Global only.
 RepudiatorTokenRevokeFile /etc/httpd/repudiator-revoked.txt
 ```
 
+#### `RepudiatorTokenRevokeURL`
+
+URL (`http://host[:port]/path`) of the revocation list of `repudiator-tokend`
+(its `RevokeListen`, path `/revoked`). The daemon process repudiatord fetches it
+when httpd starts and then every 60 seconds, in a thread of its own (5 seconds
+timeout per step), so the requests and the peer exchange never wait for it.
+
+The list is plain HTTP, but signed by `repudiator-tokend` with its `SignKey`:
+it is only accepted if that key id and secret are configured with
+`RepudiatorTokenSecret`, and if it is not older than the list already stored
+(no rollback) nor more than 5 minutes ahead of the local clock. A valid list is
+written atomically to `RepudiatorTokenRevokeCache` when its ids change; the
+processes read that file like the revoke file. Both lists apply together.
+
+If the list can't be fetched or is refused, the last one stays in force (also
+after a restart of httpd, through the cache file) and an error is logged once
+until a fetch works again. Allow only the proxy servers to reach the port of the
+list in the firewall. Global only.
+
+```apache
+RepudiatorTokenRevokeURL http://tokens.example.org:9611/revoked
+```
+
+#### `RepudiatorTokenRevokeCache`
+
+File repudiatord keeps the list of `RepudiatorTokenRevokeURL` in. Its directory
+must exist and be writable for the httpd user; httpd doesn't start otherwise.
+Default: `/var/lib/mod_repudiator/revoked-url.txt`. Global only.
+
 #### `RepudiatorTokenSuspend`
 
 Minutes a token is suspended, optionally followed by the ratio (more than `0` up
@@ -1443,7 +1472,7 @@ override it. The effective configuration of a virtual host is built as follows:
 | `RepudiatorStateTemplateFile`, `RepudiatorPOWTemplateFile` | Inherited unless a template was loaded successfully in the virtual host. |
 | `RepudiatorPOWCookiePassphrase` | The virtual-host value if set, otherwise the global value. |
 | `RepudiatorASNDatabase`, `RepudiatorCountryDatabase` | Global only. Always taken from the global configuration; settings in a virtual host are ignored. |
-| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio`, `RepudiatorPeer*`, `RepudiatorEmergencyRate`, `RepudiatorTokenSecret`, `RepudiatorTokenHeader`, `RepudiatorTokenRevokeFile`, `RepudiatorTokenSuspend`, `RepudiatorTokenSuspendStatus` | Global only. Rejected inside a virtual host (configuration error). |
+| `RepudiatorMaxEntries`, `RepudiatorBackendOutageRatio`, `RepudiatorPeer*`, `RepudiatorEmergencyRate`, `RepudiatorTokenSecret`, `RepudiatorTokenHeader`, `RepudiatorTokenRevokeFile`, `RepudiatorTokenRevokeURL`, `RepudiatorTokenRevokeCache`, `RepudiatorTokenSuspend`, `RepudiatorTokenSuspendStatus` | Global only. Rejected inside a virtual host (configuration error). |
 | `RepudiatorEarlyReject`, `RepudiatorMaxConnsPerIP`, `RepudiatorConnLimitReputation`, `RepudiatorSlowReputation` | Inherited unless set in the virtual host. Only effective in the server that accepts the connection (global or first virtual host of an address), see [Connection level protection](#connection-level-protection). |
 | `RepudiatorConnExempt` | Additive: global and virtual-host entries all apply. |
 | `RepudiatorErrorRatio`, `RepudiatorErrorReputation`, `RepudiatorPerBackendSecondReputation` | Inherited unless set in the virtual host. The counters are kept per IP across all virtual hosts. |

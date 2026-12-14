@@ -31,6 +31,8 @@ typedef struct {
     const char *path;
     const char *apiListenName;
     apr_sockaddr_t *apiListen;
+    const char *revokeListenName; // RevokeListen: the revocation list for the proxies, NULL = off
+    apr_sockaddr_t *revokeListen;
     const char *database;
     apr_array_header_t *keys; // tokend_key_t
     const tokend_key_t *signKey; // signs new tokens: SignKey, or the first TokenSecret
@@ -156,6 +158,9 @@ static const char *parseDirective(apr_pool_t *p, char **args, const int argc, co
     const char *value = args[1];
     if (strcasecmp(key, "ApiListen") == 0) {
         return parseListen(p, value, &tokend_cfg.apiListen, &tokend_cfg.apiListenName);
+    }
+    if (strcasecmp(key, "RevokeListen") == 0) {
+        return parseListen(p, value, &tokend_cfg.revokeListen, &tokend_cfg.revokeListenName);
     }
     if (strcasecmp(key, "Database") == 0) {
         tokend_cfg.database = apr_pstrdup(p, value);

@@ -4355,6 +4355,13 @@ static const command_rec configCmds[] = {
     AP_INIT_TAKE1("RepudiatorTokenRevokeFile", setTokenRevokeFile, NULL, RSRC_CONF,
                   "File with the ids of revoked tokens, one per line; reread when it changes"),
 
+    AP_INIT_TAKE1("RepudiatorTokenRevokeURL", setTokenRevokeUrl, NULL, RSRC_CONF,
+                  "http:// URL of the signed revocation list of repudiator-tokend; repudiatord fetches it every minute"),
+
+    AP_INIT_TAKE1("RepudiatorTokenRevokeCache", setTokenRevokeCache, NULL, RSRC_CONF,
+                  "File repudiatord keeps the revocation list of RepudiatorTokenRevokeURL in (default "
+                  DEFAULT_TOKEN_REVOKE_CACHE ")"),
+
     AP_INIT_TAKE123("RepudiatorTokenSuspend", setTokenSuspend, NULL, RSRC_CONF,
                     "Minutes a token is suspended when the share of its responses with a status of "
                     "RepudiatorTokenSuspendStatus exceeds the ratio (default 0.5), from a minimum of responses "
