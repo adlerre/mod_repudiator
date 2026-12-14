@@ -129,9 +129,10 @@ static int emergencyEnabled(void) {
     return repudiator_peer.emergencyRate > 0;
 }
 
-// The daemon runs for the peer exchange, the statistics export, the emergency mode or any of them together
+// The daemon runs for the peer exchange, the statistics export, the emergency mode, the revocation list of
+// repudiator-tokend or any of them together
 static int daemonEnabled(void) {
-    return peersEnabled() || exportEnabled() || emergencyEnabled();
+    return peersEnabled() || exportEnabled() || emergencyEnabled() || tokenRevokeUrlEnabled();
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -1409,6 +1410,22 @@ static void daemonLoop(daemon_ctx_t *ctx) {
     }
 }
 
+#if APR_HAS_THREADS
+// Thread of the daemon that fetches the revocation list: its network I/O (up to TOKEN_REVOKE_URL_TIMEOUT per step)
+// never delays the peer exchange. It only uses its own pool, the configuration and the cache file.
+static void *APR_THREAD_FUNC revokeFetchThread(apr_thread_t *thread, void *data) {
+    server_rec *s = data;
+    apr_pool_t *pool = apr_thread_pool_get(thread);
+    revoke_fetch_t st;
+    initRevokeFetch(&st, pool);
+    for (;;) {
+        revokeFetchOnce(&st, pool, s);
+        apr_sleep(apr_time_from_sec(TOKEN_REVOKE_URL_INTERVAL));
+    }
+    return NULL;
+}
+#endif
+
 // Entry point of the forked daemon process; never returns. It ends with _exit(): exit() could run the cleanups of the
 // inherited pools, which would remove the mutexes and the shared memory still used by the parent and the children.
 static void daemonMain(apr_pool_t *pconf, server_rec *s) {
@@ -1449,10 +1466,28 @@ static void daemonMain(apr_pool_t *pconf, server_rec *s) {
         statsDaemonInit(pool, s);
     }
 
+    if (tokenRevokeUrlEnabled()) {
+#if APR_HAS_THREADS
+        apr_thread_t *thread;
+        apr_threadattr_t *attr;
+        apr_status_t rv = apr_threadattr_create(&attr, pool);
+        if (rv == APR_SUCCESS) {
+            apr_threadattr_detach_set(attr, 1);
+            rv = apr_thread_create(&thread, attr, revokeFetchThread, s, pool);
+        }
+        if (rv != APR_SUCCESS) {
+            ap_log_error(APLOG_MARK, APLOG_CRIT, rv, s, "repudiatord: couldn't start fetching the revocation list");
+        }
+#else
+        ap_log_error(APLOG_MARK, APLOG_CRIT, 0, s, "repudiatord: RepudiatorTokenRevokeURL needs APR with threads");
+#endif
+    }
+
     ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s,
-                 "repudiatord started (pid %d, %d peers, stats server %s, emergency rate %ld)",
+                 "repudiatord started (pid %d, %d peers, stats server %s, emergency rate %ld, revocation list %s)",
                  (int) getpid(), repudiator_peer.numPeers,
-                 exportEnabled() ? repudiator_stats.serverName : "none", repudiator_peer.emergencyRate);
+                 exportEnabled() ? repudiator_stats.serverName : "none", repudiator_peer.emergencyRate,
+                 tokenRevokeUrlEnabled() ? repudiator_token.revokeUrl : "none");
 
     daemonLoop(&ctx);
     _exit(0);

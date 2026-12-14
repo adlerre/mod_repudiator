@@ -176,8 +176,9 @@ int main(int argc, const char *const argv[]) {
         return 1;
     }
     if (testOnly) {
-        printf("%s: OK (%d keys, sign key %s, api %s, database %s)\n", configPath, tokend_cfg.keys->nelts,
-               tokend_cfg.signKey->kid, tokend_cfg.apiListenName, tokend_cfg.database);
+        printf("%s: OK (%d keys, sign key %s, api %s, revocation list %s, database %s)\n", configPath,
+               tokend_cfg.keys->nelts, tokend_cfg.signKey->kid, tokend_cfg.apiListenName,
+               tokend_cfg.revokeListenName != NULL ? tokend_cfg.revokeListenName : "off", tokend_cfg.database);
         return 0;
     }
 

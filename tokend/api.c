@@ -22,6 +22,7 @@ typedef int api_result_t;
 #endif
 
 static struct MHD_Daemon *api_daemon = NULL;
+static struct MHD_Daemon *revoke_daemon = NULL; // RevokeListen
 static apr_pool_t *api_pool = NULL;
 
 typedef struct {
@@ -261,6 +262,8 @@ static struct MHD_Daemon *apiStartDaemon(const apr_sockaddr_t *addr, const char 
     return d;
 }
 
+#include "revoke.c"
+
 static int apiStart(void) {
     apr_pool_create(&api_pool, tokend_pool);
     api_daemon = apiStartDaemon(tokend_cfg.apiListen, tokend_cfg.apiListenName, apiHandler);
@@ -268,6 +271,27 @@ static int apiStart(void) {
         return -1;
     }
     logMsg(LOG_NOTICE, "api listening on %s", tokend_cfg.apiListenName);
+    if (tokend_cfg.revokeListen != NULL) {
+        revoke_daemon = apiStartDaemon(tokend_cfg.revokeListen, tokend_cfg.revokeListenName, revokeHandler);
+        if (revoke_daemon == NULL) {
+            return -1;
+        }
+        logMsg(LOG_NOTICE, "revocation list on %s/revoked", tokend_cfg.revokeListenName);
+    }
+    return 0;
+}
+
+// Adds the sockets of d to the sets and lowers *wait to its timeout; 0 or -1
+static int apiFdset(struct MHD_Daemon *d, fd_set *rs, fd_set *ws, fd_set *es, MHD_socket *max,
+                    apr_interval_time_t *wait) {
+    if (MHD_get_fdset(d, rs, ws, es, max) != MHD_YES) {
+        logMsg(LOG_ERR, "api: can't get the sockets of the HTTP server");
+        return -1;
+    }
+    MHD_UNSIGNED_LONG_LONG mhdTimeout; // milliseconds
+    if (MHD_get_timeout(d, &mhdTimeout) == MHD_YES && (apr_interval_time_t) mhdTimeout * 1000 < *wait) {
+        *wait = (apr_interval_time_t) mhdTimeout * 1000;
+    }
     return 0;
 }
 
@@ -278,14 +302,10 @@ static void apiPoll(const apr_interval_time_t timeout) {
     FD_ZERO(&ws);
     FD_ZERO(&es);
     MHD_socket max = 0;
-    if (MHD_get_fdset(api_daemon, &rs, &ws, &es, &max) != MHD_YES) {
-        logMsg(LOG_ERR, "api: can't get the sockets of the HTTP server");
-        return;
-    }
     apr_interval_time_t wait = timeout;
-    MHD_UNSIGNED_LONG_LONG mhdTimeout; // milliseconds
-    if (MHD_get_timeout(api_daemon, &mhdTimeout) == MHD_YES && (apr_interval_time_t) mhdTimeout * 1000 < wait) {
-        wait = (apr_interval_time_t) mhdTimeout * 1000;
+    if (apiFdset(api_daemon, &rs, &ws, &es, &max, &wait) != 0
+        || (revoke_daemon != NULL && apiFdset(revoke_daemon, &rs, &ws, &es, &max, &wait) != 0)) {
+        return;
     }
     struct timeval tv = {(time_t) (wait / APR_USEC_PER_SEC), (suseconds_t) (wait % APR_USEC_PER_SEC)};
     if (select(max + 1, &rs, &ws, &es, &tv) < 0 && errno != EINTR) {
@@ -293,11 +313,18 @@ static void apiPoll(const apr_interval_time_t timeout) {
         return;
     }
     MHD_run_from_select(api_daemon, &rs, &ws, &es);
+    if (revoke_daemon != NULL) {
+        MHD_run_from_select(revoke_daemon, &rs, &ws, &es);
+    }
 }
 
 static void apiStop(void) {
     if (api_daemon != NULL) {
         MHD_stop_daemon(api_daemon);
         api_daemon = NULL;
+    }
+    if (revoke_daemon != NULL) {
+        MHD_stop_daemon(revoke_daemon);
+        revoke_daemon = NULL;
     }
 }

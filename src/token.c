@@ -26,7 +26,9 @@
 //
 // "id" and "exp" are required, "nets" (the client IP must be in one of them), "damp" and the limits "rate" (requests
 // per second), "burst" and "conc" (concurrent requests) are optional. Tokens are revoked by listing their id in
-// RepudiatorTokenRevokeFile, which is reread when it changes.
+// RepudiatorTokenRevokeFile, which is reread when it changes, or in the revocation list of repudiator-tokend: with
+// RepudiatorTokenRevokeURL, repudiatord fetches it every minute, checks its signature and keeps it in
+// RepudiatorTokenRevokeCache, which the children read like the revoke file. Both lists apply.
 //
 // Included by mod_repudiator.c; uses its types and functions.
 
@@ -44,6 +46,13 @@
 #define TOKEN_ENV_ID                "REPUDIATOR_TOKEN_ID"
 // Seconds between two checks of the modification time of the revoke file (per process)
 #define TOKEN_REVOKE_CHECK_INTERVAL 10
+// RepudiatorTokenRevokeURL: seconds between two fetches, timeout of each network operation, the largest list accepted
+// and the seconds a list may be ahead of the local clock
+#define TOKEN_REVOKE_URL_INTERVAL   60
+#define TOKEN_REVOKE_URL_TIMEOUT    5
+#define TOKEN_REVOKE_URL_MAX_SIZE   (4 * 1024 * 1024)
+#define TOKEN_REVOKE_URL_MAX_SKEW   300
+#define DEFAULT_TOKEN_REVOKE_CACHE  "/var/lib/mod_repudiator/revoked-url.txt"
 #define TOKEN_MAX_LIMIT             1000000
 // Slots of the shared table with the limit counters of the tokens, and the seconds an unused entry is kept
 #define TOKEN_TABLE_ENTRIES         4096
@@ -68,6 +77,12 @@ typedef struct {
     int numSecrets;
     const char *header;
     const char *revokeFile;
+    const char *revokeUrl;     // RepudiatorTokenRevokeURL as configured, NULL = off
+    const char *revokeHost;    // its parts: host (without brackets), port, path and the Host header
+    apr_port_t revokePort;
+    const char *revokePath;
+    const char *revokeHostHeader;
+    const char *revokeCache;   // RepudiatorTokenRevokeCache
     // Automatic suspension: minutes (0 = off), error ratio, minimum responses and the status codes that count
     long suspendMinutes;
     double suspendRatio;
@@ -82,6 +97,7 @@ static token_config_t repudiator_token;
 static void resetTokenConfig(void) {
     memset(&repudiator_token, 0, sizeof(repudiator_token));
     repudiator_token.header = TOKEN_DEFAULT_HEADER;
+    repudiator_token.revokeCache = DEFAULT_TOKEN_REVOKE_CACHE;
     repudiator_token.suspendRatio = DEFAULT_TOKEN_SUSPEND_RATIO;
     repudiator_token.suspendMinRequests = DEFAULT_TOKEN_SUSPEND_MIN;
     repudiator_token.suspendStatus[0] = HTTP_UNAUTHORIZED;
@@ -92,6 +108,10 @@ static void resetTokenConfig(void) {
 
 static int tokensEnabled(void) {
     return repudiator_token.numSecrets > 0;
+}
+
+static int tokenRevokeUrlEnabled(void) {
+    return tokensEnabled() && repudiator_token.revokeUrl != NULL;
 }
 
 // A verified token, kept in the request config for the later phases of the request
@@ -115,10 +135,14 @@ typedef enum {
 static int tokenSuspended(const char *id);
 
 // --------------------------------------------------------------------------------------------------------------------
-// Revoke list (per process, reread when the file changes)
+// Revoke lists (per process, reread when the file changes): RepudiatorTokenRevokeFile and the cache of the revocation
+// list fetched from RepudiatorTokenRevokeURL
 // --------------------------------------------------------------------------------------------------------------------
 
 typedef struct {
+    const char *path;      // NULL: not configured
+    const char *directive; // for the log
+    int optional;          // a missing file is no error until it was read once (the cache before the first fetch)
     apr_pool_t *parent;
     apr_pool_t *pool; // holds ids; replaced on every reload
     apr_hash_t *ids;
@@ -132,6 +156,7 @@ typedef struct {
 } revoke_list_t;
 
 static revoke_list_t repudiator_revoked;
+static revoke_list_t repudiator_revoked_url;
 
 // Reads the revoke file into a new pool; on success the previous list is replaced. Returns APR_SUCCESS or the error.
 static apr_status_t loadRevokeFile(revoke_list_t *list, const apr_finfo_t *finfo) {
@@ -142,7 +167,7 @@ static apr_status_t loadRevokeFile(revoke_list_t *list, const apr_finfo_t *finfo
     }
 
     apr_file_t *f;
-    rv = apr_file_open(&f, repudiator_token.revokeFile, APR_FOPEN_READ | APR_FOPEN_BUFFERED, APR_OS_DEFAULT, pool);
+    rv = apr_file_open(&f, list->path, APR_FOPEN_READ | APR_FOPEN_BUFFERED, APR_OS_DEFAULT, pool);
     if (rv != APR_SUCCESS) {
         apr_pool_destroy(pool);
         return rv;
@@ -193,7 +218,7 @@ static void refreshRevokeList(revoke_list_t *list, const time_t now) {
     list->checked = now;
 
     apr_finfo_t finfo;
-    apr_status_t rv = apr_stat(&finfo, repudiator_token.revokeFile, APR_FINFO_MTIME | APR_FINFO_SIZE, list->parent);
+    apr_status_t rv = apr_stat(&finfo, list->path, APR_FINFO_MTIME | APR_FINFO_SIZE, list->parent);
     if (rv == APR_SUCCESS) {
         if (list->ids != NULL && finfo.mtime == list->mtime && finfo.size == list->size) {
             return;
@@ -203,11 +228,13 @@ static void refreshRevokeList(revoke_list_t *list, const time_t now) {
 
     // On an error the previous list stays in force: a missing file must not make revoked tokens valid again
     if (rv != APR_SUCCESS) {
+        if (list->optional && list->ids == NULL && APR_STATUS_IS_ENOENT(rv)) {
+            return;
+        }
         if (!list->failed) {
             list->failed = 1;
-            ap_log_error(APLOG_MARK, APLOG_ERR, rv, ap_server_conf,
-                         "Couldn't read RepudiatorTokenRevokeFile %s, keeping the previous list",
-                         repudiator_token.revokeFile);
+            ap_log_error(APLOG_MARK, APLOG_ERR, rv, ap_server_conf, "Couldn't read %s %s, keeping the previous list",
+                         list->directive, list->path);
         }
         return;
     }
@@ -216,15 +243,13 @@ static void refreshRevokeList(revoke_list_t *list, const time_t now) {
         list->failed = 0;
     }
     ap_log_error(APLOG_MARK, APLOG_INFO, 0, ap_server_conf, "Loaded %u revoked token ids from %s",
-                 apr_hash_count(list->ids), repudiator_token.revokeFile);
+                 apr_hash_count(list->ids), list->path);
 }
 
-static int tokenRevoked(const char *id) {
-    if (repudiator_token.revokeFile == NULL) {
+static int listRevoked(revoke_list_t *list, const char *id) {
+    if (list->path == NULL) {
         return 0;
     }
-
-    revoke_list_t *list = &repudiator_revoked;
 #if APR_HAS_THREADS
     if (list->mutex != NULL) {
         apr_thread_mutex_lock(list->mutex);
@@ -243,11 +268,35 @@ static int tokenRevoked(const char *id) {
     return revoked;
 }
 
+static int tokenRevoked(const char *id) {
+    return listRevoked(&repudiator_revoked, id) || listRevoked(&repudiator_revoked_url, id);
+}
+
 // Validates the token configuration; the revoke file must exist at startup. Returns OK or an HTTP error that aborts
 // the startup.
 static int initTokens(server_rec *s) {
     if (!tokensEnabled()) {
+        if (repudiator_token.revokeUrl != NULL) {
+            ap_log_error(APLOG_MARK, APLOG_EMERG, 0, s, "RepudiatorTokenRevokeURL needs RepudiatorTokenSecret");
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
         return OK;
+    }
+
+    // The directory of the cache must exist; the file itself is written by repudiatord (as the httpd user)
+    if (repudiator_token.revokeUrl != NULL) {
+        apr_pool_t *p;
+        apr_pool_create(&p, NULL);
+        const char *dir = ap_make_dirstr_parent(p, repudiator_token.revokeCache);
+        apr_finfo_t finfo;
+        const apr_status_t rv = apr_stat(&finfo, dir, APR_FINFO_TYPE, p);
+        if (rv != APR_SUCCESS || finfo.filetype != APR_DIR) {
+            ap_log_error(APLOG_MARK, APLOG_EMERG, rv, s,
+                         "RepudiatorTokenRevokeCache: directory %s not found (writable for the httpd user)", dir);
+            apr_pool_destroy(p);
+            return HTTP_INTERNAL_SERVER_ERROR;
+        }
+        apr_pool_destroy(p);
     }
 
     if (repudiator_token.revokeFile != NULL) {
@@ -267,15 +316,24 @@ static int initTokens(server_rec *s) {
     return OK;
 }
 
-static void childInitTokens(apr_pool_t *p) {
-    memset(&repudiator_revoked, 0, sizeof(repudiator_revoked));
-    repudiator_revoked.parent = p;
+static void childInitList(revoke_list_t *list, apr_pool_t *p, const char *path, const char *directive,
+                          const int optional) {
+    memset(list, 0, sizeof(*list));
+    list->path = path;
+    list->directive = directive;
+    list->optional = optional;
+    list->parent = p;
 #if APR_HAS_THREADS
-    if (repudiator_token.revokeFile != NULL
-        && apr_thread_mutex_create(&repudiator_revoked.mutex, APR_THREAD_MUTEX_DEFAULT, p) != APR_SUCCESS) {
-        repudiator_revoked.mutex = NULL;
+    if (path != NULL && apr_thread_mutex_create(&list->mutex, APR_THREAD_MUTEX_DEFAULT, p) != APR_SUCCESS) {
+        list->mutex = NULL;
     }
 #endif
+}
+
+static void childInitTokens(apr_pool_t *p) {
+    childInitList(&repudiator_revoked, p, repudiator_token.revokeFile, "RepudiatorTokenRevokeFile", 0);
+    childInitList(&repudiator_revoked_url, p, tokenRevokeUrlEnabled() ? repudiator_token.revokeCache : NULL,
+                  "RepudiatorTokenRevokeCache", 1);
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -837,6 +895,290 @@ static void recordTokenResponse(const request_rec *r, const char *id, const int 
 }
 
 // --------------------------------------------------------------------------------------------------------------------
+// Revocation list of repudiator-tokend (fetched by repudiatord in a thread of its own)
+// --------------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    apr_time_t time;  // #time of the newest list accepted: an older one is refused (no rollback)
+    const char *ids;  // the id lines of the cache file, to write it only when they change
+    apr_pool_t *pool; // holds ids
+    int failing;      // the last fetch failed (logged once until it works again)
+} revoke_fetch_t;
+
+static int constantTimeEqual(const char *a, const char *b, const size_t len) {
+    unsigned char diff = 0;
+    for (size_t i = 0; i < len; ++i) {
+        diff |= (unsigned char) (a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+// Checks a revocation list (NUL terminated). Returns NULL and sets *time and *ids (the id lines) if it is valid, the
+// reason otherwise.
+static const char *verifyRevokeList(apr_pool_t *p, const char *list, apr_time_t *time, const char **ids) {
+    // The last line is "#mac <hex>", signed is everything before it
+    const size_t len = strlen(list);
+    if (len == 0 || list[len - 1] != '\n') {
+        return "incomplete";
+    }
+    const char *macLine = list + len - 1;
+    while (macLine > list && macLine[-1] != '\n') {
+        --macLine;
+    }
+    const size_t hexLen = SHA256_BYTES_SIZE * 2;
+    if (strncmp(macLine, "#mac ", 5) != 0 || (size_t) (list + len - 1 - (macLine + 5)) != hexLen) {
+        return "no signature";
+    }
+    const char *signedPart = apr_pstrmemdup(p, list, (apr_size_t) (macLine - list));
+
+    long long t = -1;
+    const char *kid = NULL;
+    char *idLines = apr_palloc(p, strlen(signedPart) + 1);
+    size_t idLen = 0;
+    for (const char *line = signedPart; *line != '\0';) {
+        const char *end = strchr(line, '\n');
+        if (end == NULL) {
+            return "incomplete";
+        }
+        const char *value = apr_pstrmemdup(p, line, (apr_size_t) (end - line));
+        if (strncmp(value, "#time ", 6) == 0 && t < 0) {
+            char *e;
+            t = strtoll(value + 6, &e, 10);
+            if (*e != '\0' || t <= 0) {
+                return "invalid #time";
+            }
+        } else if (strncmp(value, "#kid ", 5) == 0 && kid == NULL) {
+            kid = value + 5;
+        } else if (*value != '#' && *value != '\0') {
+            if (!validTokenChars(value, TOKEN_MAX_ID)) {
+                return "invalid token id";
+            }
+            memcpy(idLines + idLen, line, (size_t) (end - line) + 1);
+            idLen += (size_t) (end - line) + 1;
+        }
+        line = end + 1;
+    }
+    idLines[idLen] = '\0';
+    if (t < 0 || kid == NULL) {
+        return "no #time or #kid";
+    }
+    const char *secret = tokenSecret(kid);
+    if (secret == NULL) {
+        return apr_psprintf(p, "signed with key id '%s', which is not a RepudiatorTokenSecret", kid);
+    }
+
+    const char *msg = apr_pstrcat(p, "revoke|", signedPart, NULL);
+    unsigned char mac[SHA256_BYTES_SIZE];
+    hmacSha256((const unsigned char *) secret, strlen(secret), (const unsigned char *) msg, strlen(msg), mac);
+    char hex[SHA256_BYTES_SIZE * 2 + 1];
+    hexEncode(mac, sizeof(mac), hex);
+    if (!constantTimeEqual(hex, macLine + 5, hexLen)) {
+        return "wrong signature";
+    }
+
+    *time = apr_time_from_sec(t);
+    *ids = idLines;
+    return NULL;
+}
+
+// GETs the list; returns NULL and sets *body, or the reason
+static const char *fetchRevokeList(apr_pool_t *p, const char **body) {
+    apr_sockaddr_t *sa;
+    apr_status_t rv = apr_sockaddr_info_get(&sa, repudiator_token.revokeHost, APR_UNSPEC, repudiator_token.revokePort,
+                                            0, p);
+    if (rv != APR_SUCCESS) {
+        return apr_psprintf(p, "can't resolve %s: %pm", repudiator_token.revokeHost, &rv);
+    }
+    apr_socket_t *sock;
+    rv = apr_socket_create(&sock, sa->family, SOCK_STREAM, APR_PROTO_TCP, p);
+    if (rv == APR_SUCCESS) {
+        apr_socket_timeout_set(sock, apr_time_from_sec(TOKEN_REVOKE_URL_TIMEOUT));
+        rv = apr_socket_connect(sock, sa);
+    }
+    if (rv != APR_SUCCESS) {
+        return apr_psprintf(p, "can't connect: %pm", &rv);
+    }
+
+    const char *req = apr_psprintf(p, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: repudiatord\r\n"
+                                      "Connection: close\r\n\r\n", repudiator_token.revokePath,
+                                   repudiator_token.revokeHostHeader);
+    apr_size_t n = strlen(req);
+    rv = apr_socket_send(sock, req, &n);
+    if (rv != APR_SUCCESS) {
+        apr_socket_close(sock);
+        return apr_psprintf(p, "can't send the request: %pm", &rv);
+    }
+
+    // The whole answer up to the end of the connection
+    apr_size_t cap = 16384;
+    apr_size_t len = 0;
+    char *buf = malloc(cap + 1);
+    if (buf == NULL) {
+        apr_socket_close(sock);
+        return "out of memory";
+    }
+    for (;;) {
+        if (len == cap) {
+            if (cap >= TOKEN_REVOKE_URL_MAX_SIZE) {
+                free(buf);
+                apr_socket_close(sock);
+                return "the list is too large";
+            }
+            cap *= 2;
+            char *grown = realloc(buf, cap + 1);
+            if (grown == NULL) {
+                free(buf);
+                apr_socket_close(sock);
+                return "out of memory";
+            }
+            buf = grown;
+        }
+        n = cap - len;
+        rv = apr_socket_recv(sock, buf + len, &n);
+        len += n;
+        if (rv != APR_SUCCESS) {
+            break;
+        }
+    }
+    apr_socket_close(sock);
+    if (!APR_STATUS_IS_EOF(rv)) {
+        free(buf);
+        return apr_psprintf(p, "can't read the answer: %pm", &rv);
+    }
+    buf[len] = '\0';
+    const char *answer = apr_pstrmemdup(p, buf, len);
+    const int hasNul = strlen(buf) != len;
+    free(buf);
+    if (hasNul) {
+        return "invalid answer";
+    }
+
+    int status = 0;
+    if (sscanf(answer, "HTTP/1.%*d %d", &status) != 1) {
+        return "invalid answer";
+    }
+    if (status != 200) {
+        return apr_psprintf(p, "status %d", status);
+    }
+    const char *start = strstr(answer, "\r\n\r\n");
+    if (start == NULL) {
+        return "invalid answer";
+    }
+    *body = start + 4;
+    return NULL;
+}
+
+// Writes the cache atomically: a temporary file in the same directory, renamed over the old one
+static apr_status_t writeRevokeCache(apr_pool_t *p, const char *list) {
+    const char *tmp = apr_pstrcat(p, repudiator_token.revokeCache, ".tmp", NULL);
+    apr_file_t *f;
+    apr_status_t rv = apr_file_open(&f, tmp, APR_FOPEN_WRITE | APR_FOPEN_CREATE | APR_FOPEN_TRUNCATE,
+                                    APR_FPROT_UREAD | APR_FPROT_UWRITE | APR_FPROT_GREAD | APR_FPROT_WREAD, p);
+    if (rv != APR_SUCCESS) {
+        return rv;
+    }
+    apr_size_t n = strlen(list);
+    rv = apr_file_write_full(f, list, n, NULL);
+    if (rv == APR_SUCCESS) {
+        rv = apr_file_sync(f);
+    }
+    const apr_status_t closed = apr_file_close(f);
+    if (rv == APR_SUCCESS) {
+        rv = closed;
+    }
+    if (rv == APR_SUCCESS) {
+        rv = apr_file_rename(tmp, repudiator_token.revokeCache, p);
+    }
+    if (rv != APR_SUCCESS) {
+        apr_file_remove(tmp, p);
+    }
+    return rv;
+}
+
+// Initializes the state from the cache file of a previous run, so an older list is refused after a restart too
+static void initRevokeFetch(revoke_fetch_t *st, apr_pool_t *parent) {
+    memset(st, 0, sizeof(*st));
+    apr_pool_create(&st->pool, parent);
+    apr_pool_t *p;
+    apr_pool_create(&p, parent);
+    apr_file_t *f;
+    char *data = NULL;
+    apr_finfo_t finfo;
+    if (apr_file_open(&f, repudiator_token.revokeCache, APR_FOPEN_READ, APR_OS_DEFAULT, p) == APR_SUCCESS) {
+        if (apr_file_info_get(&finfo, APR_FINFO_SIZE, f) == APR_SUCCESS && finfo.size < TOKEN_REVOKE_URL_MAX_SIZE) {
+            data = apr_palloc(p, (apr_size_t) finfo.size + 1);
+            apr_size_t n = (apr_size_t) finfo.size;
+            if (apr_file_read_full(f, data, n, &n) == APR_SUCCESS) {
+                data[n] = '\0';
+            } else {
+                data = NULL;
+            }
+        }
+        apr_file_close(f);
+    }
+    apr_time_t t;
+    const char *ids;
+    if (data != NULL && strlen(data) > 0 && verifyRevokeList(p, data, &t, &ids) == NULL) {
+        st->time = t;
+        st->ids = apr_pstrdup(st->pool, ids);
+    }
+    apr_pool_destroy(p);
+}
+
+// One fetch: verifies the list and writes the cache if its ids changed. Called every TOKEN_REVOKE_URL_INTERVAL.
+static void revokeFetchOnce(revoke_fetch_t *st, apr_pool_t *parent, server_rec *s) {
+    apr_pool_t *p;
+    apr_pool_create(&p, parent);
+    const char *body = NULL;
+    const char *err = fetchRevokeList(p, &body);
+    apr_time_t t = 0;
+    const char *ids = NULL;
+    if (err == NULL) {
+        err = verifyRevokeList(p, body, &t, &ids);
+    }
+    if (err == NULL && t < st->time) {
+        err = "older than the list in the cache (refused)";
+    }
+    if (err == NULL && t > apr_time_now() + apr_time_from_sec(TOKEN_REVOKE_URL_MAX_SKEW)) {
+        err = "dated in the future (check the clocks)";
+    }
+
+    if (err == NULL && (st->ids == NULL || strcmp(st->ids, ids) != 0)) {
+        const apr_status_t rv = writeRevokeCache(p, body);
+        if (rv != APR_SUCCESS) {
+            err = apr_psprintf(p, "can't write %s: %pm", repudiator_token.revokeCache, &rv);
+        } else {
+            unsigned count = 0;
+            for (const char *c = ids; *c != '\0'; ++c) {
+                count += *c == '\n';
+            }
+            apr_pool_clear(st->pool);
+            st->ids = apr_pstrdup(st->pool, ids);
+            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s, "repudiatord: revocation list from %s updated, %u token ids",
+                         repudiator_token.revokeUrl, count);
+        }
+    }
+
+    if (err != NULL) {
+        // The last list stays in force; logged once until a fetch works again
+        if (!st->failing) {
+            st->failing = 1;
+            ap_log_error(APLOG_MARK, APLOG_ERR, 0, s,
+                         "repudiatord: revocation list from %s: %s; keeping the last list (retried every %d s)",
+                         repudiator_token.revokeUrl, err, TOKEN_REVOKE_URL_INTERVAL);
+        }
+    } else {
+        st->time = t;
+        if (st->failing) {
+            st->failing = 0;
+            ap_log_error(APLOG_MARK, APLOG_NOTICE, 0, s, "repudiatord: revocation list from %s fetched again",
+                         repudiator_token.revokeUrl);
+        }
+    }
+    apr_pool_destroy(p);
+}
+
+// --------------------------------------------------------------------------------------------------------------------
 // Directives
 // --------------------------------------------------------------------------------------------------------------------
 
@@ -884,6 +1226,53 @@ static const char *setTokenRevokeFile(cmd_parms *cmd, __attribute__((unused)) vo
     repudiator_token.revokeFile = ap_server_root_relative(cmd->pool, value);
     if (repudiator_token.revokeFile == NULL) {
         return apr_psprintf(cmd->pool, "RepudiatorTokenRevokeFile: invalid path '%s'", value);
+    }
+    return NULL;
+}
+
+// RepudiatorTokenRevokeURL http://host[:port]/path (plain HTTP: the list is signed)
+static const char *setTokenRevokeUrl(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+    if (strncasecmp(value, "http://", 7) != 0) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenRevokeURL: '%s' must start with http://", value);
+    }
+    const char *authority = value + 7;
+    const char *slash = strchr(authority, '/');
+    const char *hostport = slash != NULL ? apr_pstrmemdup(cmd->pool, authority, (apr_size_t) (slash - authority))
+                                         : authority;
+    char *host;
+    char *scope;
+    apr_port_t port;
+    if (*hostport == '\0' || strchr(hostport, '@') != NULL
+        || apr_parse_addr_port(&host, &scope, &port, hostport, cmd->pool) != APR_SUCCESS || host == NULL
+        || scope != NULL) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenRevokeURL: invalid host in '%s'", value);
+    }
+    const char *path = slash != NULL ? slash : "/";
+    for (const char *c = path; *c != '\0'; ++c) {
+        if (apr_iscntrl(*c) || *c == ' ') {
+            return apr_psprintf(cmd->pool, "RepudiatorTokenRevokeURL: invalid path in '%s'", value);
+        }
+    }
+    repudiator_token.revokeUrl = value;
+    repudiator_token.revokeHost = host;
+    repudiator_token.revokePort = port != 0 ? port : 80;
+    repudiator_token.revokePath = path;
+    repudiator_token.revokeHostHeader = hostport;
+    return NULL;
+}
+
+static const char *setTokenRevokeCache(cmd_parms *cmd, __attribute__((unused)) void *dconfig, const char *value) {
+    const char *err = ap_check_cmd_context(cmd, GLOBAL_ONLY);
+    if (err != NULL) {
+        return err;
+    }
+    repudiator_token.revokeCache = ap_server_root_relative(cmd->pool, value);
+    if (repudiator_token.revokeCache == NULL) {
+        return apr_psprintf(cmd->pool, "RepudiatorTokenRevokeCache: invalid path '%s'", value);
     }
     return NULL;
 }
