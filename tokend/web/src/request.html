@@ -30,9 +30,10 @@
 
 <main>
     <h2 data-i18n="request.heading"></h2>
-    <p class="hint" data-i18n="request.intro"></p>
+    <p id="intro" class="hint" data-i18n="request.intro"></p>
     <div id="error" class="alert" role="alert" hidden></div>
     <div id="done" class="notice" role="status" data-i18n="request.sent" hidden></div>
+    <div id="renewal" class="notice" role="status" hidden></div>
 
     <form id="request-form" novalidate>
         <label class="field">

@@ -26,6 +26,8 @@ interface Config {
     tokenHeader: string;
     signKey: string;
     now: number;
+    quota: boolean;
+    reminderDays: number;
 }
 
 interface Request {
@@ -44,6 +46,11 @@ interface Request {
     decided: number | null;
     reason: string | null;
     otherRequests: number;
+    renews: number | null;
+    renewsTokenId: string | null;
+    renewsPayload: string | null;
+    renewsQuota: number | null;
+    renewsQuotaPeriod: string | null;
 }
 
 interface Payload {
@@ -73,6 +80,11 @@ interface Token {
     revokeReason: string | null;
     replaces: string | null;
     replacedBy: string | null;
+    quota: number | null;
+    quotaPeriod: string | null;
+    quotaUsed: number | null;
+    quotaChecked: number | null;
+    reminded: number | null;
     name: string;
     email: string;
     organization: string;
@@ -209,8 +221,57 @@ function num(v: number | null | undefined): string {
     return v === null || v === undefined ? "" : String(v);
 }
 
+interface Quota {
+    quota?: number | null;
+    quotaPeriod?: string | null;
+}
+
+// The quota fields (only with StatsApi): period (none, day, month) and the number of requests
+function quotaFields(q: Quota): HTMLElement | null {
+    if (!config.quota) {
+        return null;
+    }
+    const period = h("select", {name: "quotaPeriod"},
+        ...["", "day", "month"].map(v => {
+            const o = h("option", {value: v}, t(`admin.quota.period.${v || "none"}`));
+            o.selected = (q.quota ? q.quotaPeriod ?? "" : "") === v;
+            return o;
+        }));
+    return h("div", {class: "row quota"},
+        field(t("admin.quota.period.label"), period),
+        field(t("admin.quota.limit"), input("quota", num(q.quota), {inputmode: "numeric"}), t("admin.quota.hint")));
+}
+
+function readQuota(form: HTMLElement): Record<string, unknown> {
+    if (!config.quota) {
+        return {};
+    }
+    const period = (form.querySelector("[name=quotaPeriod]") as HTMLSelectElement).value;
+    const raw = (form.querySelector("[name=quota]") as HTMLInputElement).value.trim().replace(/[.\s]/g, "");
+    if (period === "") {
+        return {quota: null};
+    }
+    const quota = Number(raw);
+    if (raw === "" || !Number.isInteger(quota) || quota < 1) {
+        throw new Error(t("admin.quota.invalid"));
+    }
+    return {quota, quotaPeriod: period};
+}
+
+// "1.234 of 10.000 per day (as of ...)"; "" without a quota
+function quotaText(tk: Token): string {
+    if (!tk.quota) {
+        return "";
+    }
+    const n = (v: number) => Math.round(v).toLocaleString(lang);
+    const per = t(`admin.quota.per.${tk.quotaPeriod}`);
+    return tk.quotaUsed === null
+        ? t("admin.quota.notCounted", {quota: n(tk.quota), per})
+        : t("admin.quota.used", {used: n(tk.quotaUsed), quota: n(tk.quota), per, time: dateTime(tk.quotaChecked)});
+}
+
 // The fields of a token; spec gives the values shown
-function specFields(spec: Partial<Payload>, idHint?: string): HTMLElement {
+function specFields(spec: Partial<Payload>, idHint?: string, q: Quota = {}): HTMLElement {
     const nets = h("textarea", {name: "nets", rows: "2", spellcheck: "false"});
     nets.value = (spec.nets ?? []).join("\n");
     return h("div", {class: "spec"},
@@ -223,7 +284,8 @@ function specFields(spec: Partial<Payload>, idHint?: string): HTMLElement {
             field(t("admin.spec.burst"), input("burst", num(spec.burst), {inputmode: "decimal"})),
             field(t("admin.spec.conc"), input("conc", num(spec.conc), {inputmode: "decimal"})),
             field(t("admin.spec.damp"), input("damp", num(spec.damp), {inputmode: "decimal"}))),
-        h("small", {}, t("admin.spec.limitsHint")));
+        h("small", {}, t("admin.spec.limitsHint")),
+        quotaFields(q));
 }
 
 // Reads the fields of specFields; throws on a number that isn't one
@@ -252,6 +314,7 @@ function readSpec(form: HTMLElement): Record<string, unknown> {
         burst: number("burst"),
         conc: number("conc"),
         damp: number("damp"),
+        ...readQuota(form),
     };
 }
 
@@ -294,6 +357,7 @@ function requestCard(r: Request): HTMLElement {
             [t("admin.req.rate"), r.rate !== null ? String(r.rate) : "–"],
             [t("admin.req.client"), `${r.clientIp} · ${r.lang}`],
             [t("admin.req.others"), r.otherRequests > 0 ? String(r.otherRequests) : ""],
+            [t("admin.req.renews"), r.renewsTokenId ? h("span", {class: "mono"}, r.renewsTokenId) : ""],
             [t("admin.req.decided"), r.decidedBy ? `${r.decidedBy}, ${dateTime(r.decided)}` : ""],
             [t("admin.reason"), r.reason ? h("div", {class: "pre"}, r.reason) : ""],
         ]));
@@ -301,11 +365,16 @@ function requestCard(r: Request): HTMLElement {
     if (r.status === "pending") {
         actions.append(
             button(t("admin.approve"), () => openForm(card, t("admin.approveTitle"),
-                [specFields({
-                    id: proposeId(r.organization),
-                    nets: r.nets ? r.nets.split(",") : [],
-                    rate: r.rate ?? undefined,
-                })],
+                [...(r.renewsTokenId ? [h("p", {}, t("admin.approveRenewal", {id: r.renewsTokenId}))] : []),
+                    specFields({
+                        // A renewal keeps the limits of the old token; the server takes its next id version
+                        ...(r.renewsPayload ? JSON.parse(r.renewsPayload) as Payload : {}),
+                        id: r.renewsTokenId ? "" : proposeId(r.organization),
+                        exp: undefined,
+                        nets: r.nets ? r.nets.split(",") : [],
+                        rate: r.rate ?? undefined,
+                    }, r.renewsTokenId ? t("admin.renewIdHint") : undefined,
+                    {quota: r.renewsQuota, quotaPeriod: r.renewsQuotaPeriod})],
                 t("admin.approveSubmit"),
                 async form => {
                     const spec = readSpec(form);
@@ -353,6 +422,7 @@ function tokenCard(tk: Token): HTMLElement {
             [t("admin.tok.exp"), date(tk.exp)],
             [t("admin.req.nets"), p.nets?.length ? p.nets.join(", ") : t("admin.req.anyNet")],
             [t("admin.tok.limits"), limits(p)],
+            [t("admin.quota.label"), quotaText(tk)],
             [t("admin.tok.created"), `${tk.createdBy}, ${dateTime(tk.created)} · ${tk.kid}`],
             [t("admin.tok.link"), tk.status === "issued" ? t("admin.tok.linkUntil", {date: dateTime(tk.retrieveExpires)}) : ""],
             [t("admin.tok.delivered"), tk.delivered ? dateTime(tk.delivered) : ""],
@@ -360,6 +430,7 @@ function tokenCard(tk: Token): HTMLElement {
                 ? `${tk.revokedBy}, ${dateTime(tk.revoked)}${tk.revokeReason ? " – " + tk.revokeReason : ""}` : ""],
             [t("admin.tok.replaces"), tk.replaces ? h("span", {class: "mono"}, tk.replaces) : ""],
             [t("admin.tok.replacedBy"), tk.replacedBy ? h("span", {class: "mono"}, tk.replacedBy) : ""],
+            [t("admin.tok.reminded"), tk.reminded ? dateTime(tk.reminded) : ""],
         ]));
     const actions = h("div", {class: "actions"});
     if (tk.status === "issued") {
@@ -375,11 +446,18 @@ function tokenCard(tk: Token): HTMLElement {
             button(t("admin.renew"), () => openForm(card, t("admin.renewTitle"),
                 [h("p", {}, t("admin.renewText")),
                     specFields({...p, id: "", exp: Math.max(tk.exp, config.now) + config.tokenDays * 86400},
-                        t("admin.renewIdHint"))],
+                        t("admin.renewIdHint"), tk)],
                 t("admin.renewSubmit"), async form => {
                     const r = await post<{ id: string }>("admin/renew", {token: tk.id, ...readSpec(form)});
                     return t("admin.renewed", {id: r.id, email: tk.email});
                 })),
+            ...(config.quota ? [button(t("admin.quota.edit"), () => {
+                openForm(card, t("admin.quota.editTitle", {id: tk.tokenId}), [quotaFields(tk)!], t("admin.quota.save"),
+                    async form => {
+                        await post("admin/quota", {token: tk.id, ...readQuota(form)});
+                        return t("admin.quota.saved", {id: tk.tokenId});
+                    });
+            })] : []),
             button(t("admin.revoke"), () => {
                 const notifyBox = h("input", {type: "checkbox", name: "notify", checked: ""});
                 openForm(card, t("admin.revokeTitle", {id: tk.tokenId}),

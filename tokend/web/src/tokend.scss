@@ -165,6 +165,11 @@ pre {
   border: 1px solid var(--ui-border);
 }
 
+input[readonly] {
+  background: var(--ui-surface);
+  color: var(--ui-muted-text);
+}
+
 textarea[readonly] {
   word-break: break-all;
   background: var(--ui-surface);
@@ -360,4 +365,8 @@ table.audit {
     overflow-wrap: anywhere;
     min-width: 12rem;
   }
+}
+
+.row.quota {
+  margin-top: 0.75rem;
 }

@@ -50,6 +50,11 @@ typedef struct {
     int tokenDays;               // validity of a new token proposed in the admin view
     const char *tokenHeader;     // RepudiatorTokenHeader of the proxies, shown on the retrieval page
     const char *adminHeader;     // header with the login of the admin, set by the web server in front
+    const char *statsApi;        // StatsApi http://host:port of repudiator-statd (quotas), NULL = no quotas
+    const char *statsHost;       // its host (without brackets), port and Host header
+    apr_port_t statsPort;
+    const char *statsHostHeader;
+    int reminderDays;            // reminder mail this many days before the expiry, 0 = off
 } tokend_config_t;
 
 static tokend_config_t tokend_cfg;
@@ -202,6 +207,33 @@ static const char *parseDirective(apr_pool_t *p, char **args, const int argc, co
     if (strcasecmp(key, "ConfirmHours") == 0) {
         return parseInt(value, 1, 720, &tokend_cfg.confirmHours);
     }
+    if (strcasecmp(key, "StatsApi") == 0) {
+        if (strncasecmp(value, "http://", 7) != 0) {
+            return "expected http://host:port";
+        }
+        const char *hostport = apr_pstrdup(p, value + 7);
+        char *slash = strchr(hostport, '/');
+        if (slash != NULL) {
+            if (slash[1] != '\0') {
+                return "expected http://host:port (without a path)";
+            }
+            *slash = '\0';
+        }
+        char *host = NULL;
+        char *scope = NULL;
+        apr_port_t port = 0;
+        if (apr_parse_addr_port(&host, &scope, &port, hostport, p) != APR_SUCCESS || host == NULL || scope != NULL) {
+            return "expected http://host:port";
+        }
+        tokend_cfg.statsApi = apr_pstrdup(p, value);
+        tokend_cfg.statsHost = host;
+        tokend_cfg.statsPort = port != 0 ? port : 80;
+        tokend_cfg.statsHostHeader = hostport;
+        return NULL;
+    }
+    if (strcasecmp(key, "ReminderDays") == 0) {
+        return parseInt(value, 0, 365, &tokend_cfg.reminderDays);
+    }
     if (strcasecmp(key, "RetrieveDays") == 0) {
         return parseInt(value, 1, 90, &tokend_cfg.retrieveDays);
     }
@@ -233,6 +265,7 @@ static const char *loadConfig(apr_pool_t *p, const char *path) {
     tokend_cfg.maxOpenPerIp = 10;
     tokend_cfg.confirmHours = 24;
     tokend_cfg.retrieveDays = 7;
+    tokend_cfg.reminderDays = 14;
     tokend_cfg.tokenDays = 365;
     tokend_cfg.tokenHeader = TOKEND_DEFAULT_TOKEN_HEADER;
     tokend_cfg.adminHeader = TOKEND_DEFAULT_ADMIN_HEADER;

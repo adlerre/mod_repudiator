@@ -1,0 +1,16 @@
+Subject: Ihr Zugangs-Token {{id}} läuft am {{expires}} ab
+
+Guten Tag {{name}},
+
+das Zugangs-Token {{id}} für {{organization}} ist nur noch bis {{expires}}
+gültig.
+
+Wenn Sie es weiter benötigen, beantragen Sie bitte über diesen Link eine
+Verlängerung; das Formular ist mit Ihren bisherigen Angaben ausgefüllt:
+
+{{link}}
+
+Nach der Prüfung erhalten Sie einen Link zu einem neuen Token. Das bisherige
+bleibt bis dahin gültig.
+
+Diese E-Mail wurde automatisch erstellt.

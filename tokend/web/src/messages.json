@@ -16,7 +16,11 @@
       "rateHint": "Durchschnittliche Zahl der Anfragen, die Sie erwarten.",
       "submit": "Antrag absenden",
       "sending": "Wird gesendet …",
-      "sent": "Fast geschafft: Wir haben Ihnen eine E-Mail mit einem Bestätigungslink geschickt. Erst nach der Bestätigung wird der Antrag geprüft."
+      "sent": "Fast geschafft: Wir haben Ihnen eine E-Mail mit einem Bestätigungslink geschickt. Erst nach der Bestätigung wird der Antrag geprüft.",
+      "renewalHeading": "Verlängerung beantragen",
+      "renewal": "Verlängerung des Tokens {id} (gültig bis {date}). Bitte prüfen Sie Ihre Angaben; die E-Mail-Adresse bleibt die bisherige.",
+      "renewalSent": "Vielen Dank, Ihr Verlängerungsantrag ist eingegangen. Sie erhalten eine E-Mail, sobald er geprüft wurde. Ihr bisheriges Token bleibt bis dahin gültig.",
+      "renewalInvalid": "Der Verlängerungslink ist ungültig, abgelaufen oder wurde bereits verwendet. Bitte stellen Sie einen neuen Antrag."
     },
     "confirm": {
       "heading": "Antrag bestätigen",
@@ -40,7 +44,9 @@
       "other": "Es ist ein Fehler aufgetreten ({msg}).",
       "no admin login": "Keine Admin-Anmeldung: Der Webserver hat keinen Benutzer übergeben.",
       "token id exists": "Diese Token-ID ist bereits vergeben.",
-      "invalid exp": "Das Ablaufdatum muss in der Zukunft liegen (höchstens 10 Jahre)."
+      "invalid exp": "Das Ablaufdatum muss in der Zukunft liegen (höchstens 10 Jahre).",
+      "quotas need StatsApi": "Kontingente brauchen StatsApi in der Konfiguration.",
+      "invalid quotaPeriod": "Ungültiger Zeitraum des Kontingents."
     },
     "retrieve": {
       "heading": "Zugangs-Token abrufen",
@@ -100,7 +106,8 @@
         "rate": "Anfragen/s",
         "client": "Gestellt von",
         "others": "Weitere Anträge",
-        "decided": "Entschieden"
+        "decided": "Entschieden",
+        "renews": "Verlängert"
       },
       "reason": "Begründung",
       "reasonHint": "Steht in der E-Mail an den Antragsteller.",
@@ -136,7 +143,8 @@
         "delivered": "Abgerufen",
         "revoked": "Widerrufen",
         "replaces": "Ersetzt",
-        "replacedBy": "Ersetzt durch"
+        "replacedBy": "Ersetzt durch",
+        "reminded": "Erinnerung"
       },
       "newLink": "Neuer Link …",
       "newLinkTitle": "Neuen Abruflink senden",
@@ -174,7 +182,33 @@
         "retrieve": "abgerufen",
         "renew": "verlängert",
         "link": "neuer Link",
-        "revoke": "widerrufen"
+        "revoke": "widerrufen",
+        "quota": "Kontingent",
+        "reminder": "Erinnerung",
+        "renewal request": "Verlängerungsantrag"
+      },
+      "approveRenewal": "Verlängerungsantrag: Das neue Token ersetzt {id}; das alte wird widerrufen, sobald das neue abgerufen ist.",
+      "quota": {
+        "label": "Kontingent",
+        "limit": "Anfragen",
+        "hint": "Wird es überschritten, wird das Token widerrufen.",
+        "invalid": "Bitte eine ganze Zahl ab 1 als Kontingent angeben.",
+        "period": {
+          "label": "Kontingent pro",
+          "none": "kein Kontingent",
+          "day": "Tag (UTC)",
+          "month": "Monat (UTC)"
+        },
+        "per": {
+          "day": "Tag",
+          "month": "Monat"
+        },
+        "used": "{used} von {quota} pro {per} (Stand {time})",
+        "notCounted": "{quota} pro {per} (noch nicht gezählt)",
+        "edit": "Kontingent …",
+        "editTitle": "Kontingent von {id}",
+        "save": "Speichern",
+        "saved": "Kontingent von {id} gespeichert."
       }
     }
   },
@@ -195,7 +229,11 @@
       "rateHint": "The average number of requests you expect.",
       "submit": "Send request",
       "sending": "Sending …",
-      "sent": "Almost done: we have sent you an e-mail with a confirmation link. The request is only reviewed after the confirmation."
+      "sent": "Almost done: we have sent you an e-mail with a confirmation link. The request is only reviewed after the confirmation.",
+      "renewalHeading": "Request a renewal",
+      "renewal": "Renewal of the token {id} (valid until {date}). Please check your details; the e-mail address stays the same.",
+      "renewalSent": "Thank you, your renewal request has been received. You will receive an e-mail once it has been reviewed. Your current token stays valid until then.",
+      "renewalInvalid": "The renewal link is invalid, has expired or has already been used. Please submit a new request."
     },
     "confirm": {
       "heading": "Confirm the request",
@@ -219,7 +257,9 @@
       "other": "An error occurred ({msg}).",
       "no admin login": "No admin login: the web server passed no user.",
       "token id exists": "This token id is already in use.",
-      "invalid exp": "The expiry date must be in the future (at most 10 years)."
+      "invalid exp": "The expiry date must be in the future (at most 10 years).",
+      "quotas need StatsApi": "Quotas need StatsApi in the configuration.",
+      "invalid quotaPeriod": "Invalid quota period."
     },
     "retrieve": {
       "heading": "Retrieve your access token",
@@ -279,7 +319,8 @@
         "rate": "Requests/s",
         "client": "Sent from",
         "others": "Other requests",
-        "decided": "Decided"
+        "decided": "Decided",
+        "renews": "Renews"
       },
       "reason": "Reason",
       "reasonHint": "Part of the e-mail to the requester.",
@@ -315,7 +356,8 @@
         "delivered": "Retrieved",
         "revoked": "Revoked",
         "replaces": "Replaces",
-        "replacedBy": "Replaced by"
+        "replacedBy": "Replaced by",
+        "reminded": "Reminder"
       },
       "newLink": "New link …",
       "newLinkTitle": "Send a new retrieval link",
@@ -353,7 +395,33 @@
         "retrieve": "retrieved",
         "renew": "renewed",
         "link": "new link",
-        "revoke": "revoked"
+        "revoke": "revoked",
+        "quota": "quota",
+        "reminder": "reminder",
+        "renewal request": "renewal request"
+      },
+      "approveRenewal": "Renewal request: the new token replaces {id}; the old one is revoked once the new one is retrieved.",
+      "quota": {
+        "label": "Quota",
+        "limit": "Requests",
+        "hint": "If it is exceeded, the token is revoked.",
+        "invalid": "Please enter a whole number from 1 as the quota.",
+        "period": {
+          "label": "Quota per",
+          "none": "no quota",
+          "day": "day (UTC)",
+          "month": "month (UTC)"
+        },
+        "per": {
+          "day": "day",
+          "month": "month"
+        },
+        "used": "{used} of {quota} per {per} (as of {time})",
+        "notCounted": "{quota} per {per} (not counted yet)",
+        "edit": "Quota …",
+        "editTitle": "Quota of {id}",
+        "save": "Save",
+        "saved": "Quota of {id} saved."
       }
     }
   }

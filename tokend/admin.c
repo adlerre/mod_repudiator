@@ -19,6 +19,10 @@
 //   POST /api/admin/revoke    {"token", "reason", "notify"}
 //   POST /api/admin/link      {"token"}               new retrieval link of a token not retrieved yet
 //   POST /api/admin/renew     {"token", "id", "exp", ...} new token; the old one is revoked when it is retrieved
+//   POST /api/admin/quota     {"token", "quota", "quotaPeriod"} sets (or with quota null removes) the quota
+//
+// approve and renew take "quota" (requests, or null) and "quotaPeriod" ("day" or "month", UTC) too; quotas need
+// StatsApi. Approving a renewal request (from the reminder mail) works like renew: the new token replaces the old one.
 //   POST /api/retrieve        {"code"}                public: shows the token once
 //
 // The login of the admin comes in AdminUserHeader from a TrustedProxy (the web server sets it from REMOTE_USER);
@@ -152,6 +156,25 @@ static void adminTokenSpec(api_req_t *req, JsonValue *obj, token_spec_t *spec, c
     }
 }
 
+// The quota of obj: *limit (0 = none) and *period ("day" or "month"); sets req->error if invalid
+static void adminQuota(api_req_t *req, JsonValue *obj, double *limit, const char **period) {
+    *limit = adminNumber(req, obj, "quota", 0, 1, 1e12);
+    *period = NULL;
+    if (*limit <= 0) {
+        return;
+    }
+    if (tokend_cfg.statsApi == NULL) {
+        req->error = "quotas need StatsApi";
+        return;
+    }
+    const char *v = requestField(req->pool, obj, "quotaPeriod");
+    if (v == NULL || (strcmp(v, "day") != 0 && strcmp(v, "month") != 0)) {
+        req->error = "invalid quotaPeriod";
+        return;
+    }
+    *period = v;
+}
+
 // A date for the mails: YYYY-MM-DD (UTC)
 static const char *adminDate(apr_pool_t *p, const apr_int64_t t) {
     const time_t tt = (time_t) t;
@@ -170,11 +193,12 @@ typedef struct {
     const char *email;
     const char *organization;
     const char *lang;
+    sqlite3_int64 renews; // token the request renews, 0 = none
 } admin_request_t;
 
 // Loads request id; returns 0, or -1 if there is none
 static int adminLoadRequest(api_req_t *req, const sqlite3_int64 id, admin_request_t *out) {
-    sqlite3_stmt *s = storePrepare("SELECT status, name, email, organization, lang FROM requests WHERE id = ?");
+    sqlite3_stmt *s = storePrepare("SELECT status, name, email, organization, lang, renews FROM requests WHERE id = ?");
     int rc = -1;
     if (s != NULL) {
         sqlite3_bind_int64(s, 1, id);
@@ -185,6 +209,7 @@ static int adminLoadRequest(api_req_t *req, const sqlite3_int64 id, admin_reques
             out->email = apr_pstrdup(req->pool, (const char *) sqlite3_column_text(s, 2));
             out->organization = apr_pstrdup(req->pool, (const char *) sqlite3_column_text(s, 3));
             out->lang = apr_pstrdup(req->pool, (const char *) sqlite3_column_text(s, 4));
+            out->renews = sqlite3_column_int64(s, 5);
             rc = 0;
         }
     }
@@ -262,7 +287,8 @@ static int adminSendLink(api_req_t *req, const sqlite3_int64 id, const char *tok
 // Issues the token of spec for request r (replacing the token row replaces, or 0) and mails the retrieval link. Runs
 // in the caller's transaction. Returns the row id of the token, or -1 (req->error set).
 static sqlite3_int64 adminIssue(api_req_t *req, const admin_request_t *r, const token_spec_t *spec,
-                                const sqlite3_int64 replaces, const char *actor) {
+                                const sqlite3_int64 replaces, const char *actor, const double quota,
+                                const char *quotaPeriod) {
     if (adminTokenIdExists(spec->id)) {
         req->error = "token id exists";
         return -1;
@@ -274,7 +300,8 @@ static sqlite3_int64 adminIssue(api_req_t *req, const admin_request_t *r, const 
         return -1;
     }
     sqlite3_stmt *s = storePrepare("INSERT INTO tokens (request, token_id, kid, payload, token_hash, exp, status,"
-                                   " created, created_by, replaces) VALUES (?, ?, ?, ?, ?, ?, 'issued', ?, ?, ?)");
+                                   " created, created_by, replaces, quota, quota_period)"
+                                   " VALUES (?, ?, ?, ?, ?, ?, 'issued', ?, ?, ?, ?, ?)");
     if (s == NULL) {
         req->error = "internal error";
         return -1;
@@ -290,6 +317,10 @@ static sqlite3_int64 adminIssue(api_req_t *req, const admin_request_t *r, const 
     if (replaces > 0) {
         sqlite3_bind_int64(s, 9, replaces);
     }
+    if (quota > 0) {
+        sqlite3_bind_double(s, 10, quota);
+        sqlite3_bind_text(s, 11, quotaPeriod, -1, SQLITE_STATIC);
+    }
     const int rc = sqlite3_step(s);
     sqlite3_finalize(s);
     if (rc != SQLITE_DONE) {
@@ -303,6 +334,8 @@ static sqlite3_int64 adminIssue(api_req_t *req, const admin_request_t *r, const 
     }
     return id;
 }
+
+static const char *adminNextId(apr_pool_t *p, const char *tokenId);
 
 // Runs the changes of an admin action in one transaction: BEGIN here, COMMIT or ROLLBACK in adminEnd
 static int adminBegin(api_req_t *req) {
@@ -376,6 +409,8 @@ static int adminConfig(api_req_t *req, api_buf_t *b) {
     bufPrintf(b, ", \"tokenDays\": %d, \"retrieveDays\": %d, \"confirmHours\": %d, \"tokenHeader\": ",
               tokend_cfg.tokenDays, tokend_cfg.retrieveDays, tokend_cfg.confirmHours);
     bufJsonString(b, tokend_cfg.tokenHeader);
+    bufPrintf(b, ", \"quota\": %s, \"reminderDays\": %d", tokend_cfg.statsApi != NULL ? "true" : "false",
+              tokend_cfg.reminderDays);
     bufStr(b, ", \"signKey\": ");
     bufJsonString(b, tokend_cfg.signKey->kid);
     bufPrintf(b, ", \"now\": %" APR_INT64_T_FMT ", \"version\": ", req->now);
@@ -406,6 +441,9 @@ static int adminRequests(api_req_t *req, api_buf_t *b) {
         "SELECT r.id, r.created, r.status, r.name, r.email, r.organization, r.purpose, r.nets, r.rate, r.lang,"
         " r.client_ip AS clientIp, r.decided_by AS decidedBy, r.decided, r.reason, r.renews,"
         " (SELECT token_id FROM tokens WHERE id = r.renews) AS renewsTokenId,"
+        " (SELECT payload FROM tokens WHERE id = r.renews) AS renewsPayload,"
+        " (SELECT quota FROM tokens WHERE id = r.renews) AS renewsQuota,"
+        " (SELECT quota_period FROM tokens WHERE id = r.renews) AS renewsQuotaPeriod,"
         " (SELECT count(*) FROM requests o WHERE o.email = r.email AND o.id <> r.id) AS otherRequests"
         " FROM requests r WHERE %s ORDER BY r.id DESC LIMIT %d", where, ADMIN_LIST_MAX));
     if (s == NULL) {
@@ -445,7 +483,8 @@ static int adminTokens(api_req_t *req, api_buf_t *b) {
     sqlite3_stmt *s = storePrepare(apr_psprintf(req->pool,
         "SELECT t.id, t.request, t.token_id AS tokenId, t.kid, t.payload, t.exp, t.status, t.created,"
         " t.created_by AS createdBy, t.retrieve_expires AS retrieveExpires, t.delivered, t.revoked,"
-        " t.revoked_by AS revokedBy, t.revoke_reason AS revokeReason,"
+        " t.revoked_by AS revokedBy, t.revoke_reason AS revokeReason, t.quota, t.quota_period AS quotaPeriod,"
+        " t.quota_used AS quotaUsed, t.quota_checked AS quotaChecked, t.reminded,"
         " (SELECT token_id FROM tokens o WHERE o.id = t.replaces) AS replaces,"
         " (SELECT token_id FROM tokens n WHERE n.replaces = t.id) AS replacedBy,"
         " r.name, r.email, r.organization"
@@ -506,9 +545,6 @@ static int adminApprove(api_req_t *req, api_buf_t *b) {
         return adminFailed(req);
     }
     const sqlite3_int64 requestId = (sqlite3_int64) adminNumber(req, obj, "request", 0, 1, 1e15);
-    token_spec_t spec;
-    adminTokenSpec(req, obj, &spec, NULL);
-    freeJsonValue(obj);
     admin_request_t r;
     if (req->error == NULL && adminLoadRequest(req, requestId, &r) != 0) {
         req->error = "request not found";
@@ -516,10 +552,22 @@ static int adminApprove(api_req_t *req, api_buf_t *b) {
     if (req->error == NULL && strcmp(r.status, "pending") != 0) {
         req->error = apr_psprintf(req->pool, "request has status %s", r.status);
     }
+    // A renewal request: without an id the next version of the old one; the new token replaces the old one
+    admin_token_t old;
+    const int renewal = req->error == NULL && r.renews > 0 && adminLoadToken(req, r.renews, &old) == 0
+                        && strcmp(old.status, "revoked") != 0;
+    token_spec_t spec;
+    double quota = 0;
+    const char *quotaPeriod = NULL;
+    if (req->error == NULL) {
+        adminTokenSpec(req, obj, &spec, renewal ? adminNextId(req->pool, old.tokenId) : NULL);
+        adminQuota(req, obj, &quota, &quotaPeriod);
+    }
+    freeJsonValue(obj);
     if (req->error != NULL || adminBegin(req) != 0) {
         return adminFailed(req);
     }
-    const sqlite3_int64 tokenRow = adminIssue(req, &r, &spec, 0, actor);
+    const sqlite3_int64 tokenRow = adminIssue(req, &r, &spec, renewal ? r.renews : 0, actor, quota, quotaPeriod);
     if (tokenRow > 0) {
         sqlite3_stmt *s = storePrepare("UPDATE requests SET status = 'approved', decided_by = ?, decided = ? WHERE id = ?");
         if (s != NULL) {
@@ -719,8 +767,11 @@ static int adminRenew(api_req_t *req, api_buf_t *b) {
     }
     // Without an id: the next version of the old id (partner -> partner.2 -> partner.3)
     token_spec_t spec;
+    double quota = 0;
+    const char *quotaPeriod = NULL;
     if (req->error == NULL) {
         adminTokenSpec(req, obj, &spec, adminNextId(req->pool, t.tokenId));
+        adminQuota(req, obj, &quota, &quotaPeriod);
     }
     freeJsonValue(obj);
     admin_request_t r;
@@ -730,7 +781,7 @@ static int adminRenew(api_req_t *req, api_buf_t *b) {
     if (req->error != NULL || adminBegin(req) != 0) {
         return adminFailed(req);
     }
-    const sqlite3_int64 newRow = adminIssue(req, &r, &spec, tokenRow, actor);
+    const sqlite3_int64 newRow = adminIssue(req, &r, &spec, tokenRow, actor, quota, quotaPeriod);
     if (newRow > 0) {
         storeAudit(actor, "renew", t.request, newRow,
                    apr_psprintf(req->pool, "replaces %s: %s", t.tokenId, tokenPayload(req->pool, &spec)));
@@ -743,6 +794,51 @@ static int adminRenew(api_req_t *req, api_buf_t *b) {
     bufPrintf(b, "{\"token\": %lld, \"id\": ", (long long) newRow);
     bufJsonString(b, spec.id);
     bufStr(b, "}");
+    return MHD_HTTP_OK;
+}
+
+// POST /api/admin/quota: sets or removes the quota of a token; the next count of statd checks it
+static int adminSetQuota(api_req_t *req, api_buf_t *b) {
+    const char *actor;
+    JsonValue *obj = adminPost(req, &actor);
+    if (obj == NULL) {
+        return adminFailed(req);
+    }
+    const sqlite3_int64 tokenRow = (sqlite3_int64) adminNumber(req, obj, "token", 0, 1, 1e15);
+    double quota = 0;
+    const char *period = NULL;
+    adminQuota(req, obj, &quota, &period);
+    freeJsonValue(obj);
+    admin_token_t t;
+    if (req->error == NULL && adminLoadToken(req, tokenRow, &t) != 0) {
+        req->error = "token not found";
+    }
+    if (req->error == NULL && strcmp(t.status, "revoked") == 0) {
+        req->error = "token has status revoked";
+    }
+    if (req->error != NULL) {
+        return adminFailed(req);
+    }
+    sqlite3_stmt *s = storePrepare("UPDATE tokens SET quota = ?, quota_period = ?, quota_used = NULL,"
+                                   " quota_checked = NULL WHERE id = ?");
+    int ok = s != NULL;
+    if (ok) {
+        if (quota > 0) {
+            sqlite3_bind_double(s, 1, quota);
+            sqlite3_bind_text(s, 2, period, -1, SQLITE_STATIC);
+        }
+        sqlite3_bind_int64(s, 3, tokenRow);
+        ok = sqlite3_step(s) == SQLITE_DONE;
+    }
+    sqlite3_finalize(s);
+    if (!ok) {
+        req->error = "internal error";
+        return adminFailed(req);
+    }
+    const char *detail = quota > 0 ? apr_psprintf(req->pool, "%.0f per %s", quota, period) : "none";
+    storeAudit(actor, "quota", t.request, tokenRow, detail);
+    logMsg(LOG_NOTICE, "quota of token %s set to %s by %s", t.tokenId, detail, actor);
+    bufStr(b, "{\"status\": \"set\"}");
     return MHD_HTTP_OK;
 }
 
