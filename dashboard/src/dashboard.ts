@@ -14,7 +14,7 @@
 // user agents, paths and host names come from clients.
 
 import "./dashboard.scss";
-import {Emergency, Events, get, Nodes, Series, Timeseries, Top} from "./api";
+import {Emergency, Events, get, Nodes, Series, Suggestion, Suggestions, Timeseries, Top} from "./api";
 import {ChartData, ChartMarks, ChartSeries, renderChart} from "./chart";
 import {fmtAgo, fmtBytes, fmtCompact, fmtDecimal, fmtInt, fmtPercent, fmtTime} from "./format";
 import {has, t, translateDom} from "./i18n";
@@ -23,6 +23,12 @@ const REFRESH = 30_000;
 const MAX_SERIES = 8;
 const TOP_LIMIT = 10;
 const EVENTS_LIMIT = 500;
+
+const CONFIDENCE_COLORS: Record<string, string> = {
+    high: "var(--ui-danger)",
+    medium: "var(--ui-warning)",
+    low: "var(--ui-info)",
+};
 
 const STATE_ORDER = ["OK", "POW", "WARN", "429", "BLOCK", "REJECT", "CONNLIMIT", "SLOW"];
 const STATE_COLORS: Record<string, string> = {
@@ -352,6 +358,94 @@ function showIp(ip: string): void {
     loadIp().catch(showError);
 }
 
+// Copies the rule; without the clipboard API (no secure context) the text is selected for Ctrl+C
+async function copyRule(code: HTMLElement, button: HTMLElement): Promise<void> {
+    try {
+        await navigator.clipboard.writeText(code.textContent ?? "");
+        button.textContent = t("suggest.copied");
+        window.setTimeout(() => button.textContent = t("suggest.copy"), 1500);
+    } catch {
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+    }
+}
+
+function suggestionRow(s: Suggestion): HTMLElement {
+    const row = el("tr", s.covered ? "covered" : "");
+    const rule = cell(row, "", "rule");
+    const code = el("code", "", s.directive);
+    const copy = el("button", "copy", t("suggest.copy"));
+    copy.setAttribute("type", "button");
+    copy.addEventListener("click", () => copyRule(code, copy));
+    rule.append(code, copy);
+    if (s.covered) {
+        const badge = el("span", "badge bg-muted", t("suggest.covered"));
+        badge.title = t("suggest.coveredTitle");
+        rule.appendChild(badge);
+    }
+    const conf = cell(row, "");
+    const badge = el("span", "badge", t(`suggest.confidence.${s.confidence}`));
+    badge.style.backgroundColor = CONFIDENCE_COLORS[s.confidence] ?? OTHER_COLOR;
+    conf.appendChild(badge);
+    cell(row, fmtCompact(s.count), "num");
+    cell(row, fmtPercent(s.share), "num");
+    cell(row, `≈ ${fmtInt(s.addresses)}`, "num");
+    cell(row, fmtInt(s.hours), "num");
+    const examples = s.type === "asn" ? [] : s.examples;
+    const more = s.keys > examples.length && s.type !== "asn" ? ` ${t("suggest.more", {n: s.keys - examples.length})}` : "";
+    cell(row, examples.join(", ") + more, "ellipsis", examples.join("\n") || undefined);
+    return row;
+}
+
+function renderSuggestions(data: Suggestions): void {
+    const box = $("#suggest-result");
+    box.replaceChildren();
+    box.appendChild(el("p", "hint", t("suggest.summary", {
+        n: fmtInt(data.suggestions.length), keys: fmtInt(data.checked.keys), raw: fmtInt(data.checked.raw),
+        dropped: fmtInt(data.dropped),
+    })));
+    if (data.suggestions.length === 0) {
+        box.appendChild(el("p", "text-muted", t("suggest.none")));
+        return;
+    }
+    for (const type of ["uri", "ua", "asn"]) {
+        const list = data.suggestions.filter(s => s.type === type);
+        if (list.length === 0) {
+            continue;
+        }
+        box.appendChild(el("h3", "", t(`suggest.types.${type}`)));
+        const table = el("table", "table suggestions");
+        const head = el("tr");
+        for (const c of ["rule", "confidence", "count", "share", "addresses", "hours", "examples"]) {
+            head.appendChild(el("th", ["count", "share", "addresses", "hours"].includes(c) ? "num" : "",
+                t(`suggest.cols.${c}`)));
+        }
+        table.appendChild(el("thead")).appendChild(head);
+        const body = table.appendChild(el("tbody"));
+        list.forEach(s => body.appendChild(suggestionRow(s)));
+        const wrap = el("div", "table-wrap");
+        wrap.appendChild(table);
+        box.appendChild(wrap);
+    }
+}
+
+// On request only (not with the refresh): it reads the top lists of several days
+async function loadSuggestions(): Promise<void> {
+    const button = <HTMLButtonElement>$("#suggest-form button");
+    const days = (<HTMLSelectElement>$("#suggest-days")).value;
+    button.disabled = true;
+    button.textContent = t("suggest.running");
+    try {
+        renderSuggestions(await get<Suggestions>("suggestions", {days}));
+    } finally {
+        button.disabled = false;
+        button.textContent = t("suggest.run");
+    }
+}
+
 // --------------------------------------------------------------------------------------------------------------------
 // Loading
 // --------------------------------------------------------------------------------------------------------------------
@@ -426,6 +520,10 @@ function init(): void {
     $("#ip-form").addEventListener("submit", ev => {
         ev.preventDefault();
         showIp((<HTMLInputElement>$("#ip-input")).value);
+    });
+    $("#suggest-form").addEventListener("submit", ev => {
+        ev.preventDefault();
+        loadSuggestions().catch(showError);
     });
     document.addEventListener("visibilitychange", () => {
         if (!document.hidden) {

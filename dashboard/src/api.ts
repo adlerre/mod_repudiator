@@ -60,6 +60,8 @@ export interface TopEntry {
     count: number;
     acted: number;
     error: number;
+    ok?: number;   // asn, path, ua: passed on and answered with 2xx/304
+    fail?: number; // asn, path, ua: passed on and answered with 4xx
 }
 
 export interface Top {
@@ -99,6 +101,35 @@ export interface Events {
     from: number;
     to: number;
     events: RawEvent[];
+}
+
+// A rule suggestion (see README, "Rule suggestions")
+export interface Suggestion {
+    type: "uri" | "ua" | "asn";
+    kind: "hidden" | "directory" | "extension" | "product" | "exact";
+    pattern: string;
+    directive: string;
+    confidence: "high" | "medium" | "low";
+    weight: number;
+    covered: boolean; // the module acted on at least 90 % of the requests already
+    count: number;
+    acted: number;
+    fail: number;
+    ok: number;
+    share: number; // failed or acted on
+    addresses: number;
+    hours: number;
+    keys: number;
+    examples: string[];
+}
+
+export interface Suggestions {
+    from: number;
+    to: number;
+    days: number;
+    checked: { keys: number; raw: number };
+    dropped: number;
+    suggestions: Suggestion[];
 }
 
 export type Params = Record<string, string | number | undefined>;

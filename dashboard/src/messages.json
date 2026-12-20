@@ -103,6 +103,46 @@
       "label": "Notfallmodus",
       "active": "Notfallmodus aktiv auf {nodes}",
       "badge": "Notfall"
+    },
+    "suggest": {
+      "title": "Regelvorschläge",
+      "hint": "Pfade, User-Agents und ASNs, die von vielen Adressen über viele Stunden immer wieder fehlschlagen (4xx) oder auf die das Modul reagiert, aber nie erfolgreich sind. Nur Vorschläge: jede Regel vor dem Übernehmen in die Konfiguration prüfen.",
+      "days": "Zeitraum",
+      "ranges": {
+        "1": "1 Tag",
+        "3": "3 Tage",
+        "7": "7 Tage",
+        "14": "14 Tage",
+        "30": "30 Tage"
+      },
+      "run": "Vorschläge berechnen",
+      "running": "Berechne …",
+      "none": "Keine Vorschläge im Zeitraum.",
+      "summary": "{n} Vorschläge, geprüft gegen {keys} Schlüssel der Top-Listen und {raw} erfolgreiche Rohdaten; {dropped} Muster verworfen, weil sie erfolgreiche Anfragen getroffen hätten.",
+      "types": {
+        "uri": "Pfade",
+        "ua": "User-Agents",
+        "asn": "Autonome Systeme"
+      },
+      "confidence": {
+        "high": "hoch",
+        "medium": "mittel",
+        "low": "niedrig"
+      },
+      "covered": "bereits erfasst",
+      "coveredTitle": "Das Modul hat schon auf mindestens 90 % dieser Anfragen reagiert.",
+      "copy": "Kopieren",
+      "copied": "Kopiert",
+      "cols": {
+        "rule": "Regel",
+        "confidence": "Sicherheit",
+        "count": "Anfragen",
+        "share": "fehlgeschlagen/Aktion",
+        "addresses": "Adressen",
+        "hours": "Stunden",
+        "examples": "Beispiele"
+      },
+      "more": "+{n} weitere"
     }
   },
   "en": {
@@ -209,6 +249,46 @@
       "label": "Emergency mode",
       "active": "Emergency mode active on {nodes}",
       "badge": "Emergency"
+    },
+    "suggest": {
+      "title": "Rule suggestions",
+      "hint": "Paths, user agents and ASNs that fail again and again (4xx) or that the module acts on, from many addresses over many hours, but never succeed. Suggestions only: check every rule before adding it to the configuration.",
+      "days": "Range",
+      "ranges": {
+        "1": "1 day",
+        "3": "3 days",
+        "7": "7 days",
+        "14": "14 days",
+        "30": "30 days"
+      },
+      "run": "Compute suggestions",
+      "running": "Computing …",
+      "none": "No suggestions in this range.",
+      "summary": "{n} suggestions, checked against {keys} keys of the top lists and {raw} successful raw events; {dropped} patterns dropped because they would have matched successful requests.",
+      "types": {
+        "uri": "Paths",
+        "ua": "User agents",
+        "asn": "Autonomous systems"
+      },
+      "confidence": {
+        "high": "high",
+        "medium": "medium",
+        "low": "low"
+      },
+      "covered": "already handled",
+      "coveredTitle": "The module acted on at least 90 % of these requests already.",
+      "copy": "Copy",
+      "copied": "Copied",
+      "cols": {
+        "rule": "Rule",
+        "confidence": "Confidence",
+        "count": "Requests",
+        "share": "failed/acted on",
+        "addresses": "Addresses",
+        "hours": "Hours",
+        "examples": "Examples"
+      },
+      "more": "+{n} more"
     }
   }
 }
