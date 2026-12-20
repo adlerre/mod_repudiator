@@ -33,6 +33,7 @@ DASH_CONF=/etc/httpd/conf.d/repudiator-stats-dashboard.conf
 DASH_DIR=/var/www/repudiator-stats-dashboard
 DASH_USER=stats
 DASH_PASSWORD=stats-test
+SUGGEST_CONF=/etc/httpd/conf.d/zz-repudiator-suggestions.conf
 NODE=$(hostname)
 
 PASSED=0
@@ -99,7 +100,7 @@ cmd_setup() {
 # --------------------------------------------------------------------------------------------------------------------
 
 # Writes the configurations. Variables: SAMPLE, SAMPLE_POW, PER_IP, QUERY, ANONYMIZE, RAW_SAMPLE, EMERGENCY
-# (RepudiatorEmergencyRate)
+# (RepudiatorEmergencyRate), STATD_EXTRA (more lines for the statd configuration)
 write_config() {
   [[ -s $SECRET_FILE ]] || die "no secret, run setup first"
   local secret
@@ -172,7 +173,9 @@ Listen 127.0.0.1:9600
 Database $DB
 Node $NODE $secret
 RawSample ${RAW_SAMPLE:-0.01}
+${STATD_EXTRA:-}
 EOF
+  rm -f "$SUGGEST_CONF"
 }
 
 statd_running() { pgrep -f "$STATD( |\$)" > /dev/null; }
@@ -239,8 +242,8 @@ reset_all() {
 write_load() {
   cat > "$LOAD" <<'EOF'
 #!/usr/bin/env python3
-# Reads "ip count [path]" lines from stdin and sends count GET requests from source address ip (keep-alive).
-# {i} in path is replaced by the request number. Prints the status codes received as JSON.
+# Reads "ip count [path [user agent]]" lines from stdin and sends count GET requests from source address ip
+# (keep-alive). {i} in path is replaced by the request number. Prints the status codes received as JSON.
 import collections, http.client, json, sys
 status = collections.Counter()
 errors = 0
@@ -249,12 +252,13 @@ for line in sys.stdin:
     if not parts:
         continue
     ip, n, path = parts[0], int(parts[1]), parts[2] if len(parts) > 2 else '/'
+    ua = ' '.join(parts[3:]) if len(parts) > 3 else 'repudiator-stats-test'
     conn = None
     for i in range(n):
         try:
             if conn is None:
                 conn = http.client.HTTPConnection('127.0.0.1', 80, source_address=(ip, 0), timeout=10)
-            conn.request('GET', path.replace('{i}', str(i)), headers={'User-Agent': 'repudiator-stats-test'})
+            conn.request('GET', path.replace('{i}', str(i)), headers={'User-Agent': ua})
             r = conn.getresponse()
             r.read()
             status[str(r.status)] += 1
@@ -311,11 +315,11 @@ EOF
   info "load: $(jq -c '.status' <<< "$LOAD_RESULT"), errors $(jq '.errors' <<< "$LOAD_RESULT")"
 }
 
-# ips prefix n count [path]: n addresses prefix.a.b with count requests each
+# ips prefix n count [path [user agent]]: n addresses prefix.a.b with count requests each
 ips() {
-  local prefix=$1 n=$2 count=$3 path=${4:-/}
+  local prefix=$1 n=$2 count=$3 path=${4:-/} ua=${5:-}
   for ((k = 0; k < n; ++k)); do
-    echo "$prefix.$((k / 250)).$((k % 250 + 1)) $count $path"
+    echo "$prefix.$((k / 250)).$((k % 250 + 1)) $count $path $ua"
   done
 }
 
@@ -418,6 +422,9 @@ declare -A TESTS=(
   [ST-24]="API: invalid requests, and queries during load don't disturb the receiving"
   [ST-25]="Dashboard behind Apache: login required, hashed file names and cache headers, API through the proxy"
   [ST-30]="Emergency mode: flagged events in emergency_minute, /api/emergency, /api/nodes and /metrics"
+  [ST-32]="Rule suggestions from scanner load: ok/fail/addresses, patterns, counter check, rules work in Apache"
+  [ST-33]="Rule suggestions from top list rows: ASN, covered, thresholds, invalid parameters"
+  [ST-34]="Database of an older version: the columns ok, fail and ips are added at the start"
 )
 
 test_ST-14() {
@@ -566,6 +573,11 @@ test_ST-21() {
   check_eq "user_version" 2 "$(sql "PRAGMA user_version")"
   check_eq "tables" "counts_hour counts_minute emergency_hour emergency_minute events nodes rollup_pending top_hour top_minute " \
     "$(sql "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name" | tr '\n' ' ')"
+  local t
+  for t in top_minute top_hour; do
+    check_eq "$t: columns ok, fail, ips" "ok fail ips " \
+      "$(sql "SELECT name FROM pragma_table_info('$t') WHERE name IN ('ok', 'fail', 'ips') ORDER BY cid" | tr '\n' ' ')"
+  done
 }
 
 # api path: body of a GET request to the API
@@ -727,6 +739,166 @@ test_ST-30() {
   metric=$(api /metrics | awk -v n="repudiator_emergency_events{node=\"$NODE\"}" '$1 == n {print $2}')
   check_eq "metrics: emergency events of the last complete minute" \
     "$(sql "SELECT coalesce(sum(events), 0) FROM emergency_minute WHERE time = $minute")" "$metric"
+  check_statd_log_clean
+}
+
+# suggestions [days]: the JSON of /api/suggestions
+suggestions() { api "/api/suggestions${1:+?days=$1}"; }
+
+# has_pattern json pattern: 1 if a suggestion has exactly this pattern
+has_pattern() { jq --arg p "$2" '[.suggestions[] | select(.pattern == $p)] | length > 0 | if . then 1 else 0 end' <<< "$1"; }
+
+# status_from ip path [user agent]: HTTP status of one request from source address ip
+status_from() {
+  curl -s -o /dev/null -w '%{http_code}' --interface "$1" -A "${3:-repudiator-stats-test}" "http://127.0.0.1$2"
+}
+
+test_ST-32() {
+  # Thresholds for a short test: one hour, 20 requests, 5 addresses; every confidence blocks (-1000)
+  STATD_EXTRA=$'SuggestMinHours 1\nSuggestMinCount 20\nSuggestMinAddresses 5\nSuggestWeights -1000 -1000 -1000' \
+    RAW_SAMPLE=1 reset_all
+  # Successful requests that must stop broader patterns: a .php file and a page under /app/
+  echo "info" > /var/www/html/info.php
+  mkdir -p /var/www/html/app
+  echo "ok" > /var/www/html/app/ok.html
+  local legit="Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0"
+  load < <(
+    for p in /wp-admin/setup-config.php /wp-admin/install.php /wp-admin/admin-ajax.php /wp-includes/wlwmanifest.xml \
+      /wp-includes/x.js /wp-includes/y.js /wp-login.php /.env /.git/config /api/.env /app/missing1 /app/missing2 /app/missing3 /shell.php /test.php; do
+      ips 127.31 10 2 "$p" "python-requests/2.31.0"
+      ips 127.32 10 2 "$p" "python-requests/2.28.1"
+    done
+    ips 127.33 10 5 / "$legit"
+    ips 127.33 10 2 /info.php "$legit"
+    ips 127.33 10 2 /app/ok.html "$legit"
+  )
+  wait_events "$LOAD_TOTAL"
+  wait_settled
+  wait_minute_written
+
+  local top
+  top=$(api "/api/top?dim=path&limit=100&from=$(($(date +%s) - 600))")
+  check_eq "top: /wp-login.php ok, fail" "0 40" \
+    "$(jq -r '.entries[] | select(.key == "/wp-login.php") | "\(.ok) \(.fail)"' <<< "$top")"
+  check_eq "top: / ok, fail" "50 0" "$(jq -r '.entries[] | select(.key == "/") | "\(.ok) \(.fail)"' <<< "$top")"
+  check_eq "top: ip without ok and fail" "null" \
+    "$(api "/api/top?dim=ip&from=$(($(date +%s) - 600))" | jq -r '.entries[0].ok')"
+
+  local sug
+  sug=$(suggestions 1)
+  info "suggestions:"
+  jq -r '.suggestions[] | "      \(.confidence) \(.directive) (\(.count) requests, \(.addresses) addresses)"' <<< "$sug"
+  check_eq 'directories merged: ^/wp-(admin|includes)/' 1 "$(has_pattern "$sug" '^/wp-(admin|includes)/')"
+  check_eq 'hidden segments: /\.(env|git)(/|$|\?)' 1 "$(has_pattern "$sug" '/\.(env|git)(/|$|\?)')"
+  check_eq 'exact path: ^/wp-login\.php($|\?)' 1 "$(has_pattern "$sug" '^/wp-login\.php($|\?)')"
+  check_eq "no extension rule (/info.php succeeded)" 0 "$(has_pattern "$sug" '\.php($|\?)')"
+  check_eq "no directory rule ^/app/ (/app/ok.html succeeded)" 0 "$(has_pattern "$sug" '^/app/')"
+  check_eq "exact path under /app/" 1 "$(has_pattern "$sug" '^/app/missing1($|\?)')"
+  check_eq 'product: ^python-requests([/ ;(]|$)' 1 "$(has_pattern "$sug" '^python-requests([/ ;(]|$)')"
+  check_eq "no rule for / or the browser" 0 \
+    "$(jq '[.suggestions[] | select(.pattern == "^/($|\\?)" or (.type == "ua" and (.pattern | test("Firefox"))))] | length' <<< "$sug")"
+  check_eq "no suggestion with ok > 0" 0 "$(jq '[.suggestions[] | select(.ok > 0)] | length' <<< "$sug")"
+  local addr
+  addr=$(jq '[.suggestions[] | select(.pattern == "^/wp-login\\.php($|\\?)") | .addresses][0] // 0' <<< "$sug")
+  check_true "addresses of /wp-login.php about 20" "$((addr >= 15 && addr <= 25))" "$addr"
+
+  local cli
+  cli=$("$STATD" -c "$STATD_CONF" --suggest --days 1)
+  check_true "CLI prints the rule with Apache quoting" \
+    "$(grep -qxF 'RepudiatorURIReputation "^/wp-login\\.php($|\\?)" -1000.0' <<< "$cli" && echo 1 || echo 0)" \
+    "$(grep -c '^Repudiator' <<< "$cli") rules"
+
+  # The suggested rules in Apache: they must parse and match like the counter check expects
+  grep '^Repudiator' <<< "$cli" > "$SUGGEST_CONF"
+  if httpd -t > /tmp/stats-test-httpd.log 2>&1; then pass "httpd -t with the suggested rules"; else
+    fail "httpd -t with the suggested rules: $(tail -3 /tmp/stats-test-httpd.log)"
+  fi
+  httpd -k graceful > /dev/null 2>&1
+  sleep 2
+  check_eq "new address, /wp-login.php?x=1 blocked" 403 "$(status_from 127.34.0.1 '/wp-login.php?x=1')"
+  check_eq "new address, /wp-admin/upgrade.php blocked" 403 "$(status_from 127.34.0.2 /wp-admin/upgrade.php)"
+  check_eq "new address, /.git/HEAD blocked" 403 "$(status_from 127.34.0.3 /.git/HEAD)"
+  check_eq "new address, python-requests/2.32.0 blocked" 403 "$(status_from 127.34.0.4 / python-requests/2.32.0)"
+  check_eq "new address, /info.php not blocked" 200 "$(status_from 127.34.0.5 /info.php "$legit")"
+  check_eq "new address, /app/ok.html not blocked" 200 "$(status_from 127.34.0.6 /app/ok.html "$legit")"
+  rm -f "$SUGGEST_CONF" /var/www/html/info.php
+  rm -rf /var/www/html/app
+  httpd -k graceful > /dev/null 2>&1
+  check_statd_log_clean
+}
+
+test_ST-33() {
+  STATD_EXTRA=$'SuggestMinHours 3\nSuggestMinCount 50\nSuggestMinAddresses 5' reset_all
+  # 12 complete hours of top list rows (high confidence needs 4 x SuggestMinHours); X'01..' (all 32 registers 1)
+  # estimates about 45 addresses, X'01 00..' 1
+  local many one
+  many="X'$(printf '01%.0s' $(seq 32))'"
+  one="X'01$(printf '00%.0s' $(seq 31))'"
+  sql "WITH RECURSIVE h(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM h WHERE n < 12),
+         r(dim, key, count, acted, ok, fail, ips) AS (VALUES
+           ('asn', '64496', 100, 60, 0, 38, $many),
+           ('asn', '64497', 1000, 10, 900, 90, $many),
+           ('path', '/blocked-mostly', 30, 29, 0, 1, $many),
+           ('path', '/single-address', 30, 0, 0, 30, $one),
+           ('path', '/few-requests', 4, 0, 0, 4, $many),
+           ('path', '/sometimes-ok', 30, 0, 1, 29, $many),
+           ('path', '/raw-ok', 30, 0, 0, 30, $many),
+           ('ua', 'scanner/1.0', 30, 0, 0, 30, $many))
+       INSERT INTO top_hour (time, dim, key, count, acted, error, ok, fail, ips)
+       SELECT strftime('%s', 'now') / 3600 * 3600 - n * 3600, dim, key, count, acted, 0, ok, fail, ips FROM h, r"
+  # A successful raw event: the counter check also reads the raw events (full URI with query string)
+  sql "INSERT INTO events (time, node, kind, state, uri, status)
+       VALUES ((strftime('%s', 'now') - 7200) * 1000000, '$NODE', 'request', 'OK', '/raw-ok?page=2', 200)"
+  local sug
+  sug=$(suggestions)
+  info "suggestions:"
+  jq -r '.suggestions[] | "      \(.confidence) \(.directive) covered=\(.covered)"' <<< "$sug"
+  check_eq "ASN 64496: medium (never high), -400" "RepudiatorASNReputation 64496 -400.0 medium" \
+    "$(jq -r '.suggestions[] | select(.type == "asn") | "\(.directive) \(.confidence)"' <<< "$sug")"
+  check_eq "/blocked-mostly covered" true \
+    "$(jq -r '.suggestions[] | select(.pattern == "^/blocked-mostly($|\\?)") | .covered' <<< "$sug")"
+  check_eq "UA scanner/1.0 exact, high" '^scanner/1\.0$ high' \
+    "$(jq -r '.suggestions[] | select(.type == "ua") | "\(.pattern) \(.confidence)"' <<< "$sug")"
+  check_eq "not suggested: one address, few requests, sometimes ok" 0 \
+    "$(jq '[.suggestions[] | select(.pattern | test("single|few|sometimes"))] | length' <<< "$sug")"
+  check_eq "/raw-ok dropped by the raw events" "0 1" \
+    "$(jq -r '"\([.suggestions[] | select(.pattern | test("raw-ok"))] | length) \(.dropped)"' <<< "$sug")"
+  check_eq "checked: keys and raw events" "1 1" "$(jq -r '"\(.checked.keys) \(.checked.raw)"' <<< "$sug")"
+  check_eq "days=0" 400 "$(api_status '/api/suggestions?days=0')"
+  check_eq "days=91 (HourRetention 90)" 400 "$(api_status '/api/suggestions?days=91')"
+  "$STATD" -c "$STATD_CONF" --suggest --days 91 > /dev/null 2>&1
+  check_eq "CLI --days 91" 2 "$?"
+  check_true "CLI: covered rules commented out" \
+    "$("$STATD" -c "$STATD_CONF" --suggest | grep -qxF '# RepudiatorURIReputation "^/blocked-mostly($|\\?)" -1000.0' \
+      && echo 1 || echo 0)" "covered section"
+  check_statd_log_clean
+}
+
+test_ST-34() {
+  reset_all
+  stop_statd
+  rm -f "$DB" "$DB-wal" "$DB-shm"
+  # The top lists as version 1.31.0 created them
+  sql "CREATE TABLE top_minute (time INTEGER NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL, count REAL NOT NULL,
+         acted REAL NOT NULL, error REAL NOT NULL, PRIMARY KEY (time, dim, key)) WITHOUT ROWID;
+       CREATE TABLE top_hour (time INTEGER NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL, count REAL NOT NULL,
+         acted REAL NOT NULL, error REAL NOT NULL, PRIMARY KEY (time, dim, key)) WITHOUT ROWID;
+       INSERT INTO top_hour VALUES (strftime('%s', 'now') / 3600 * 3600 - 3600, 'path', '/old', 10, 1, 0);
+       PRAGMA user_version = 2;"
+  : > "$STATD_LOG"
+  start_statd
+  sleep 1
+  check_eq "log: columns added" 6 "$(grep -c 'added the column' "$STATD_LOG")"
+  test_ST-21
+  check_eq "old row kept, ok and fail 0" "/old|10.0|0.0|0.0" \
+    "$(sql "SELECT key, count, ok, fail FROM top_hour WHERE key = '/old'")"
+  check_eq "top with the old row" "/old" \
+    "$(api "/api/top?dim=path&step=hour&from=$(($(date +%s) - 86400))" | jq -r '.entries[0].key')"
+  stop_statd
+  : > "$STATD_LOG"
+  start_statd
+  sleep 1
+  check_eq "second start: nothing to add" 0 "$(grep -c 'added the column' "$STATD_LOG")"
   check_statd_log_clean
 }
 
