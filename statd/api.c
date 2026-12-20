@@ -375,11 +375,12 @@ static int apiTop(api_req_t *req, api_buf_t *b) {
 
     const char *source = step == 60
                              ? "top_minute"
-                             : "(SELECT time, dim, key, count, acted, error FROM top_hour WHERE time < :split"
-                               " UNION ALL SELECT time - time % 3600, dim, key, count, acted, error FROM top_minute"
-                               " WHERE time >= :split)";
+                             : "(SELECT time, dim, key, count, acted, error, ok, fail FROM top_hour WHERE time < :split"
+                               " UNION ALL SELECT time - time % 3600, dim, key, count, acted, error, ok, fail"
+                               " FROM top_minute WHERE time >= :split)";
     sqlite3_stmt *stmt = apiPrepare(req, apr_psprintf(req->pool,
-                                                      "SELECT key, sum(count), sum(acted), sum(error) FROM %s"
+                                                      "SELECT key, sum(count), sum(acted), sum(error), sum(ok),"
+                                                      " sum(fail) FROM %s"
                                                       " WHERE dim = :dim AND time >= :from AND time < :to"
                                                       " GROUP BY key ORDER BY 2 DESC, 1 LIMIT :limit", source));
     if (stmt == NULL) {
@@ -398,8 +399,13 @@ static int apiTop(api_req_t *req, api_buf_t *b) {
     for (int n = 0; sqlite3_step(stmt) == SQLITE_ROW; ++n) {
         bufStr(b, n > 0 ? ", {\"key\": " : "{\"key\": ");
         bufJsonColumn(b, stmt, 0);
-        bufPrintf(b, ", \"count\": %.15g, \"acted\": %.15g, \"error\": %.15g}", sqlite3_column_double(stmt, 1),
+        bufPrintf(b, ", \"count\": %.15g, \"acted\": %.15g, \"error\": %.15g", sqlite3_column_double(stmt, 1),
                   sqlite3_column_double(stmt, 2), sqlite3_column_double(stmt, 3));
+        if (strcmp(dim, "asn") == 0 || strcmp(dim, "path") == 0 || strcmp(dim, "ua") == 0) {
+            bufPrintf(b, ", \"ok\": %.15g, \"fail\": %.15g", sqlite3_column_double(stmt, 4),
+                      sqlite3_column_double(stmt, 5));
+        }
+        bufStr(b, "}");
     }
     bufStr(b, "]}");
     sqlite3_finalize(stmt);
@@ -443,6 +449,21 @@ static int apiEvents(api_req_t *req, api_buf_t *b) {
     }
     bufStr(b, "]}");
     sqlite3_finalize(stmt);
+    return MHD_HTTP_OK;
+}
+
+// /api/suggestions: rule suggestions (see suggest.c)
+static int apiSuggestions(api_req_t *req, api_buf_t *b) {
+    const int days = (int) apiInt(req, "days", statd_cfg.suggestDays, 1, statd_cfg.hourRetention);
+    if (req->error != NULL) {
+        return MHD_HTTP_BAD_REQUEST;
+    }
+    sug_ctx_t ctx;
+    if (suggestRun(&ctx, req->pool, api_db, days, req->now) != 0) {
+        req->error = ctx.error != NULL ? ctx.error : "database error";
+        return MHD_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    suggestJson(&ctx, b);
     return MHD_HTTP_OK;
 }
 
@@ -565,6 +586,8 @@ static api_result_t apiHandler(__attribute__((unused)) void *cls, struct MHD_Con
         status = apiEmergency(&req, &b);
     } else if (strcmp(url, "/api/events") == 0) {
         status = apiEvents(&req, &b);
+    } else if (strcmp(url, "/api/suggestions") == 0) {
+        status = apiSuggestions(&req, &b);
     } else if (strcmp(url, "/metrics") == 0) {
         status = apiMetrics(&req, &b);
         type = "text/plain; version=0.0.4";
@@ -620,6 +643,10 @@ static int apiStart(void) {
         return -1;
     }
     sqlite3_busy_timeout(api_db, 5000);
+    if (hllRegister(api_db) != 0) {
+        logMsg(LOG_ERR, "api: can't register the functions: %s", sqlite3_errmsg(api_db));
+        return -1;
+    }
     // Like the writer: no temporary files for large sorts (private /tmp, not writable for the SELinux domain)
     sqlite3_exec(api_db, "PRAGMA temp_store = MEMORY", NULL, NULL, NULL);
 

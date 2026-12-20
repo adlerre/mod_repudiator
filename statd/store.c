@@ -43,14 +43,17 @@ static const char *const store_schema =
     " kind TEXT NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL,"
     " count REAL NOT NULL, events INTEGER NOT NULL, bytes REAL NOT NULL, duration REAL NOT NULL,"
     " PRIMARY KEY (time, node, vhost, backend, token, kind, state, status)) WITHOUT ROWID;"
-    // Top lists: dim is ip, asn, country, path or ua
+    // Top lists: dim is ip, asn, country, path or ua. ok, fail and ips (see hll.c) only for asn, path and ua; added
+    // without a new schema version (storeAddColumns), older versions leave them at their defaults.
     "CREATE TABLE IF NOT EXISTS top_minute ("
     " time INTEGER NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL,"
     " count REAL NOT NULL, acted REAL NOT NULL, error REAL NOT NULL,"
+    " ok REAL NOT NULL DEFAULT 0, fail REAL NOT NULL DEFAULT 0, ips BLOB,"
     " PRIMARY KEY (time, dim, key)) WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS top_hour ("
     " time INTEGER NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL,"
     " count REAL NOT NULL, acted REAL NOT NULL, error REAL NOT NULL,"
+    " ok REAL NOT NULL DEFAULT 0, fail REAL NOT NULL DEFAULT 0, ips BLOB,"
     " PRIMARY KEY (time, dim, key)) WITHOUT ROWID;"
     // Hours whose minutes changed and that have to be summed up (again)
     "CREATE TABLE IF NOT EXISTS rollup_pending (hour INTEGER PRIMARY KEY);"
@@ -144,17 +147,47 @@ static void storeLoadNodes(void) {
     sqlite3_finalize(stmt);
 }
 
+// Adds the columns ok, fail and ips to the top lists of a database of an older version (one by one, so a database
+// that got only some of them, whyever, is completed)
+static int storeAddColumns(void) {
+    static const char *const tables[] = {"top_minute", "top_hour"};
+    static const char *const columns[][2] = {
+        {"ok", "REAL NOT NULL DEFAULT 0"}, {"fail", "REAL NOT NULL DEFAULT 0"}, {"ips", "BLOB"}
+    };
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); ++t) {
+        for (size_t c = 0; c < sizeof(columns) / sizeof(columns[0]); ++c) {
+            char sql[128];
+            sqlite3_stmt *stmt;
+            snprintf(sql, sizeof(sql), "SELECT %s FROM %s LIMIT 0", columns[c][0], tables[t]);
+            if (sqlite3_prepare_v2(store_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+                sqlite3_finalize(stmt);
+                continue;
+            }
+            snprintf(sql, sizeof(sql), "ALTER TABLE %s ADD COLUMN %s %s", tables[t], columns[c][0], columns[c][1]);
+            if (storeExec(sql) != 0) {
+                return -1;
+            }
+            logMsg(LOG_NOTICE, "database: added the column %s to %s", columns[c][0], tables[t]);
+        }
+    }
+    return 0;
+}
+
 static int storeOpen(const char *path) {
     if (sqlite3_open_v2(path, &store_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK) {
         logMsg(LOG_ERR, "can't open database %s: %s", path, sqlite3_errmsg(store_db));
         return -1;
     }
     sqlite3_busy_timeout(store_db, 5000);
+    if (hllRegister(store_db) != 0) {
+        logMsg(LOG_ERR, "database: can't register the functions: %s", sqlite3_errmsg(store_db));
+        return -1;
+    }
 
     // temp_store: sorts of the hour rollup must not spill into temporary files: /tmp and /var/tmp are private
     // (PrivateTmp) and not writable for the SELinux domain, and the failed write aborts the whole transaction
     if (storeExec("PRAGMA journal_mode = WAL") != 0 || storeExec("PRAGMA synchronous = NORMAL") != 0
-        || storeExec("PRAGMA temp_store = MEMORY") != 0 || storeExec(store_schema) != 0) {
+        || storeExec("PRAGMA temp_store = MEMORY") != 0 || storeExec(store_schema) != 0 || storeAddColumns() != 0) {
         return -1;
     }
 

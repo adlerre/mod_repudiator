@@ -18,7 +18,11 @@ typedef struct {
     double count;
     double error;  // the count may be this much too high
     double acted;  // part of count that the module acted on (not exact for replaced counters)
+    double ok;     // part of count passed on and answered with 2xx or 304 (likewise)
+    double fail;   // part of count passed on and answered with 4xx (likewise)
     int heapPos;
+    int spread;    // ips holds the distinct client addresses
+    unsigned char ips[HLL_REGISTERS];
     char key[TOPK_KEY_SIZE];
 } topk_counter_t;
 
@@ -76,8 +80,26 @@ static void topkSiftDown(topk_t *t, int i) {
     }
 }
 
-// Counts key with weight; acted: the module acted on the event
-static void topkAdd(topk_t *t, const char *key, const double weight, const int acted) {
+// What an event adds to a counter besides its weight
+typedef struct {
+    int acted;      // the module acted on the event
+    int ok;         // passed on, answered with 2xx or 304
+    int fail;       // passed on, answered with 4xx
+    const char *ip; // client address for the spread, or NULL
+} topk_event_t;
+
+static void topkCount(topk_counter_t *c, const double weight, const topk_event_t *ev) {
+    c->acted += ev->acted ? weight : 0.0;
+    c->ok += ev->ok ? weight : 0.0;
+    c->fail += ev->fail ? weight : 0.0;
+    if (ev->ip != NULL) {
+        hllAdd(c->ips, ev->ip);
+        c->spread = 1;
+    }
+}
+
+// Counts key with weight
+static void topkAdd(topk_t *t, const char *key, const double weight, const topk_event_t *ev) {
     size_t len = strlen(key);
     if (len >= TOPK_KEY_SIZE) {
         len = TOPK_KEY_SIZE - 1;
@@ -86,7 +108,7 @@ static void topkAdd(topk_t *t, const char *key, const double weight, const int a
     topk_counter_t *c = apr_hash_get(t->index, key, (apr_ssize_t) len);
     if (c != NULL) {
         c->count += weight;
-        c->acted += acted ? weight : 0.0;
+        topkCount(c, weight, ev);
         topkSiftDown(t, c->heapPos);
         return;
     }
@@ -105,7 +127,10 @@ static void topkAdd(topk_t *t, const char *key, const double weight, const int a
         c->error = c->count;
         c->count += weight;
     }
-    c->acted = acted ? weight : 0.0;
+    c->acted = c->ok = c->fail = 0.0;
+    c->spread = 0;
+    memset(c->ips, 0, sizeof(c->ips));
+    topkCount(c, weight, ev);
     memcpy(c->key, key, len);
     c->key[len] = '\0';
     apr_hash_set(t->index, c->key, (apr_ssize_t) len, c);
@@ -119,6 +144,18 @@ static void topkAdd(topk_t *t, const char *key, const double weight, const int a
 static int topkCompare(const void *a, const void *b) {
     const double ca = (*(topk_counter_t *const *) a)->count;
     const double cb = (*(topk_counter_t *const *) b)->count;
+    return ca < cb ? 1 : ca > cb ? -1 : 0;
+}
+
+static int topkCompareFail(const void *a, const void *b) {
+    const double ca = (*(topk_counter_t *const *) a)->fail;
+    const double cb = (*(topk_counter_t *const *) b)->fail;
+    return ca < cb ? 1 : ca > cb ? -1 : 0;
+}
+
+static int topkCompareActed(const void *a, const void *b) {
+    const double ca = (*(topk_counter_t *const *) a)->acted;
+    const double cb = (*(topk_counter_t *const *) b)->acted;
     return ca < cb ? 1 : ca > cb ? -1 : 0;
 }
 

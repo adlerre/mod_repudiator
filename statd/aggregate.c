@@ -12,7 +12,9 @@
 // - counters per minute by node, virtual host, backend, token, kind, state and status; kept in memory and added to
 //   counts_minute with every commit
 // - top lists per minute of client address, ASN, country, normalized path and User-Agent, as Space-Saving sketches
-//   that are written to top_minute once the minute is over
+//   that are written to top_minute once the minute is over; for ASN, path and User-Agent also the requests answered
+//   with 2xx/304 (ok) and with 4xx (fail) and the distinct client addresses (see hll.c), for the rule suggestions
+//   (suggest.c)
 // - events with the flag emergency per minute and node in emergency_minute (the node was in the emergency mode)
 // - a job sums the minutes of an hour up into counts_hour, top_hour and emergency_hour, again if late events changed
 //   them
@@ -21,7 +23,9 @@
 
 #define AGG_SKETCH_COUNTERS         1000   // counters per dimension and minute
 #define AGG_TOP_MINUTE              50     // entries per dimension and minute that are stored
+#define AGG_TOP_MINUTE_EXTRA        10     // ASN, path and User-Agent: also the keys with the most fail and acted
 #define AGG_TOP_HOUR                100    // entries per dimension and hour
+#define AGG_TOP_HOUR_EXTRA          50     // likewise per hour
 #define AGG_OPEN_MAX                8      // minutes with a sketch in memory
 #define AGG_SETTLE                  apr_time_from_sec(5)    // a minute's sketch is written this long after it ended
                                                             // and after its last event
@@ -55,6 +59,11 @@ typedef struct {
 enum { DIM_IP, DIM_ASN, DIM_COUNTRY, DIM_PATH, DIM_UA, DIM_COUNT };
 
 static const char *const agg_dim_names[DIM_COUNT] = {"ip", "asn", "country", "path", "ua"};
+
+// Dimensions with ok, fail and the spread of addresses
+static int aggDimSpread(const int d) {
+    return d == DIM_ASN || d == DIM_PATH || d == DIM_UA;
+}
 
 // Counters of one key in a minute
 typedef struct {
@@ -92,6 +101,7 @@ static apr_hash_t *agg_counters = NULL;
 static apr_hash_t *agg_emergency = NULL;
 static agg_minute_t *agg_open[AGG_OPEN_MAX];
 static topk_counter_t *agg_sorted[AGG_SKETCH_COUNTERS];
+static topk_counter_t *agg_extra[AGG_SKETCH_COUNTERS];
 static apr_time_t agg_last_rollup = 0;
 static apr_time_t agg_last_prune = 0;
 
@@ -112,10 +122,11 @@ static const char *const agg_emergency_sql =
     " ON CONFLICT (time, node) DO UPDATE SET events = events + excluded.events";
 
 static const char *const agg_top_sql =
-    "INSERT INTO top_minute (time, dim, key, count, acted, error) VALUES (?, ?, ?, ?, ?, ?)"
+    "INSERT INTO top_minute (time, dim, key, count, acted, error, ok, fail, ips) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
     " ON CONFLICT (time, dim, key)"
     " DO UPDATE SET count = count + excluded.count, acted = acted + excluded.acted,"
-    " error = error + excluded.error";
+    " error = error + excluded.error, ok = ok + excluded.ok, fail = fail + excluded.fail,"
+    " ips = hll_union(ips, excluded.ips)";
 
 static const char *const agg_rollup_sql =
     "DELETE FROM counts_hour WHERE time = ?1;"
@@ -124,12 +135,15 @@ static const char *const agg_rollup_sql =
     " FROM counts_minute WHERE time >= ?1 AND time < ?1 + 3600"
     " GROUP BY node, vhost, backend, token, kind, state, status;"
     "DELETE FROM top_hour WHERE time = ?1;"
-    "INSERT INTO top_hour (time, dim, key, count, acted, error)"
-    " SELECT ?1, dim, key, c, a, e FROM ("
-    "  SELECT dim, key, SUM(count) AS c, SUM(acted) AS a, SUM(error) AS e,"
-    "   ROW_NUMBER() OVER (PARTITION BY dim ORDER BY SUM(count) DESC) AS rn"
+    "INSERT INTO top_hour (time, dim, key, count, acted, error, ok, fail, ips)"
+    " SELECT ?1, dim, key, c, a, e, o, f, i FROM ("
+    "  SELECT dim, key, SUM(count) AS c, SUM(acted) AS a, SUM(error) AS e, SUM(ok) AS o, SUM(fail) AS f,"
+    "   hll_merge(ips) AS i,"
+    "   ROW_NUMBER() OVER (PARTITION BY dim ORDER BY SUM(count) DESC) AS rn,"
+    "   ROW_NUMBER() OVER (PARTITION BY dim ORDER BY SUM(fail) DESC) AS rf,"
+    "   ROW_NUMBER() OVER (PARTITION BY dim ORDER BY SUM(acted) DESC) AS ra"
     "  FROM top_minute WHERE time >= ?1 AND time < ?1 + 3600 GROUP BY dim, key)"
-    " WHERE rn <= ?2;"
+    " WHERE rn <= ?2 OR (dim IN ('asn', 'path', 'ua') AND ((rf <= ?3 AND f > 0) OR (ra <= ?3 AND a > 0)));"
     "DELETE FROM emergency_hour WHERE time = ?1;"
     "INSERT INTO emergency_hour (time, node, events)"
     " SELECT ?1, node, SUM(events) FROM emergency_minute WHERE time >= ?1 AND time < ?1 + 3600 GROUP BY node;";
@@ -314,25 +328,56 @@ static void aggregateFlushCounters(void) {
     agg_emergency = apr_hash_make(agg_counter_pool);
 }
 
+// Adds a counter to top_minute
+static void aggWriteTop(const apr_int64_t minute, const int d, const topk_counter_t *c) {
+    sqlite3_stmt *s = agg_top_stmt;
+    sqlite3_bind_int64(s, 1, minute);
+    sqlite3_bind_text(s, 2, agg_dim_names[d], -1, SQLITE_STATIC);
+    sqlite3_bind_text(s, 3, c->key, -1, SQLITE_STATIC);
+    sqlite3_bind_double(s, 4, c->count);
+    sqlite3_bind_double(s, 5, c->acted);
+    sqlite3_bind_double(s, 6, c->error);
+    sqlite3_bind_double(s, 7, c->ok);
+    sqlite3_bind_double(s, 8, c->fail);
+    if (c->spread) {
+        sqlite3_bind_blob(s, 9, c->ips, HLL_REGISTERS, SQLITE_STATIC);
+    } else {
+        sqlite3_bind_null(s, 9);
+    }
+    if (sqlite3_step(s) != SQLITE_DONE) {
+        logMsg(LOG_ERR, "database: adding top list: %s", sqlite3_errmsg(store_db));
+    }
+    sqlite3_reset(s);
+}
+
 // Writes the top lists of a minute to top_minute and frees them
 static void aggFlushMinute(const int slot, const apr_time_t now) {
     agg_minute_t *m = agg_open[slot];
     storeBegin(now);
-    sqlite3_stmt *s = agg_top_stmt;
     for (int d = 0; d < DIM_COUNT; ++d) {
         const int n = topkSorted(&m->dims[d], agg_sorted);
         for (int i = 0; i < n && i < AGG_TOP_MINUTE; ++i) {
-            const topk_counter_t *c = agg_sorted[i];
-            sqlite3_bind_int64(s, 1, m->minute);
-            sqlite3_bind_text(s, 2, agg_dim_names[d], -1, SQLITE_STATIC);
-            sqlite3_bind_text(s, 3, c->key, -1, SQLITE_STATIC);
-            sqlite3_bind_double(s, 4, c->count);
-            sqlite3_bind_double(s, 5, c->acted);
-            sqlite3_bind_double(s, 6, c->error);
-            if (sqlite3_step(s) != SQLITE_DONE) {
-                logMsg(LOG_ERR, "database: adding top list: %s", sqlite3_errmsg(store_db));
+            aggWriteTop(m->minute, d, agg_sorted[i]);
+        }
+        if (!aggDimSpread(d) || n <= AGG_TOP_MINUTE) {
+            continue;
+        }
+        // The rest by fail and by acted: a path that fails for many addresses is rarely among the most frequent
+        const int rest = n - AGG_TOP_MINUTE;
+        for (int pass = 0; pass < 2; ++pass) {
+            memcpy(agg_extra, agg_sorted + AGG_TOP_MINUTE, sizeof(topk_counter_t *) * (size_t) rest);
+            qsort(agg_extra, (size_t) rest, sizeof(topk_counter_t *), pass == 0 ? topkCompareFail : topkCompareActed);
+            for (int i = 0, written = 0; i < rest && written < AGG_TOP_MINUTE_EXTRA; ++i) {
+                topk_counter_t *c = agg_extra[i];
+                if ((pass == 0 ? c->fail : c->acted) <= 0.0) {
+                    break;
+                }
+                if (c->heapPos >= 0) { // not written in the first pass
+                    aggWriteTop(m->minute, d, c);
+                    c->heapPos = -1;
+                    ++written;
+                }
             }
-            sqlite3_reset(s);
         }
     }
     apr_int64_t lastHour = -1;
@@ -429,25 +474,30 @@ static void aggregateEvent(const statd_node_t *node, const statd_event_t *e, con
     // Top lists
     agg_minute_t *m = aggMinute(minute, now);
     m->lastEvent = now;
-    const int acted = eventActed(e);
+    const int passed = request && strcmp(e->state, "OK") == 0;
+    const topk_event_t plain = {eventActed(e), 0, 0, NULL};
+    const topk_event_t spread = {
+        plain.acted, passed && ((e->status >= 200 && e->status < 300) || e->status == 304),
+        passed && e->status >= 400 && e->status < 500, e->ip
+    };
     if (e->ip != NULL) {
-        topkAdd(&m->dims[DIM_IP], e->ip, weight, acted);
+        topkAdd(&m->dims[DIM_IP], e->ip, weight, &plain);
     }
     if (e->hasAsn) {
         char asn[24];
         snprintf(asn, sizeof(asn), "%.0f", e->asn);
-        topkAdd(&m->dims[DIM_ASN], asn, weight, acted);
+        topkAdd(&m->dims[DIM_ASN], asn, weight, &spread);
     }
     if (e->country != NULL) {
-        topkAdd(&m->dims[DIM_COUNTRY], e->country, weight, acted);
+        topkAdd(&m->dims[DIM_COUNTRY], e->country, weight, &plain);
     }
     if (request && e->uri != NULL) {
         char path[TOPK_KEY_SIZE];
         aggNormalizePath(e->uri, path, sizeof(path));
-        topkAdd(&m->dims[DIM_PATH], path, weight, acted);
+        topkAdd(&m->dims[DIM_PATH], path, weight, &spread);
     }
     if (request && e->ua != NULL) {
-        topkAdd(&m->dims[DIM_UA], e->ua, weight, acted);
+        topkAdd(&m->dims[DIM_UA], e->ua, weight, &spread);
     }
 }
 
@@ -492,8 +542,9 @@ static void aggRollup(const apr_time_t now) {
                 }
                 if (stmt != NULL) {
                     sqlite3_bind_int64(stmt, 1, hour);
-                    if (sqlite3_bind_parameter_count(stmt) >= 2) {
+                    if (sqlite3_bind_parameter_count(stmt) >= 3) {
                         sqlite3_bind_int(stmt, 2, AGG_TOP_HOUR);
+                        sqlite3_bind_int(stmt, 3, AGG_TOP_HOUR_EXTRA);
                     }
                     if (sqlite3_step(stmt) != SQLITE_DONE) {
                         logMsg(LOG_ERR, "database: summing up hour %lld: %s", (long long) hour,

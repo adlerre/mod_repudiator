@@ -120,6 +120,23 @@
         <h2 data-i18n="tokens.title"></h2>
         <div id="tokens"></div>
     </section>
+
+    <section id="suggestions">
+        <h2 data-i18n="suggest.title"></h2>
+        <p class="hint" data-i18n="suggest.hint"></p>
+        <form id="suggest-form" class="field">
+            <label for="suggest-days" data-i18n="suggest.days"></label>
+            <select id="suggest-days">
+                <option value="1" data-i18n="suggest.ranges.1"></option>
+                <option value="3" data-i18n="suggest.ranges.3"></option>
+                <option value="7" data-i18n="suggest.ranges.7" selected></option>
+                <option value="14" data-i18n="suggest.ranges.14"></option>
+                <option value="30" data-i18n="suggest.ranges.30"></option>
+            </select>
+            <button type="submit" data-i18n="suggest.run"></button>
+        </form>
+        <div id="suggest-result"></div>
+    </section>
 </main>
 </body>
 </html>

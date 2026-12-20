@@ -11,7 +11,10 @@
 // repudiator-statd: statistics server of mod_repudiator. Receives the signed event batches of the nodes and stores
 // them in SQLite as raw events and aggregates, and serves them over an HTTP API. Built as one translation unit from the files below.
 
+#include <ctype.h>
 #include <errno.h>
+#include <math.h>
+#include <regex.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -76,10 +79,12 @@ static void logMsg(const int level, const char *fmt, ...) {
 }
 
 #include "config.c"
+#include "hll.c"
 #include "store.c"
 #include "topk.c"
 #include "aggregate.c"
 #include "receive.c"
+#include "suggest.c"
 #include "api.c"
 
 static void onSignal(__attribute__((unused)) int sig) {
@@ -88,11 +93,12 @@ static void onSignal(__attribute__((unused)) int sig) {
 
 static void usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [-c config] [-t] [-d] [-v]\n"
+            "Usage: %s [-c config] [-t] [-d] [-v] [--suggest [--days n]]\n"
             "  -c config  configuration file (default " STATD_DEFAULT_CONFIG ")\n"
             "  -t         check the configuration and exit\n"
             "  -d         log debug messages\n"
-            "  -v         print the version and exit\n",
+            "  -v         print the version and exit\n"
+            "  --suggest  print rule suggestions of the last SuggestDays days (or --days n) and exit\n",
             prog);
 }
 
@@ -103,14 +109,39 @@ int main(int argc, const char *const argv[]) {
 
     const char *configPath = STATD_DEFAULT_CONFIG;
     int testOnly = 0;
+    int suggest = 0;
+    int days = 0;
 
+    static const apr_getopt_option_t options[] = {
+        {"config", 'c', 1, "configuration file"},
+        {"test", 't', 0, "check the configuration"},
+        {"debug", 'd', 0, "log debug messages"},
+        {"version", 'v', 0, "print the version"},
+        {"help", 'h', 0, "usage"},
+        {"suggest", 's', 0, "print rule suggestions"},
+        {"days", 'D', 1, "days of the suggestions"},
+        {NULL, 0, 0, NULL},
+    };
     apr_getopt_t *opt;
     apr_getopt_init(&opt, statd_pool, argc, argv);
-    char ch;
+    int ch;
     const char *arg;
     apr_status_t rv;
-    while ((rv = apr_getopt(opt, "c:tdvh", &ch, &arg)) == APR_SUCCESS) {
+    while ((rv = apr_getopt_long(opt, options, &ch, &arg)) == APR_SUCCESS) {
         switch (ch) {
+            case 's':
+                suggest = 1;
+                break;
+            case 'D': {
+                char *end;
+                const long v = strtol(arg, &end, 10);
+                if (*end != '\0' || v < 1 || v > 3650) {
+                    fprintf(stderr, "--days: expected 1 to 3650\n");
+                    return 2;
+                }
+                days = (int) v;
+                break;
+            }
             case 'c':
                 configPath = arg;
                 break;
@@ -139,6 +170,13 @@ int main(int argc, const char *const argv[]) {
     if (err != NULL) {
         logMsg(LOG_ERR, "%s", err);
         return 1;
+    }
+    if (suggest) {
+        if (days > statd_cfg.hourRetention) {
+            fprintf(stderr, "--days: at most HourRetention (%d)\n", statd_cfg.hourRetention);
+            return 2;
+        }
+        return suggestCommand(days > 0 ? days : statd_cfg.suggestDays);
     }
     if (testOnly) {
         printf("%s: OK (%d nodes, listen %s, api %s, database %s)\n", configPath, statd_cfg.nodes->nelts,

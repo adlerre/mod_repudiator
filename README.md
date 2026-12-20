@@ -2052,8 +2052,9 @@ statd/repudiator-statd -c conf/repudiator-statd.conf      # runs in the foregrou
 ```
 
 Options: `-c` configuration file (default `/etc/repudiator-statd.conf`), `-t`
-check the configuration, `-d` debug log, `-v` version. It stops on `SIGTERM`
-or `SIGINT` after committing the pending events.
+check the configuration, `-d` debug log, `-v` version, `--suggest` print the
+[rule suggestions](#rule-suggestions) (with `--days n` for another range) and
+exit. It stops on `SIGTERM` or `SIGINT` after committing the pending events.
 
 ### Configuration
 
@@ -2071,6 +2072,13 @@ One directive per line, `#` starts a comment (see
 | `MinuteRetention days`| `7`                                  | Days the aggregates per minute are kept                             |
 | `HourRetention days`  | `90`                                 | Days the aggregates per hour are kept                               |
 | `MaxConnections n`    | `64`                                 | Connections at the same time                                        |
+| `SuggestDays days`    | `7`                                  | Default range of the [rule suggestions](#rule-suggestions), at most `HourRetention` |
+| `SuggestMinCount n`   | `50`                                 | Requests a key needs in the range                                   |
+| `SuggestMinHours n`   | `3`                                  | Hours a key needs in the range                                      |
+| `SuggestMinAddresses n` | `5`                                | Distinct client addresses a key needs                               |
+| `SuggestMinShare share` | `0.95`                             | Share of the requests that failed (4xx) or that the module acted on |
+| `SuggestMinGroup n`   | `3`                                  | Paths that make a common pattern (directory, extension, hidden segment) |
+| `SuggestWeights high medium low` | `-1000 -400 -150`         | Reputation of the suggested rules by confidence                     |
 
 At least one `Node` is required. The node name is the host name of the node
 (`hostname`), as it appears in the `node` field of the events.
@@ -2122,9 +2130,9 @@ in seconds since 1970 (UTC).
 | Table           | Content                                                                                       |
 |-----------------|-----------------------------------------------------------------------------------------------|
 | `counts_minute` | Per minute, node, `vhost`, `backend`, `token`, `kind`, `state` and `status`: `count` (scaled), `events` (received), `bytes` and `duration` (sums, scaled); missing values are empty strings |
-| `top_minute`    | Per minute and dimension (`ip`, `asn`, `country`, `path`, `ua`): the 50 most frequent keys with `count`, `acted` (part the module acted on: everything but `OK` requests) and `error` |
+| `top_minute`    | Per minute and dimension (`ip`, `asn`, `country`, `path`, `ua`): the 50 most frequent keys with `count`, `acted` (part the module acted on: everything but `OK` requests) and `error`; for `asn`, `path` and `ua` also `ok` (passed on and answered with 2xx or 304), `fail` (passed on and answered with 4xx) and `ips` (estimate of the distinct client addresses, 32 bytes), plus up to 10 more keys with the most `fail` and 10 with the most `acted` |
 | `emergency_minute` | Per minute and node: `events` received with the flag `emergency` (the node was in the [emergency mode](#emergency-mode)) |
-| `counts_hour`, `top_hour`, `emergency_hour` | The minutes summed up per hour; top lists with 100 entries per dimension |
+| `counts_hour`, `top_hour`, `emergency_hour` | The minutes summed up per hour; top lists with 100 entries per dimension, for `asn`, `path` and `ua` plus up to 50 with the most `fail` and 50 with the most `acted` |
 
 The top lists are counted with the Space-Saving algorithm: at most 1000 keys
 per dimension and minute are held in memory, however many addresses an attack
@@ -2179,9 +2187,10 @@ the top lists of a minute appear 5 seconds after it ended.
 |----------|------------|--------|
 | `/api/nodes` | – | The configured nodes: `address`, `lastSeen`, `epoch`, `seq`, `batches`, `events`, `rejected`, `connected` (a batch within the last 90 seconds), `emergency` (events in the emergency mode in the current or the last complete minute) |
 | `/api/timeseries` | `from`, `to`, `step` (`minute`, `hour`), `by` (`state` (default), `node`, `vhost`, `backend`, `token`, `kind`, `status`, `none`), filters `node`, `vhost`, `backend`, `token`, `kind`, `state`, `status` | `series`: per key the `points` `[time, count, events, bytes, duration]` (count, bytes and duration scaled up for sampled requests) |
-| `/api/top` | `dim` (`ip`, `asn`, `country`, `path`, `ua`), `from`, `to`, `step`, `limit` (default 20, at most 1000) | `entries` with `key`, `count`, `acted`, `error`, largest first |
+| `/api/top` | `dim` (`ip`, `asn`, `country`, `path`, `ua`), `from`, `to`, `step`, `limit` (default 20, at most 1000) | `entries` with `key`, `count`, `acted`, `error` (for `asn`, `path` and `ua` also `ok`, `fail`), largest first |
 | `/api/emergency` | `from`, `to`, `step` | `nodes`: per node in the emergency mode the `points` `[time, events]` of the minutes or hours with events in the emergency mode |
 | `/api/events` | `from`, `to`, `limit` (default 100, at most 1000), filters `ip`, `node`, `kind`, `state`, `vhost`, `status` | Raw events, newest first, with the fields of the [events](#events) (`flags` comma separated) |
+| `/api/suggestions` | `days` (default `SuggestDays`, at most `HourRetention`) | [Rule suggestions](#rule-suggestions): `suggestions` with `type` (`uri`, `ua`, `asn`), `kind`, `pattern`, `directive` (the configuration line), `confidence`, `weight`, `covered`, `count`, `acted`, `fail`, `ok`, `share`, `addresses`, `hours`, `keys`, `examples`; `checked` (`keys`, `raw`: what the counter check compared with), `dropped` |
 | `/metrics` | – | Per node `repudiator_statd_node_connected`, `_last_seen_seconds`, `_batches_total`, `_events_total`, `_rejected_total`; `repudiator_statd_events_last_minute{kind, state}`; per node `repudiator_emergency_events` (events of the last complete minute in the emergency mode, 0 if none) |
 
 Invalid parameters give `400` with `{"error": "..."}`.
@@ -2192,12 +2201,72 @@ curl -s "http://127.0.0.1:9601/api/timeseries?from=$(($(date +%s) - 86400))&by=n
 curl -s 'http://127.0.0.1:9601/api/events?state=BLOCK&limit=20' | jq
 ```
 
+### Rule suggestions
+
+statd suggests rules for paths, User-Agents and ASNs that fail again and again,
+from many addresses and over many hours, but never succeed: typically scanners
+looking for `/wp-login.php`, `/.env` or `/phpmyadmin/`. The suggestions are
+computed on request (`repudiator-statd --suggest`, `/api/suggestions`, the
+dashboard) from the top lists of the range; nothing is applied. Check every
+rule before adding it to the configuration of mod_repudiator.
+
+1. A key (normalized path, User-Agent, ASN) is a candidate with at least
+   `SuggestMinCount` requests, `SuggestMinHours` hours and
+   `SuggestMinAddresses` distinct addresses in the range, at least
+   `SuggestMinShare` of its requests failed (4xx) or acted on by the module,
+   and no request answered with 2xx or 304 (ASNs: at most 1 %).
+2. Candidate paths with a common hidden segment (`/.env`, `/.git/`), a common
+   first directory or a common extension make one rule if at least
+   `SuggestMinGroup` of them do; directories with a common beginning are
+   merged (`^/wp-(admin|includes)/`). User-Agents of a common product make one
+   rule (`^python-requests([/ ;(]|$)`). The other candidates become exact
+   rules (`^/wp-login\.php($|\?)`), ASNs always.
+3. Counter check: every pattern is matched, case-insensitively like the
+   module, against the keys of the top lists answered with 2xx or 304 and
+   against the raw events answered with 2xx or 304 (the full URI with query
+   string). A pattern that matches any of them is not suggested; a group falls
+   back to its single keys. So a `.php` file that is served successfully stops
+   the rule `\.php($|\?)`.
+4. Confidence: high with at least 99 % failed or acted on and 4 times the
+   minimum addresses and hours, medium with twice the addresses and hours,
+   low otherwise; ASNs at most medium. The weight comes from
+   `SuggestWeights`. Rules whose requests the module already acted on to at
+   least 90 % are marked as covered (commented out in the text output).
+
+```sh
+repudiator-statd --suggest              # the last SuggestDays days
+repudiator-statd --suggest --days 30
+curl -s 'http://127.0.0.1:9601/api/suggestions?days=7' | jq -r '.suggestions[].directive'
+```
+
+The text output can be pasted into the configuration as it is (patterns in
+double quotes, backslashes doubled for Apache):
+
+```apache
+# Paths
+RepudiatorURIReputation "^/wp-(admin|includes)/" -1000.0
+#   high confidence: 1200 requests, 100.0 % failed or acted on, about 45 addresses, 40 hours, 6 paths
+RepudiatorURIReputation "/\\.(aws|env|git)(/|$|\\?)" -1000.0
+#   high confidence: 1000 requests, 100.0 % failed or acted on, about 45 addresses, 40 hours, 5 paths
+```
+
+Limits: the suggestions see only what the top lists hold (keys that are rare
+in every minute and hour are missing) and the raw events are a sample of the
+successful requests (`RawSample`), so a path that succeeds rarely may be
+missing from the counter check; the address estimate has an error of about
+18 % above 80 addresses and counts anonymized addresses
+(`RepudiatorStatsAnonymize truncate`) as one per network. The paths are the
+normalized ones (`{id}` becomes `[^/]+`). The suggestions are global, for all
+virtual hosts: add a rule to a virtual host instead if it should only apply
+there.
+
 ### Dashboard
 
 The dashboard is a static page (HTML, JavaScript, CSS) that reads the API.
 It shows the nodes, the events by state over time with totals, a breakdown by
 node, virtual host, backend, status or kind, the top lists, the raw events of
-one address and the use of the tokens. Time steps in which a node was in the
+one address, the use of the tokens and, on request, the
+[rule suggestions](#rule-suggestions) with a copy button per rule. Time steps in which a node was in the
 [emergency mode](#emergency-mode) are highlighted in the charts, and a notice
 at the top names the nodes that are in it now. The page is in German or English after the
 browser's language, light or dark after the system setting. It refreshes every

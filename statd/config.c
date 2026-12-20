@@ -44,6 +44,14 @@ typedef struct {
     double rawSample;    // share of the unremarkable events that are kept as raw events
     int maxConnections;
     apr_array_header_t *nodes; // statd_node_t
+    // Rule suggestions (suggest.c)
+    int suggestDays;          // default range
+    double suggestMinCount;   // requests of a key in the range
+    int suggestMinHours;      // hours with the key
+    int suggestMinAddresses;  // distinct client addresses
+    double suggestMinShare;   // share of the requests that failed (4xx) or that the module acted on
+    int suggestMinGroup;      // keys that make a common pattern
+    double suggestWeights[3]; // reputation for high, medium and low confidence
 } statd_config_t;
 
 static statd_config_t statd_cfg;
@@ -83,8 +91,30 @@ static const char *parseInt(const char *value, const long min, const long max, i
     return NULL;
 }
 
+static const char *parseDouble(const char *value, const double min, const double max, double *out) {
+    char *end;
+    errno = 0;
+    const double v = strtod(value, &end);
+    if (errno || end == value || *end != '\0' || !(v >= min && v <= max)) {
+        return "invalid number";
+    }
+    *out = v;
+    return NULL;
+}
+
 static const char *parseDirective(apr_pool_t *p, char **args, const int argc) {
     const char *key = args[0];
+    if (strcasecmp(key, "SuggestWeights") == 0) {
+        if (argc != 4) {
+            return "expected SuggestWeights high medium low";
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (parseDouble(args[i + 1], -1e6, 0.0, &statd_cfg.suggestWeights[i]) != NULL) {
+                return "expected three reputation values from -1000000 to 0";
+            }
+        }
+        return NULL;
+    }
     if (strcasecmp(key, "Node") == 0) {
         if (argc != 3) {
             return "expected Node name secret";
@@ -131,6 +161,24 @@ static const char *parseDirective(apr_pool_t *p, char **args, const int argc) {
     if (strcasecmp(key, "MaxConnections") == 0) {
         return parseInt(value, 1, 4096, &statd_cfg.maxConnections);
     }
+    if (strcasecmp(key, "SuggestDays") == 0) {
+        return parseInt(value, 1, 3650, &statd_cfg.suggestDays);
+    }
+    if (strcasecmp(key, "SuggestMinCount") == 0) {
+        return parseDouble(value, 1.0, 1e12, &statd_cfg.suggestMinCount);
+    }
+    if (strcasecmp(key, "SuggestMinHours") == 0) {
+        return parseInt(value, 1, 87600, &statd_cfg.suggestMinHours);
+    }
+    if (strcasecmp(key, "SuggestMinAddresses") == 0) {
+        return parseInt(value, 1, 1000000, &statd_cfg.suggestMinAddresses);
+    }
+    if (strcasecmp(key, "SuggestMinShare") == 0) {
+        return parseDouble(value, 0.5, 1.0, &statd_cfg.suggestMinShare);
+    }
+    if (strcasecmp(key, "SuggestMinGroup") == 0) {
+        return parseInt(value, 2, 1000, &statd_cfg.suggestMinGroup);
+    }
     if (strcasecmp(key, "RawSample") == 0) {
         char *end;
         errno = 0;
@@ -154,6 +202,15 @@ static const char *loadConfig(apr_pool_t *p, const char *path) {
     statd_cfg.hourRetention = 90;
     statd_cfg.rawSample = 0.01;
     statd_cfg.maxConnections = 64;
+    statd_cfg.suggestDays = 7;
+    statd_cfg.suggestMinCount = 50;
+    statd_cfg.suggestMinHours = 3;
+    statd_cfg.suggestMinAddresses = 5;
+    statd_cfg.suggestMinShare = 0.95;
+    statd_cfg.suggestMinGroup = 3;
+    statd_cfg.suggestWeights[0] = -1000.0;
+    statd_cfg.suggestWeights[1] = -400.0;
+    statd_cfg.suggestWeights[2] = -150.0;
     statd_cfg.nodes = apr_array_make(p, 8, sizeof(statd_node_t));
 
     FILE *f = fopen(path, "r");
@@ -195,6 +252,10 @@ static const char *loadConfig(apr_pool_t *p, const char *path) {
     }
     if (err == NULL && statd_cfg.apiListen == NULL) {
         err = parseListen(p, STATD_DEFAULT_API_LISTEN, &statd_cfg.apiListen, &statd_cfg.apiListenName);
+    }
+    if (err == NULL && statd_cfg.suggestDays > statd_cfg.hourRetention) {
+        err = apr_psprintf(p, "%s: SuggestDays (%d) is longer than HourRetention (%d)", path, statd_cfg.suggestDays,
+                           statd_cfg.hourRetention);
     }
     if (err == NULL && statd_cfg.nodes->nelts == 0) {
         err = apr_psprintf(p, "%s: no Node configured", path);
