@@ -1,3 +1,17 @@
+# [1.32.0](https://github.com/adlerre/mod_repudiator/compare/v1.31.0...v1.32.0) (2026-12-21)
+
+
+### Bug Fixes
+
+* browsers load the new dashboard and token pages after an update ([a9186f5](https://github.com/adlerre/mod_repudiator/commit/a9186f59d27a1f15a990a454d3eb03c7bd5e34bb))
+
+
+### Features
+
+* hide the already handled rule suggestions in the dashboard ([6c73079](https://github.com/adlerre/mod_repudiator/commit/6c73079e18f9a7946bacb937c1db9fd310e4c8e2))
+* rule suggestions for paths, User-Agents and ASNs in repudiator-statd ([1dd1e69](https://github.com/adlerre/mod_repudiator/commit/1dd1e69c2f71315db46432d5074002a505fd1e8e))
+* SuggestIgnore and a shorter text output of the rule suggestions ([6ea0b5f](https://github.com/adlerre/mod_repudiator/commit/6ea0b5fcd65bcb8d82629722bd048fba0c5d0058))
+
 # [1.31.0](https://github.com/adlerre/mod_repudiator/compare/v1.30.0...v1.31.0) (2026-12-14)
 
 
