@@ -93,12 +93,13 @@ static void onSignal(__attribute__((unused)) int sig) {
 
 static void usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [-c config] [-t] [-d] [-v] [--suggest [--days n]]\n"
+            "Usage: %s [-c config] [-t] [-d] [-v] [--suggest [--days n] [--show-handled]]\n"
             "  -c config  configuration file (default " STATD_DEFAULT_CONFIG ")\n"
             "  -t         check the configuration and exit\n"
             "  -d         log debug messages\n"
             "  -v         print the version and exit\n"
-            "  --suggest  print rule suggestions of the last SuggestDays days (or --days n) and exit\n",
+            "  --suggest  print rule suggestions of the last SuggestDays days (or --days n) and exit;\n"
+            "             --show-handled also lists the rules the module handles already\n",
             prog);
 }
 
@@ -111,6 +112,7 @@ int main(int argc, const char *const argv[]) {
     int testOnly = 0;
     int suggest = 0;
     int days = 0;
+    int showHandled = 0;
 
     static const apr_getopt_option_t options[] = {
         {"config", 'c', 1, "configuration file"},
@@ -120,6 +122,7 @@ int main(int argc, const char *const argv[]) {
         {"help", 'h', 0, "usage"},
         {"suggest", 's', 0, "print rule suggestions"},
         {"days", 'D', 1, "days of the suggestions"},
+        {"show-handled", 'H', 0, "list the suggestions handled already"},
         {NULL, 0, 0, NULL},
     };
     apr_getopt_t *opt;
@@ -131,6 +134,9 @@ int main(int argc, const char *const argv[]) {
         switch (ch) {
             case 's':
                 suggest = 1;
+                break;
+            case 'H':
+                showHandled = 1;
                 break;
             case 'D': {
                 char *end;
@@ -176,7 +182,7 @@ int main(int argc, const char *const argv[]) {
             fprintf(stderr, "--days: at most HourRetention (%d)\n", statd_cfg.hourRetention);
             return 2;
         }
-        return suggestCommand(days > 0 ? days : statd_cfg.suggestDays);
+        return suggestCommand(days > 0 ? days : statd_cfg.suggestDays, showHandled);
     }
     if (testOnly) {
         printf("%s: OK (%d nodes, listen %s, api %s, database %s)\n", configPath, statd_cfg.nodes->nelts,

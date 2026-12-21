@@ -31,6 +31,16 @@ typedef struct {
     int dirty; // changed since the last commit
 } statd_node_t;
 
+// SuggestIgnore: keys that are never suggested
+typedef struct {
+    int type;            // index into the dimensions of suggest.c: 0 path, 1 ua, 2 asn
+    const char *pattern;
+    regex_t re;
+} statd_ignore_t;
+
+static const char *const statd_ignore_dims[3] = {"path", "ua", "asn"};
+#define STATD_DEFAULT_IGNORE        "^/rep-pow-challenge($|\\?)" // the challenge URI of the module
+
 typedef struct {
     const char *path;
     const char *listenName;
@@ -52,6 +62,7 @@ typedef struct {
     double suggestMinShare;   // share of the requests that failed (4xx) or that the module acted on
     int suggestMinGroup;      // keys that make a common pattern
     double suggestWeights[3]; // reputation for high, medium and low confidence
+    apr_array_header_t *suggestIgnore; // statd_ignore_t *
 } statd_config_t;
 
 static statd_config_t statd_cfg;
@@ -102,8 +113,39 @@ static const char *parseDouble(const char *value, const double min, const double
     return NULL;
 }
 
+static apr_status_t freeIgnore(void *data) {
+    regfree(&((statd_ignore_t *) data)->re);
+    return APR_SUCCESS;
+}
+
+// Adds a SuggestIgnore pattern. Returns NULL or an error message.
+static const char *addIgnore(apr_pool_t *p, const char *dim, const char *pattern) {
+    int type = -1;
+    for (int t = 0; t < 3; ++t) {
+        type = strcasecmp(dim, statd_ignore_dims[t]) == 0 ? t : type;
+    }
+    if (type < 0) {
+        return "expected SuggestIgnore path|ua|asn regex";
+    }
+    statd_ignore_t *ig = apr_pcalloc(p, sizeof(*ig));
+    if (regcomp(&ig->re, pattern, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) {
+        return "invalid regular expression";
+    }
+    apr_pool_cleanup_register(p, ig, freeIgnore, apr_pool_cleanup_null);
+    ig->type = type;
+    ig->pattern = apr_pstrdup(p, pattern);
+    APR_ARRAY_PUSH(statd_cfg.suggestIgnore, statd_ignore_t *) = ig;
+    return NULL;
+}
+
 static const char *parseDirective(apr_pool_t *p, char **args, const int argc) {
     const char *key = args[0];
+    if (strcasecmp(key, "SuggestIgnore") == 0) {
+        if (argc != 3) {
+            return "expected SuggestIgnore path|ua|asn regex";
+        }
+        return addIgnore(p, args[1], args[2]);
+    }
     if (strcasecmp(key, "SuggestWeights") == 0) {
         if (argc != 4) {
             return "expected SuggestWeights high medium low";
@@ -212,6 +254,8 @@ static const char *loadConfig(apr_pool_t *p, const char *path) {
     statd_cfg.suggestWeights[1] = -400.0;
     statd_cfg.suggestWeights[2] = -150.0;
     statd_cfg.nodes = apr_array_make(p, 8, sizeof(statd_node_t));
+    statd_cfg.suggestIgnore = apr_array_make(p, 4, sizeof(statd_ignore_t *));
+    addIgnore(p, "path", STATD_DEFAULT_IGNORE);
 
     FILE *f = fopen(path, "r");
     if (f == NULL) {

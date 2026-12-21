@@ -14,7 +14,8 @@
 //
 // 1. Keys: the top lists (top_hour, completed by the minutes not summed up yet) of the range, per key the sums of
 //    count, acted, ok and fail, the hours with the key and the distinct addresses (hll.c).
-// 2. Candidates: at least SuggestMinCount requests, SuggestMinHours hours and SuggestMinAddresses addresses; at least
+// 2. Candidates: keys matched by a SuggestIgnore pattern (by default the challenge URI of the module) never are; others
+//    need at least SuggestMinCount requests, SuggestMinHours hours and SuggestMinAddresses addresses; at least
 //    SuggestMinShare of the requests failed or acted on; paths and User-Agents never answered with 2xx/304, ASNs at
 //    most 1 % of the requests.
 // 3. Patterns: candidate paths with a common hidden segment (/.env, /.git/), a common first directory or a common
@@ -26,7 +27,8 @@
 //    module). A pattern that matches any of them is not suggested: a group falls back to its keys, a key is dropped.
 // 5. Confidence: high with at least 99 % failed or acted on, 4 x the addresses and 4 x the hours; medium with 2 x the
 //    addresses and hours; otherwise low (ASNs at most medium). The weight comes from SuggestWeights. A rule whose
-//    requests the module acted on to at least 90 % already is marked as covered.
+//    requests the module acted on to at least 90 % already is marked as covered: the JSON lists it, the text output
+//    only counts it (--show-handled lists it).
 //
 // Patterns use only what POSIX ERE and PCRE2 read alike: escaped characters, ^, $, groups with |, [^/]+ and a bracket
 // expression.
@@ -99,6 +101,7 @@ typedef struct {
     long goodRaw;                        // successful raw events
     apr_array_header_t *rules;           // sug_rule_t *
     int dropped;                         // patterns that matched successful requests
+    int ignored;                         // keys matched by SuggestIgnore
     const char *error;
 } sug_ctx_t;
 
@@ -222,6 +225,17 @@ static int sugLoadRaw(sug_ctx_t *ctx) {
 static double sugEffective(const double count, const double error, const double bad) {
     const double eff = count - error;
     return eff > bad ? eff : bad;
+}
+
+// Is the key matched by a SuggestIgnore pattern of its dimension?
+static int sugIgnored(const int type, const char *key) {
+    for (int i = 0; i < statd_cfg.suggestIgnore->nelts; ++i) {
+        const statd_ignore_t *ig = APR_ARRAY_IDX(statd_cfg.suggestIgnore, i, statd_ignore_t *);
+        if (ig->type == type && regexec(&ig->re, key, 0, NULL, 0) == 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int sugIsCandidate(const int type, const sug_key_t *k) {
@@ -640,6 +654,10 @@ static int suggestRun(sug_ctx_t *ctx, apr_pool_t *pool, sqlite3 *db, const int d
         most = keys->nelts > most ? keys->nelts : most;
         for (int i = 0; i < keys->nelts; ++i) {
             sug_key_t *k = &APR_ARRAY_IDX(keys, i, sug_key_t);
+            if (sugIgnored(t, k->key)) {
+                ctx->ignored++;
+                continue;
+            }
             k->candidate = sugIsCandidate(t, k);
         }
     }
@@ -687,11 +705,11 @@ static void suggestJson(const sug_ctx_t *ctx, api_buf_t *b) {
     bufPrintf(b, "{\"from\": %lld, \"to\": %lld, \"days\": %d, \"thresholds\": {\"minCount\": %.15g,"
                  " \"minHours\": %d, \"minAddresses\": %d, \"minShare\": %.15g, \"minGroup\": %d,"
                  " \"weights\": [%.15g, %.15g, %.15g]}, \"checked\": {\"keys\": %ld, \"raw\": %ld},"
-                 " \"dropped\": %d, \"suggestions\": [",
+                 " \"dropped\": %d, \"ignored\": %d, \"suggestions\": [",
               (long long) ctx->from, (long long) ctx->to, ctx->days, statd_cfg.suggestMinCount,
               statd_cfg.suggestMinHours, statd_cfg.suggestMinAddresses, statd_cfg.suggestMinShare,
               statd_cfg.suggestMinGroup, statd_cfg.suggestWeights[0], statd_cfg.suggestWeights[1],
-              statd_cfg.suggestWeights[2], ctx->goodKeys, ctx->goodRaw, ctx->dropped);
+              statd_cfg.suggestWeights[2], ctx->goodKeys, ctx->goodRaw, ctx->dropped, ctx->ignored);
     apr_pool_t *p;
     apr_pool_create(&p, ctx->pool);
     for (int i = 0; i < ctx->rules->nelts; ++i) {
@@ -723,20 +741,35 @@ static void suggestJson(const sug_ctx_t *ctx, api_buf_t *b) {
     apr_pool_destroy(p);
 }
 
-static void suggestText(const sug_ctx_t *ctx, FILE *out) {
+// "s" unless n is 1
+static const char *sugPlural(const int n) {
+    return n == 1 ? "" : "s";
+}
+
+// The text output; rules marked as covered are only counted unless showHandled
+static void suggestText(const sug_ctx_t *ctx, FILE *out, const int showHandled) {
     char from[32];
     char to[32];
     const time_t f = (time_t) ctx->from;
     const time_t t = (time_t) (ctx->to - 60);
     strftime(from, sizeof(from), "%Y-%m-%d %H:%M", gmtime(&f));
     strftime(to, sizeof(to), "%Y-%m-%d %H:%M", gmtime(&t));
-    fprintf(out, "# Rule suggestions of repudiator-statd, %s - %s UTC (%d days)\n", from, to, ctx->days);
+    fprintf(out, "# Rule suggestions of repudiator-statd, %s - %s UTC (%d day%s)\n", from, to, ctx->days,
+            sugPlural(ctx->days));
     fprintf(out, "# Suggestions only: check every rule before adding it to the configuration of mod_repudiator.\n");
     fprintf(out, "# Checked against %ld keys of the top lists and %ld raw events answered with 2xx/304;"
                  " %d patterns dropped because they matched some.\n", ctx->goodKeys, ctx->goodRaw, ctx->dropped);
-    if (ctx->rules->nelts == 0) {
-        fprintf(out, "\n# No suggestions.\n");
-        return;
+    if (ctx->ignored > 0) {
+        fprintf(out, "# %d key%s ignored because of SuggestIgnore.\n", ctx->ignored, sugPlural(ctx->ignored));
+    }
+    int covered[SUG_TYPES] = {0, 0, 0};
+    for (int i = 0; i < ctx->rules->nelts; ++i) {
+        const sug_rule_t *r = APR_ARRAY_IDX(ctx->rules, i, sug_rule_t *);
+        covered[r->type] += r->covered;
+    }
+    const int handled = covered[SUG_URI] + covered[SUG_UA] + covered[SUG_ASN];
+    if (ctx->rules->nelts == 0 || (!showHandled && handled == ctx->rules->nelts)) {
+        fprintf(out, "\n# No %ssuggestions.\n", ctx->rules->nelts > 0 ? "new " : "");
     }
     static const char *const titles[SUG_TYPES] = {"Paths", "User-Agents", "ASNs"};
     int lastType = -1;
@@ -745,6 +778,9 @@ static void suggestText(const sug_ctx_t *ctx, FILE *out) {
     apr_pool_create(&p, ctx->pool);
     for (int i = 0; i < ctx->rules->nelts; ++i) {
         const sug_rule_t *r = APR_ARRAY_IDX(ctx->rules, i, sug_rule_t *);
+        if (r->covered && !showHandled) {
+            continue;
+        }
         if (r->covered && !lastCovered) {
             fprintf(out, "\n# Already handled: the module acted on at least 90 %% of these requests\n");
             lastCovered = 1;
@@ -768,10 +804,16 @@ static void suggestText(const sug_ctx_t *ctx, FILE *out) {
         }
     }
     apr_pool_destroy(p);
+    if (!showHandled && handled > 0) {
+        fprintf(out, "\n# Already handled, not listed (--show-handled lists them): %d path%s, %d User-Agent%s,"
+                     " %d ASN%s; the module acted on at least 90 %% of their requests.\n",
+                covered[SUG_URI], sugPlural(covered[SUG_URI]), covered[SUG_UA], sugPlural(covered[SUG_UA]),
+                covered[SUG_ASN], sugPlural(covered[SUG_ASN]));
+    }
 }
 
 // repudiator-statd --suggest: prints the suggestions of the last days days. Returns the exit code.
-static int suggestCommand(const int days) {
+static int suggestCommand(const int days, const int showHandled) {
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(statd_cfg.database, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
         logMsg(LOG_ERR, "can't open database %s: %s", statd_cfg.database, sqlite3_errmsg(db));
@@ -793,7 +835,7 @@ static int suggestCommand(const int days) {
         logMsg(LOG_ERR, "%s", ctx.error != NULL ? ctx.error : "suggestions failed");
         rc = 1;
     } else {
-        suggestText(&ctx, stdout);
+        suggestText(&ctx, stdout, showHandled);
     }
     apr_pool_destroy(pool);
     sqlite3_close(db);
