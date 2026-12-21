@@ -51,6 +51,7 @@ const state = {
     ip: "",
     timer: 0,
     loading: false,
+    showHandled: false, // list the suggestions the module handles already
 };
 
 function $(sel: string): HTMLElement {
@@ -400,19 +401,41 @@ function suggestionRow(s: Suggestion): HTMLElement {
     return row;
 }
 
+// The suggestions the module handles already are only counted unless state.showHandled
 function renderSuggestions(data: Suggestions): void {
     const box = $("#suggest-result");
     box.replaceChildren();
-    box.appendChild(el("p", "hint", t("suggest.summary", {
-        n: fmtInt(data.suggestions.length), keys: fmtInt(data.checked.keys), raw: fmtInt(data.checked.raw),
+    const handled = data.suggestions.filter(s => s.covered);
+    const fresh = data.suggestions.length - handled.length;
+    let summary = t("suggest.summary", {
+        n: fmtInt(fresh), keys: fmtInt(data.checked.keys), raw: fmtInt(data.checked.raw),
         dropped: fmtInt(data.dropped),
-    })));
-    if (data.suggestions.length === 0) {
-        box.appendChild(el("p", "text-muted", t("suggest.none")));
+    });
+    if (data.ignored) {
+        summary += " " + t("suggest.ignored", {n: fmtInt(data.ignored)});
+    }
+    box.appendChild(el("p", "hint", summary));
+    if (handled.length > 0) {
+        const count = (type: string) => fmtInt(handled.filter(s => s.type === type).length);
+        const line = el("p", "hint handled", t(state.showHandled ? "suggest.handledShown" : "suggest.handledHidden", {
+            n: fmtInt(handled.length), uri: count("uri"), ua: count("ua"), asn: count("asn"),
+        }));
+        const toggle = el("button", "toggle-handled", t(state.showHandled ? "suggest.hide" : "suggest.show"));
+        toggle.setAttribute("type", "button");
+        toggle.addEventListener("click", () => {
+            state.showHandled = !state.showHandled;
+            renderSuggestions(data);
+        });
+        line.appendChild(toggle);
+        box.appendChild(line);
+    }
+    const shown = state.showHandled ? data.suggestions : data.suggestions.filter(s => !s.covered);
+    if (shown.length === 0) {
+        box.appendChild(el("p", "text-muted", t(data.suggestions.length > 0 ? "suggest.noneNew" : "suggest.none")));
         return;
     }
     for (const type of ["uri", "ua", "asn"]) {
-        const list = data.suggestions.filter(s => s.type === type);
+        const list = shown.filter(s => s.type === type);
         if (list.length === 0) {
             continue;
         }

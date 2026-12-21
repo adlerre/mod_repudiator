@@ -129,6 +129,7 @@ export interface Suggestions {
     days: number;
     checked: { keys: number; raw: number };
     dropped: number;
+    ignored?: number; // keys matched by SuggestIgnore (statd 1.32 and later)
     suggestions: Suggestion[];
 }
 

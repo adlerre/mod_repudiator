@@ -2275,7 +2275,8 @@ The dashboard is a static page (HTML, JavaScript, CSS) that reads the API.
 It shows the nodes, the events by state over time with totals, a breakdown by
 node, virtual host, backend, status or kind, the top lists, the raw events of
 one address, the use of the tokens and, on request, the
-[rule suggestions](#rule-suggestions) with a copy button per rule. Time steps in which a node was in the
+[rule suggestions](#rule-suggestions) with a copy button per rule (the rules the module handles already
+are only counted, a button shows them). Time steps in which a node was in the
 [emergency mode](#emergency-mode) are highlighted in the charts, and a notice
 at the top names the nodes that are in it now. The page is in German or English after the
 browser's language, light or dark after the system setting. It refreshes every
