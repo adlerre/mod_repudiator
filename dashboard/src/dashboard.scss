@@ -435,6 +435,18 @@ h3 {
   font-size: 0.875rem;
 }
 
+.hint.handled .toggle-handled {
+  margin-left: 0.5rem;
+  padding: 0 0.4rem;
+  font: inherit;
+  font-size: 0.875rem;
+  border: 1px solid var(--ui-border);
+  border-radius: 0.375rem;
+  background: var(--ui-surface);
+  color: var(--ui-body-color);
+  cursor: pointer;
+}
+
 .table.suggestions {
   .rule {
     max-width: 40rem;
