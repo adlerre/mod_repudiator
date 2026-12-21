@@ -157,6 +157,14 @@ ProxyPass /stats/api/ http://127.0.0.1:9601/api/
 </Location>
 <Directory $DASH_DIR>
     Require all granted
+    <IfModule mod_headers.c>
+        <Files "index.html">
+            Header set Cache-Control "no-cache"
+        </Files>
+        <FilesMatch "\\.[0-9a-f]{8}\\.(js|css|svg)\$">
+            Header set Cache-Control "max-age=31536000, immutable"
+        </FilesMatch>
+    </IfModule>
 </Directory>
 EOF
   cat > "$STATD_CONF" <<EOF
@@ -412,7 +420,7 @@ declare -A TESTS=(
   [ST-22]="API: nodes, timeseries, top and events agree with the database"
   [ST-23]="API: /metrics in the Prometheus format"
   [ST-24]="API: invalid requests, and queries during load don't disturb the receiving"
-  [ST-25]="Dashboard behind Apache: login required, page and API through the proxy"
+  [ST-25]="Dashboard behind Apache: login required, hashed file names and cache headers, API through the proxy"
   [ST-30]="Emergency mode: flagged events in emergency_minute, /api/emergency, /api/nodes and /metrics"
   [ST-32]="Rule suggestions from scanner load: ok/fail/addresses, patterns, counter check, rules work in Apache"
   [ST-33]="Rule suggestions from top list rows: ASN, covered, thresholds, invalid parameters"
@@ -672,6 +680,9 @@ test_ST-24() {
   check_statd_log_clean
 }
 
+# cache_control curl-args...: the Cache-Control header of the response
+cache_control() { curl -s -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^[Cc]ache-[Cc]ontrol: //p'; }
+
 test_ST-25() {
   [[ -f $REPO/dist/dashboard/index.html ]] || { fail "$REPO/dist/dashboard missing: run npm run dashboard"; return; }
   reset_all
@@ -683,8 +694,17 @@ test_ST-25() {
   check_eq "wrong password" 401 "$(curl -s -o /dev/null -w '%{http_code}' -u "$DASH_USER:wrong" "$base/")"
   local auth=(-u "$DASH_USER:$DASH_PASSWORD")
   check_eq "page" 200 "$(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$base/")"
-  check_eq "dashboard.js" 200 "$(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$base/dashboard.js")"
-  check_eq "dashboard.css" 200 "$(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$base/dashboard.css")"
+  # Script and style sheet with a content hash in the name; index.html never cached, they for a year
+  local page js css
+  page=$(curl -s "${auth[@]}" "$base/")
+  js=$(grep -o 'dashboard\.[0-9a-f]\{8\}\.js' <<< "$page" | head -1)
+  css=$(grep -o 'dashboard\.[0-9a-f]\{8\}\.css' <<< "$page" | head -1)
+  check_true "page names dashboard.<hash>.js and .css" "$([[ -n $js && -n $css ]] && echo 1 || echo 0)" "$js $css"
+  check_eq "$js" 200 "$(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$base/$js")"
+  check_eq "$css" 200 "$(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$base/$css")"
+  check_eq "Cache-Control of the page" "no-cache" "$(cache_control "${auth[@]}" "$base/")"
+  check_eq "Cache-Control of index.html" "no-cache" "$(cache_control "${auth[@]}" "$base/index.html")"
+  check_eq "Cache-Control of $js" "max-age=31536000, immutable" "$(cache_control "${auth[@]}" "$base/$js")"
   check_eq "API through the proxy: node" "$NODE" "$(curl -s "${auth[@]}" "$base/api/nodes" | jq -r '.nodes[0].name')"
   check_eq "API through the proxy: events" "$LOAD_TOTAL" \
     "$(curl -s "${auth[@]}" "$base/api/timeseries?by=none&from=$(($(date +%s) - 600))" \

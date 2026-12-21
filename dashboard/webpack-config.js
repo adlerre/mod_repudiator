@@ -13,7 +13,9 @@ module.exports = {
     output: {
         path: path.resolve(__dirname, "../dist/dashboard"),
         publicPath: "",
-        filename: "[name].js",
+        // The content hash in the names makes a browser load new files after an update (index.html is never cached,
+        // see conf/repudiator-statd-httpd.conf)
+        filename: "[name].[contenthash:8].js",
         clean: true,
     },
     module: {
@@ -53,6 +55,6 @@ module.exports = {
             filename: "index.html",
             template: "./src/index.html",
         }),
-        new MiniCssExtractPlugin({filename: "[name].css"}),
+        new MiniCssExtractPlugin({filename: "[name].[contenthash:8].css"}),
     ],
 };

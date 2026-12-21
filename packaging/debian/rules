@@ -26,7 +26,7 @@ override_dh_auto_build:
 	# Debian layout: LoadModule in repudiator.load, the rest in repudiator.conf (a2enmod repudiator)
 	echo "LoadModule repudiator_module $(MODDIR)/mod_repudiator.so" > debian/repudiator.load
 	grep -v '^LoadModule' conf/mod_repudiator.conf | sed 's|/etc/httpd/|/etc/apache2/|g' > debian/repudiator.conf
-	sed -e 's|^# /etc/httpd/conf\.d/, |# /etc/apache2/conf-available/, enable it and mod_proxy_http\n#\n#   a2enmod proxy_http \&\& a2enconf repudiator-statd-httpd\n#\n# |' \
+	sed -e 's|^# /etc/httpd/conf\.d/, |# /etc/apache2/conf-available/, enable it, mod_proxy_http and mod_headers\n#\n#   a2enmod proxy_http headers \&\& a2enconf repudiator-statd-httpd\n#\n# |' \
 		-e 's|/etc/httpd/|/etc/apache2/|g' conf/repudiator-statd-httpd.conf > debian/repudiator-statd-httpd.conf
 	sed -e 's|^# /etc/httpd/conf\.d/, |# /etc/apache2/conf-available/, enable it, mod_proxy_http and mod_headers\n#\n#   a2enmod proxy_http headers \&\& a2enconf repudiator-tokend-httpd\n#\n# |' \
 		-e 's|/etc/httpd/|/etc/apache2/|g' conf/repudiator-tokend-httpd.conf > debian/repudiator-tokend-httpd.conf

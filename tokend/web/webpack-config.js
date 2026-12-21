@@ -20,7 +20,9 @@ module.exports = {
     output: {
         path: path.resolve(__dirname, "../../dist/tokend"),
         publicPath: "",
-        filename: "[name].js",
+        // The content hash in the names makes a browser load new files after an update (the pages are never cached,
+        // see conf/repudiator-tokend-httpd.conf)
+        filename: "[name].[contenthash:8].js",
         clean: true,
     },
     module: {
@@ -54,6 +56,6 @@ module.exports = {
             chunks: [p.name],
             ...(p.publicPath ? {publicPath: p.publicPath} : {}),
         })),
-        new MiniCssExtractPlugin({filename: "[name].css"}),
+        new MiniCssExtractPlugin({filename: "[name].[contenthash:8].css"}),
     ],
 };
