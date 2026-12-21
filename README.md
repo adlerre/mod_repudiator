@@ -2231,8 +2231,21 @@ ProxyPass /stats/api/ http://127.0.0.1:9601/api/
 </Location>
 <Directory /usr/share/repudiator-statd/dashboard>
     Require all granted
+    <IfModule mod_headers.c>
+        <Files "index.html">
+            Header set Cache-Control "no-cache"
+        </Files>
+        <FilesMatch "\.[0-9a-f]{8}\.(js|css|svg)$">
+            Header set Cache-Control "max-age=31536000, immutable"
+        </FilesMatch>
+    </IfModule>
 </Directory>
 ```
+
+The script and style sheet carry a hash of their content in their names
+(`dashboard.<hash>.js`), and `index.html` is sent with `Cache-Control:
+no-cache`, so a browser shows a new version of the dashboard right after an
+update. The headers need `mod_headers`.
 
 `Require all granted` in `<Directory>` only lets Apache serve the files; the
 `<Location>` with `Require valid-user` still applies to every request under
@@ -2321,6 +2334,9 @@ retrieval are public. `/tokens/admin/` and `/tokens/api/admin/` need a login
 as long as they set `REMOTE_USER`); for the admin API, Apache passes the user
 in `X-Remote-User` (`AdminUserHeader`) and removes that header from all other
 requests. The admin view shows the user and writes it to the audit log.
+Scripts and style sheets carry a hash of their content in their names, and
+the pages are sent with `Cache-Control: no-cache`, so a browser shows new
+pages right after an update.
 
 ```sh
 cp /usr/share/doc/repudiator-tokend/repudiator-tokend-httpd.conf /etc/httpd/conf.d/
