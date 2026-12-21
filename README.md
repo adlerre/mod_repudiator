@@ -2053,7 +2053,8 @@ statd/repudiator-statd -c conf/repudiator-statd.conf      # runs in the foregrou
 
 Options: `-c` configuration file (default `/etc/repudiator-statd.conf`), `-t`
 check the configuration, `-d` debug log, `-v` version, `--suggest` print the
-[rule suggestions](#rule-suggestions) (with `--days n` for another range) and
+[rule suggestions](#rule-suggestions) (with `--days n` for another range,
+`--show-handled` to list the rules the module handles already as well) and
 exit. It stops on `SIGTERM` or `SIGINT` after committing the pending events.
 
 ### Configuration
@@ -2079,6 +2080,7 @@ One directive per line, `#` starts a comment (see
 | `SuggestMinShare share` | `0.95`                             | Share of the requests that failed (4xx) or that the module acted on |
 | `SuggestMinGroup n`   | `3`                                  | Paths that make a common pattern (directory, extension, hidden segment) |
 | `SuggestWeights high medium low` | `-1000 -400 -150`         | Reputation of the suggested rules by confidence                     |
+| `SuggestIgnore path\|ua\|asn regex` | `path ^/rep-pow-challenge($\|\?)` | Keys that are never suggested (POSIX ERE, case-insensitive, no spaces: use `[[:space:]]`); repeatable, the default stays |
 
 At least one `Node` is required. The node name is the host name of the node
 (`hostname`), as it appears in the `node` field of the events.
@@ -2190,7 +2192,7 @@ the top lists of a minute appear 5 seconds after it ended.
 | `/api/top` | `dim` (`ip`, `asn`, `country`, `path`, `ua`), `from`, `to`, `step`, `limit` (default 20, at most 1000) | `entries` with `key`, `count`, `acted`, `error` (for `asn`, `path` and `ua` also `ok`, `fail`), largest first |
 | `/api/emergency` | `from`, `to`, `step` | `nodes`: per node in the emergency mode the `points` `[time, events]` of the minutes or hours with events in the emergency mode |
 | `/api/events` | `from`, `to`, `limit` (default 100, at most 1000), filters `ip`, `node`, `kind`, `state`, `vhost`, `status` | Raw events, newest first, with the fields of the [events](#events) (`flags` comma separated) |
-| `/api/suggestions` | `days` (default `SuggestDays`, at most `HourRetention`) | [Rule suggestions](#rule-suggestions): `suggestions` with `type` (`uri`, `ua`, `asn`), `kind`, `pattern`, `directive` (the configuration line), `confidence`, `weight`, `covered`, `count`, `acted`, `fail`, `ok`, `share`, `addresses`, `hours`, `keys`, `examples`; `checked` (`keys`, `raw`: what the counter check compared with), `dropped` |
+| `/api/suggestions` | `days` (default `SuggestDays`, at most `HourRetention`) | [Rule suggestions](#rule-suggestions): `suggestions` with `type` (`uri`, `ua`, `asn`), `kind`, `pattern`, `directive` (the configuration line), `confidence`, `weight`, `covered`, `count`, `acted`, `fail`, `ok`, `share`, `addresses`, `hours`, `keys`, `examples`; `checked` (`keys`, `raw`: what the counter check compared with), `dropped`, `ignored` (keys matched by `SuggestIgnore`) |
 | `/metrics` | – | Per node `repudiator_statd_node_connected`, `_last_seen_seconds`, `_batches_total`, `_events_total`, `_rejected_total`; `repudiator_statd_events_last_minute{kind, state}`; per node `repudiator_emergency_events` (events of the last complete minute in the emergency mode, 0 if none) |
 
 Invalid parameters give `400` with `{"error": "..."}`.
@@ -2210,7 +2212,11 @@ computed on request (`repudiator-statd --suggest`, `/api/suggestions`, the
 dashboard) from the top lists of the range; nothing is applied. Check every
 rule before adding it to the configuration of mod_repudiator.
 
-1. A key (normalized path, User-Agent, ASN) is a candidate with at least
+1. Keys matched by a `SuggestIgnore` pattern of their kind are never
+   candidates; by default that is the challenge URI of the module
+   (`^/rep-pow-challenge($|\?)`). Add the URI with `SuggestIgnore path` if
+   `RepudiatorPOWUri` is set to another one. Any other key (normalized path,
+   User-Agent, ASN) is a candidate with at least
    `SuggestMinCount` requests, `SuggestMinHours` hours and
    `SuggestMinAddresses` distinct addresses in the range, at least
    `SuggestMinShare` of its requests failed (4xx) or acted on by the module,
@@ -2231,11 +2237,14 @@ rule before adding it to the configuration of mod_repudiator.
    minimum addresses and hours, medium with twice the addresses and hours,
    low otherwise; ASNs at most medium. The weight comes from
    `SuggestWeights`. Rules whose requests the module already acted on to at
-   least 90 % are marked as covered (commented out in the text output).
+   least 90 % are marked as covered: the JSON lists them with `covered`, the
+   text output only counts them, and lists them commented out with
+   `--show-handled`.
 
 ```sh
 repudiator-statd --suggest              # the last SuggestDays days
 repudiator-statd --suggest --days 30
+repudiator-statd --suggest --show-handled   # also the rules the module handles already
 curl -s 'http://127.0.0.1:9601/api/suggestions?days=7' | jq -r '.suggestions[].directive'
 ```
 

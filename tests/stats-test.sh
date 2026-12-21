@@ -425,6 +425,7 @@ declare -A TESTS=(
   [ST-32]="Rule suggestions from scanner load: ok/fail/addresses, patterns, counter check, rules work in Apache"
   [ST-33]="Rule suggestions from top list rows: ASN, covered, thresholds, invalid parameters"
   [ST-34]="Database of an older version: the columns ok, fail and ips are added at the start"
+  [ST-37]="Rule suggestions: SuggestIgnore (challenge URI by default), handled rules only counted in the CLI"
 )
 
 test_ST-14() {
@@ -868,9 +869,47 @@ test_ST-33() {
   check_eq "days=91 (HourRetention 90)" 400 "$(api_status '/api/suggestions?days=91')"
   "$STATD" -c "$STATD_CONF" --suggest --days 91 > /dev/null 2>&1
   check_eq "CLI --days 91" 2 "$?"
-  check_true "CLI: covered rules commented out" \
-    "$("$STATD" -c "$STATD_CONF" --suggest | grep -qxF '# RepudiatorURIReputation "^/blocked-mostly($|\\?)" -1000.0' \
-      && echo 1 || echo 0)" "covered section"
+  check_true "CLI --show-handled: covered rules commented out" \
+    "$("$STATD" -c "$STATD_CONF" --suggest --show-handled \
+      | grep -qxF '# RepudiatorURIReputation "^/blocked-mostly($|\\?)" -1000.0' && echo 1 || echo 0)" "covered section"
+  check_statd_log_clean
+}
+
+test_ST-37() {
+  STATD_EXTRA=$'SuggestMinHours 3\nSuggestMinCount 50\nSuggestMinAddresses 5\nSuggestIgnore ua ^ignored-bot/\nSuggestIgnore asn ^64499$' \
+    reset_all
+  local many
+  many="X'$(printf '01%.0s' $(seq 32))'"
+  sql "WITH RECURSIVE h(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM h WHERE n < 12),
+         r(dim, key, count, acted, ok, fail, ips) AS (VALUES
+           ('path', '/rep-pow-challenge', 30, 30, 0, 0, $many),
+           ('path', '/scanned', 30, 0, 0, 30, $many),
+           ('path', '/handled', 30, 30, 0, 0, $many),
+           ('ua', 'ignored-bot/2.0', 30, 0, 0, 30, $many),
+           ('asn', '64499', 100, 100, 0, 0, $many),
+           ('asn', '64498', 100, 100, 0, 0, $many))
+       INSERT INTO top_hour (time, dim, key, count, acted, error, ok, fail, ips)
+       SELECT strftime('%s', 'now') / 3600 * 3600 - n * 3600, dim, key, count, acted, 0, ok, fail, ips FROM h, r"
+  local sug cli all
+  sug=$(suggestions)
+  info "suggestions:"
+  jq -r '.suggestions[] | "      \(.confidence) \(.directive) covered=\(.covered)"' <<< "$sug"
+  check_eq "ignored: challenge URI, UA, ASN" 3 "$(jq '.ignored' <<< "$sug")"
+  check_eq "JSON: /scanned, /handled and ASN 64498, nothing ignored" \
+    '64498 ^/handled($|\?) ^/scanned($|\?)' "$(jq -r '[.suggestions[].pattern] | sort | join(" ")' <<< "$sug")"
+  cli=$("$STATD" -c "$STATD_CONF" --suggest --days 1)
+  all=$("$STATD" -c "$STATD_CONF" --suggest --days 1 --show-handled)
+  check_true "CLI: 1 day" "$(grep -qF ' UTC (1 day)' <<< "$cli" && echo 1 || echo 0)" "$(head -1 <<< "$cli")"
+  check_true "CLI: ignored keys counted" \
+    "$(grep -qxF '# 3 keys ignored because of SuggestIgnore.' <<< "$cli" && echo 1 || echo 0)" "header"
+  check_true "CLI: /scanned suggested" \
+    "$(grep -qF 'RepudiatorURIReputation "^/scanned($|\\?)"' <<< "$cli" && echo 1 || echo 0)" "exact rule"
+  check_eq "CLI: handled rules not listed" 0 "$(grep -c 'handled(\|64498' <<< "$cli")"
+  check_true "CLI: handled rules counted" "$(grep -qF '1 path, 0 User-Agents, 1 ASN;' <<< "$cli" && echo 1 || echo 0)" \
+    "$(tail -1 <<< "$cli")"
+  check_eq "CLI --show-handled: both listed commented out" 2 \
+    "$(grep -cE '^# Repudiator(URIReputation "\^/handled|ASNReputation 64498 )' <<< "$all")"
+  check_eq "CLI: challenge URI nowhere" 0 "$(grep -c 'rep-pow-challenge' <<< "$all")"
   check_statd_log_clean
 }
 
