@@ -35,7 +35,7 @@
       "POW": "Proof of Work",
       "WARN": "Gedrosselt",
       "BLOCK": "Gesperrt",
-      "429": "Token-Limit",
+      "429": "Limit (429)",
       "REJECT": "Früh abgewiesen",
       "CONNLIMIT": "Verbindungslimit",
       "SLOW": "Langsame Verbindung"
@@ -187,7 +187,7 @@
       "POW": "Proof of work",
       "WARN": "Throttled",
       "BLOCK": "Blocked",
-      "429": "Token limit",
+      "429": "Limit (429)",
       "REJECT": "Rejected early",
       "CONNLIMIT": "Connection limit",
       "SLOW": "Slow connection"

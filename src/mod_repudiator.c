@@ -696,6 +696,8 @@ static int powCookieHandler(request_rec *r);
 
 static int powChallenge(request_rec *r);
 
+static int powCapable(const request_rec *r);
+
 // --------------------------------------------------------------------------------------------------------------------
 // Counters
 // --------------------------------------------------------------------------------------------------------------------
@@ -2214,8 +2216,22 @@ static int accessChecker(request_rec *r) {
             return HTTP_TOO_MANY_REQUESTS;
         }
 
-        if (inPOWRange(cfg, req->reputation)) {
-            if (powCookieHandler(r) != OK) {
+        const int powRange = inPOWRange(cfg, req->reputation);
+        const int powPassed = powRange && powCookieHandler(r) == OK;
+        const int powUnable = powRange && !powPassed && !powCapable(r);
+
+        // Neither can a WebDAV client: 429 as well, but from the block threshold on it is blocked as without the POW
+        if (powUnable && repState != REP_BLOCK) {
+            ap_log_rerror(APLOG_MARK, APLOG_INFO, 0, r, "%s - %s can't solve the POW challenge (%4.2f), 429",
+                          getClientIp(r), r->method, req->reputation);
+            apr_table_setn(r->err_headers_out, "Retry-After", apr_psprintf(r->pool, "%ld", cfg->scanTime));
+            apr_table_setn(r->notes, NOTE_REJECTED, "1");
+            statsDecide(r, STATS_STATE_LIMIT, 0, req, 1, asn, countryCode);
+            return HTTP_TOO_MANY_REQUESTS;
+        }
+
+        if (powRange && !powUnable) {
+            if (!powPassed) {
                 ap_cookie_remove(r, POW_PASSED_COOKIE, NULL, r->headers_out, r->err_headers_out, NULL);
 
                 // apr_table_set() copies the value; the header must not reference a stack buffer
@@ -2223,9 +2239,7 @@ static int accessChecker(request_rec *r) {
                               apr_psprintf(r->pool, "%s?%s=%s", cfg->powURI, POW_REDIRECT_URI,
                                            apr_pescape_urlencoded(r->pool, r->unparsed_uri)));
                 statsDecide(r, STATS_STATE_POW, 0, req, 1, asn, countryCode);
-                return r->method_number == M_POST || r->method_number == M_PUT
-                           ? HTTP_SEE_OTHER
-                           : HTTP_MOVED_TEMPORARILY;
+                return r->method_number == M_POST ? HTTP_SEE_OTHER : HTTP_MOVED_TEMPORARILY;
             }
 
             req->uaReputation = 0;
@@ -2775,6 +2789,34 @@ static int powCookieHandler(request_rec *r) {
     freeJsonValue(tjson);
 
     return ret;
+}
+
+// Can the client of this request follow the redirect to the challenge and solve it? Only a browser can, and it navigates
+// with GET (HEAD) and POST only. All other methods come from WebDAV clients (PROPFIND, LOCK, PUT, ...) or scripts. The
+// GET requests of WebDAV clients are recognized by their headers and User-Agent. These can be forged, but nothing is
+// gained by it: the client gets 429 or is blocked instead of being redirected.
+static int powCapable(const request_rec *r) {
+    static const char *const agents[] = {
+        "webdav", "davfs", "davx5", "gvfs/", "cyberduck", "mirall", "rclone", NULL
+    };
+
+    if (r->method_number != M_GET && r->method_number != M_POST) {
+        return 0;
+    }
+
+    // Translate is sent by the WebDAV clients of Microsoft
+    if (apr_table_get(r->headers_in, "Translate") != NULL || apr_table_get(r->headers_in, "Depth") != NULL) {
+        return 0;
+    }
+
+    const char *userAgent = apr_table_get(r->headers_in, "User-Agent");
+    for (int i = 0; userAgent != NULL && agents[i] != NULL; i++) {
+        if (ap_strcasestr(userAgent, agents[i]) != NULL) {
+            return 0;
+        }
+    }
+
+    return 1;
 }
 
 static int powChallenge(request_rec *r) {

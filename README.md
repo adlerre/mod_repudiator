@@ -139,6 +139,23 @@ The default POW settings are:
 
 The challenge template is supplied through `RepudiatorPOWTemplateFile`.
 
+### Clients that can't solve the challenge
+
+Only browsers can solve the challenge. A client in the POW range without a valid
+cookie is not redirected if it is recognized as a WebDAV client or script:
+
+- any method other than `GET`, `HEAD` and `POST`, e.g. `PROPFIND`, `LOCK`, `PUT`,
+  `DELETE` or `OPTIONS`
+- a `Translate` or `Depth` request header
+- a User-Agent containing `webdav`, `davfs`, `davx5`, `gvfs/`, `cyberduck`,
+  `mirall` (Nextcloud/ownCloud) or `rclone` (case-insensitive)
+
+It gets `429` with `Retry-After` (scan time) instead, or the usual block reply if
+its reputation reached `RepudiatorBlockReputation`. This is no exemption, so
+forging one of these headers gains nothing. To let a known WebDAV client pass,
+raise its reputation, e.g. with `RepudiatorIPReputation`, or give it a
+[token](#tokens-for-external-services) if it can send one.
+
 The module also performs basic client-information checks. For example,
 clients reporting WebDriver/headless operation, disabled cookies, zero
 hardware concurrency, a `0x0` screen resolution or zero colour depth are
@@ -860,6 +877,9 @@ reputation <= max(RepudiatorPOWAboveReputation, RepudiatorPOWBelowReputation)
 The default boundaries are negative, so with the inverse ordering both have to
 be set, for example `RepudiatorPOWAboveReputation 1000` and
 `RepudiatorPOWBelowReputation 150`.
+
+WebDAV clients and scripts are not redirected, see
+[Clients that can't solve the challenge](#clients-that-cant-solve-the-challenge).
 
 ## Connection level protection
 
