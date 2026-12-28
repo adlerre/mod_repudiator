@@ -1,3 +1,10 @@
+## [1.32.1](https://github.com/adlerre/mod_repudiator/compare/v1.32.0...v1.32.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* answer WebDAV clients in the POW range with 429 instead of the challenge ([20f92c7](https://github.com/adlerre/mod_repudiator/commit/20f92c7745d28637499380e0638148b5af07d956))
+
 # [1.32.0](https://github.com/adlerre/mod_repudiator/compare/v1.31.0...v1.32.0) (2026-12-21)
 
 
