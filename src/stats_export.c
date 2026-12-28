@@ -71,7 +71,7 @@ enum {
     STATS_STATE_WARN,
     STATS_STATE_BLOCK,
     STATS_STATE_POW,       // sent to the POW challenge, or a request of the challenge itself
-    STATS_STATE_LIMIT,     // 429 for a token: limit exceeded or reputation in the POW range
+    STATS_STATE_LIMIT,     // 429: token limit exceeded, or a token or WebDAV client in the POW range
     STATS_STATE_REJECT,    // connection: closed early (RepudiatorEarlyReject)
     STATS_STATE_CONNLIMIT, // connection: too many connections of the IP (RepudiatorMaxConnsPerIP)
     STATS_STATE_SLOW,      // connection: request header or body timed out (RepudiatorSlowReputation)
