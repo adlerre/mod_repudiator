@@ -10,7 +10,9 @@
     "dashboard": "webpack --config ./dashboard/webpack-config.js --mode production",
     "dashboard:watch": "webpack --config ./dashboard/webpack-config.js --mode development --watch",
     "tokend": "webpack --config ./tokend/web/webpack-config.js --mode production",
-    "tokend:watch": "webpack --config ./tokend/web/webpack-config.js --mode development --watch"
+    "tokend:watch": "webpack --config ./tokend/web/webpack-config.js --mode development --watch",
+    "website": "webpack --config ./website/webpack-config.js --mode production",
+    "website:test": "node website/tests/generate.mjs"
   },
   "private": true,
   "browser": [
@@ -22,6 +24,8 @@
     "Firefox ESR"
   ],
   "devDependencies": {
+    "@fontsource/barlow": "^6.0.2",
+    "@fontsource/barlow-condensed": "^6.0.2",
     "css-loader": "^7.1.5",
     "css-minimizer-webpack-plugin": "^8.0.0",
     "file-loader": "^6.2.0",
