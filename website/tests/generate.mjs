@@ -11,7 +11,6 @@ import {generate} from "../src/wizard/generate.ts";
 import {defaults, newNode} from "../src/wizard/model.ts";
 import {isIPv6, isNet, validate} from "../src/wizard/validate.ts";
 
-const VERSION = process.env.REPUDIATOR_VERSION ?? "1.32.1";
 const rules = {
     ruleOldBrowsers: true, ruleAiCrawlers: true, ruleWordpress: true, rulePhp: true, ruleSearch: true,
     countries: "de, AT", trusted: "203.0.113.0/24 2001:db8::/32",
@@ -40,7 +39,7 @@ for (const os of ["el9", "el8", "debian13", "ubuntu24.04"]) {
     for (const [name, values] of Object.entries(setups)) {
         const state = {...defaults(), os, ...values};
         assert.deepEqual(validate(state), {}, `${os}/${name}`);
-        const hosts = generate(state, VERSION);
+        const hosts = generate(state);
         for (const host of hosts) {
             for (const f of [...host.files, {path: "/INSTALL.txt", content: host.commands}]) {
                 assert.doesNotMatch(f.content, /undefined|NaN|null|\[object/, `${os}/${name}/${host.id}${f.path}`);

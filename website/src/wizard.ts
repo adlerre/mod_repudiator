@@ -7,7 +7,6 @@ import {Errors, validate} from "./wizard/validate";
 import {Entry, zip} from "./wizard/zip";
 
 interface Texts {
-    version: string;
     steps: string[];
     env: { name: string; ip: string; removeNode: string };
     output: { commands: string; copy: string; copied: string; copyFailed: string };
@@ -303,7 +302,7 @@ function update(): void {
         el.hidden = !conditions[el.dataset.show!]();
     }
     errors = validate(state);
-    hosts = generate(state, texts.version);
+    hosts = generate(state);
     $("hosts").replaceChildren(...hosts.map(h => {
         const li = document.createElement("li");
         const b = document.createElement("strong");

@@ -81,7 +81,7 @@ module.exports = {
     shotNote: "Screenshots mit Demodaten. Ein Klick zeigt sie in voller Größe.",
     install: {
         title: "Installation",
-        text: "Zu jedem Release gibt es Pakete für Modul, Statistikserver und Token-Server. Aktuell ist Version {version}.",
+        text: "Modul, Statistikserver und Token-Server kommen als signierte Pakete aus einem eigenen Repository für DNF und APT, für x86_64. Neue Versionen installiert dann das normale Systemupdate. Aktuell ist Version {version}.",
         tabs: {el9: "Rocky Linux 9", el8: "Rocky Linux 8", debian13: "Debian 13", ubuntu: "Ubuntu 24.04"},
         after: "Die mitgelieferte Beispielkonfiguration ist sofort aktiv. Für eine passende Konfiguration samt Cluster, SELinux und Firewall gibt es den Konfigurator.",
         copy: "Kopieren", copied: "Kopiert",

@@ -8,7 +8,8 @@
 # With debian:trixie, the first argument is debian13. The second one is config (syntax of all setups) or runtime
 # (starts the services and sends requests); both take about a minute and can run at the same time.
 #
-# The packages are installed with the commands of the wizard (INSTALL.txt of the setup allLocal).
+# The packages are installed with the commands of the wizard (INSTALL.txt of the setup allLocal). With
+# -e REPOSITORY=URL, they come from a test build of tools/repository.sh instead of the website.
 set -u
 OS=$1
 MODE=${2:-config}
@@ -18,7 +19,8 @@ FAILED=0
 # The package commands: up to the first empty line. Skipped in an image that was prepared with the mode "packages"
 # (docker commit), which saves most of the time.
 if ! command -v repudiator-statd > /dev/null; then
-  grep -v '^#' <(sed '/^$/q' "$CONF/allLocal/proxy1/INSTALL.txt") > /tmp/packages.sh
+  grep -v '^#' <(sed '/^$/q' "$CONF/allLocal/proxy1/INSTALL.txt") \
+    | sed "s|https://mod-repudiator.de/repo|${REPOSITORY:-https://mod-repudiator.de/repo}|" > /tmp/packages.sh
   export DEBIAN_FRONTEND=noninteractive
   bash -e /tmp/packages.sh > /tmp/packages.log 2>&1 || { tail -30 /tmp/packages.log; echo "FAIL packages"; exit 1; }
   echo "PASS packages installed with INSTALL.txt"

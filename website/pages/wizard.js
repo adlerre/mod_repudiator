@@ -2,7 +2,7 @@
 // condition in src/wizard.ts that shows the element.
 const {layout} = require("./layout");
 
-module.exports = function wizard(t, {version, imprint}) {
+module.exports = function wizard(t, {imprint}) {
     const w = t.wizard;
     const show = s => s ? ` data-show="${s}"` : "";
     const hint = (id, text) => text ? `<small id="${id}-hint">${text}</small>` : "";
@@ -80,7 +80,7 @@ module.exports = function wizard(t, {version, imprint}) {
     ];
 
     // Texts for the script; "<" is escaped, so the JSON can't end the script element
-    const texts = JSON.stringify({version, steps: w.steps, env: w.env, output: w.output, errors: w.errors, resetAsk: w.resetAsk}).replace(/</g, "\\u003c");
+    const texts = JSON.stringify({steps: w.steps, env: w.env, output: w.output, errors: w.errors, resetAsk: w.resetAsk}).replace(/</g, "\\u003c");
 
     const body = `<div class="band toolhead"><div class="inner"><h1>${w.heading}</h1><p>${w.intro}</p></div></div>
 <noscript><div class="band"><p class="inner note">${w.noscript}</p></div></noscript>
