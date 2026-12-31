@@ -17,6 +17,7 @@ export interface Host {
     commands: string;
 }
 
+const REPOSITORY = "https://mod-repudiator.de/repo";
 const PORT_STATS = 9600;
 const PORT_REVOKE = 9611;
 
@@ -327,7 +328,7 @@ interface Role {
     tokend: boolean;
 }
 
-function commands(s: State, version: string, id: string, files: OutFile[], role: Role): string {
+function commands(s: State, id: string, files: OutFile[], role: Role): string {
     const deb = isDebian(s.os);
     const dir = deb ? "/etc/apache2" : "/etc/httpd";
     const service = deb ? "apache2" : "httpd";
@@ -337,33 +338,29 @@ function commands(s: State, version: string, id: string, files: OutFile[], role:
             out.push(...(out.length ? [""] : []), `# ${title}`, ...lines);
         }
     };
-    const url = `https://github.com/adlerre/mod_repudiator/releases/download/v${version}`;
-    const rpm = (name: string, arch: string) => `${url}/${name}-${version}-1.${s.os}.${arch}.rpm`;
-    const debFile = (name: string) => `${name}_${version}-1.${s.os}_amd64.deb`;
     const web = role.statd || role.tokend;
     const statd = statdAt(s);
     const tokend = tokendAt(s);
 
-    // Packages
+    // Packages, from the repositories built by tools/repository.sh
+    const services = [...(role.statd ? ["repudiator-statd"] : []), ...(role.tokend ? ["repudiator-tokend"] : [])];
     if (deb) {
-        const names = [...(role.proxy ? ["libapache2-mod-repudiator"] : []), ...(role.statd ? ["repudiator-statd"] : []),
-            ...(role.tokend ? ["repudiator-tokend"] : [])];
         const mods = [...(web ? ["proxy_http", "headers", "ssl"] : []), ...(role.proxy && s.lb ? ["remoteip"] : [])];
         step("Packages", "apt update",
-            `apt -y install curl${web ? " apache2 apache2-utils" : ""}`,
-            "cd \"$(mktemp -d)\" && chmod 755 .",
-            ...names.map(n => `curl -fLO ${url}/${debFile(n)}`),
-            `apt -y install ${names.map(n => `./${debFile(n)}`).join(" ")}`,
+            `apt -y install curl ca-certificates${web ? " apache2 apache2-utils" : ""}`,
+            `curl -fsSL -o /etc/apt/keyrings/mod-repudiator.asc ${REPOSITORY}/mod-repudiator.asc`,
+            `curl -fsSL -o /etc/apt/sources.list.d/mod-repudiator.sources ${REPOSITORY}/${s.os}.sources`,
+            "apt update",
+            `apt -y install ${[...(role.proxy ? ["libapache2-mod-repudiator"] : []), ...services].join(" ")}`,
             ...(mods.length ? [`a2enmod ${mods.join(" ")}`] : []));
     } else {
         step("Packages", "dnf -y install epel-release",
             ...(web ? ["crb enable"] : []),
+            `curl -fsSL -o /etc/yum.repos.d/mod_repudiator.repo ${REPOSITORY}/mod_repudiator.repo`,
             `dnf -y install policycoreutils-python-utils${web ? " httpd mod_ssl httpd-tools" : ""}`,
             "# SELinux policy first, so the files get their labels at once",
-            `dnf -y install ${rpm("mod_repudiator-selinux", "noarch")}`,
-            ...(role.proxy ? [`dnf -y install ${rpm("mod_repudiator", "x86_64")}`] : []),
-            ...(role.statd ? [`dnf -y install ${rpm("repudiator-statd", "x86_64")}`] : []),
-            ...(role.tokend ? [`dnf -y install ${rpm("repudiator-tokend", "x86_64")}`] : []));
+            "dnf -y install mod_repudiator-selinux",
+            `dnf -y install ${[...(role.proxy ? ["mod_repudiator"] : []), ...services].join(" ")}`);
     }
 
     if (role.proxy && s.geo) {
@@ -470,7 +467,7 @@ function commands(s: State, version: string, id: string, files: OutFile[], role:
     return out.join("\n") + "\n";
 }
 
-export function generate(s: State, version: string): Host[] {
+export function generate(s: State): Host[] {
     const deb = isDebian(s.os);
     const dir = deb ? "/etc/apache2" : "/etc/httpd";
     const statd = statdAt(s);
@@ -484,7 +481,7 @@ export function generate(s: State, version: string): Host[] {
         if (role.tokend) {
             files.push({path: "/etc/repudiator-tokend.conf", content: tokendConf(s), secret: true});
         }
-        hosts.push({id, label, proxy: role.proxy !== null, files, commands: commands(s, version, id, files, role)});
+        hosts.push({id, label, proxy: role.proxy !== null, files, commands: commands(s, id, files, role)});
     };
 
     activeNodes(s).forEach((n, i) => add(n.name, n.name, {

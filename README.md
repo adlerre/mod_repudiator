@@ -174,15 +174,27 @@ with PCRE2:
 | Debian 13        | `*.debian13_amd64.deb`                 | `libapache2-mod-repudiator`, `repudiator-statd`, `repudiator-tokend`                          |
 | Ubuntu 24.04     | `*.ubuntu24.04_amd64.deb`              | `libapache2-mod-repudiator`, `repudiator-statd`, `repudiator-tokend`                          |
 
-On Debian and Ubuntu the module is enabled on installation (`a2enmod
-repudiator`); its configuration is `/etc/apache2/mods-available/repudiator.conf`:
+The packages of the last five releases are also in signed repositories for DNF
+and APT (x86_64), so the normal system update installs new versions.
+
+Rocky Linux 8 and 9, the configuration is
+`/etc/httpd/conf.d/mod_repudiator.conf`:
 
 ```bash
-apt install ./libapache2-mod-repudiator_<version>-1.debian13_amd64.deb
-apache2ctl -t && systemctl reload apache2
+dnf -y install epel-release
+curl -fsSL -o /etc/yum.repos.d/mod_repudiator.repo https://mod-repudiator.de/repo/mod_repudiator.repo
+dnf -y install mod_repudiator
 ```
 
-The RPM installs it as `/etc/httpd/conf.d/mod_repudiator.conf`.
+Debian 13 (on Ubuntu 24.04 with `ubuntu24.04.sources`), the module is enabled on
+installation (`a2enmod repudiator`) and its configuration is
+`/etc/apache2/mods-available/repudiator.conf`:
+
+```bash
+curl -fsSL -o /etc/apt/keyrings/mod-repudiator.asc https://mod-repudiator.de/repo/mod-repudiator.asc
+curl -fsSL -o /etc/apt/sources.list.d/mod-repudiator.sources https://mod-repudiator.de/repo/debian13.sources
+apt update && apt install libapache2-mod-repudiator
+```
 
 ## Requirements
 
@@ -2821,7 +2833,8 @@ The website in `website/` (German and English) is built into `dist/website` with
 (`website/src/wizard/generate.ts`) as well and check its output with
 `npm run website:test` and, against the released packages in a container,
 `website/tests/check-config.sh`. `website/tools/screenshots.mjs` renews the
-screenshots. The legal notice is read from `website/legal.de.html` and
+screenshots. `website/tools/repository.sh` builds the package repositories; the
+workflow signs them with the secret `REPO_GPG_KEY`. The legal notice is read from `website/legal.de.html` and
 `website/legal.en.html`, which are not in the repository; without them the page
 is left out.
 

@@ -1,11 +1,12 @@
 name: Website
 
-# https://mod-repudiator.de on GitHub Pages (Settings > Pages > Source: GitHub Actions)
+# https://mod-repudiator.de on GitHub Pages (Settings > Pages > Source: GitHub Actions), with the package repositories
+# for DNF and APT below /repo. They are signed with the secret REPO_GPG_KEY (armored, without a passphrase).
 on:
   push:
     branches: [ main ]
     paths: [ "website/**", "package.json", "package-lock.json", ".github/workflows/website.yml" ]
-  # The commit of a release doesn't start other workflows, but the site shows the version of the changelog
+  # The commit of a release doesn't start other workflows, but the site shows the version and serves the packages
   workflow_run:
     workflows: [ "Release" ]
     types: [ completed ]
@@ -54,9 +55,24 @@ jobs:
       - name: Build
         run: npm run website
 
-      - uses: actions/upload-pages-artifact@v4
+      - name: Package repositories
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_GPG_KEY: ${{ secrets.REPO_GPG_KEY }}
+        run: |
+          # A deployment replaces the whole site: without the key, stop instead of taking the repositories offline
+          [ -n "$REPO_GPG_KEY" ] || { echo "::error::The secret REPO_GPG_KEY is missing"; exit 1; }
+          sudo apt-get -qq update
+          sudo apt-get -qq -y install createrepo-c rpm apt-utils > /dev/null
+          gpg --batch --quiet --import <<< "$REPO_GPG_KEY"
+          for tag in $(gh release list --exclude-drafts --exclude-pre-releases --limit 5 --json tagName --jq '.[].tagName'); do
+            gh release download "$tag" --dir packages --pattern '*.x86_64.rpm' --pattern '*.noarch.rpm' --pattern '*.deb'
+          done
+          website/tools/repository.sh packages dist/website/repo
+
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: dist/website
 
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

@@ -1,4 +1,4 @@
-const {layout, REPO} = require("./layout");
+const {layout, REPO, SITE} = require("./layout");
 
 const LIMIT = 1150; // points shown on the scale of the demo
 
@@ -50,16 +50,21 @@ module.exports = function home(t, {version, img, imprint}) {
         const dark = img(`${name}.${t.lang}.dark.webp`);
         return `<figure class="shot ${cls}"><a href="../${light.src}"><picture><source media="(prefers-color-scheme: dark)" srcset="../${dark.src}" width="${dark.width}" height="${dark.height}"><img src="../${light.src}" width="${light.width}" height="${light.height}" alt="${caption}" loading="lazy"></picture></a><figcaption>${caption}</figcaption></figure>`;
     };
-    const url = `${REPO}/releases/download/v${version}`;
-    const rocky = el => `dnf -y install epel-release
-dnf -y install ${url}/mod_repudiator-${version}-1.${el}.x86_64.rpm
+    const repository = `${SITE}/repo`;
+    const rocky = `dnf -y install epel-release
+curl -fsSL -o /etc/yum.repos.d/mod_repudiator.repo \\
+  ${repository}/mod_repudiator.repo
+dnf -y install mod_repudiator
 vi /etc/httpd/conf.d/mod_repudiator.conf
 apachectl configtest && systemctl restart httpd`;
-    const deb = dist => `curl -fLO ${url}/libapache2-mod-repudiator_${version}-1.${dist}_amd64.deb
-apt install ./libapache2-mod-repudiator_${version}-1.${dist}_amd64.deb
+    const deb = dist => `curl -fsSL -o /etc/apt/keyrings/mod-repudiator.asc \\
+  ${repository}/mod-repudiator.asc
+curl -fsSL -o /etc/apt/sources.list.d/mod-repudiator.sources \\
+  ${repository}/${dist}.sources
+apt update && apt install libapache2-mod-repudiator
 vi /etc/apache2/mods-available/repudiator.conf
 apache2ctl configtest && systemctl restart apache2`;
-    const systems = [["el9", rocky("el9")], ["el8", rocky("el8")], ["debian13", deb("debian13")], ["ubuntu", deb("ubuntu24.04")]];
+    const systems = [["el9", rocky], ["el8", rocky], ["debian13", deb("debian13")], ["ubuntu", deb("ubuntu24.04")]];
 
     const body = `<div class="band hero"><div class="inner">
 <div class="claim">
