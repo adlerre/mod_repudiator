@@ -1,0 +1,62 @@
+name: Website
+
+# https://mod-repudiator.de on GitHub Pages (Settings > Pages > Source: GitHub Actions)
+on:
+  push:
+    branches: [ main ]
+    paths: [ "website/**", "package.json", "package-lock.json", ".github/workflows/website.yml" ]
+  # The commit of a release doesn't start other workflows, but the site shows the version of the changelog
+  workflow_run:
+    workflows: [ "Release" ]
+    types: [ completed ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+
+jobs:
+  deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        run: npm install --force
+
+      # HTML of the legal notice from the variables of the repository, so it is not in the Git history
+      - name: Legal notice
+        if: vars.LEGAL_DE != '' && vars.LEGAL_EN != ''
+        env:
+          LEGAL_DE: ${{ vars.LEGAL_DE }}
+          LEGAL_EN: ${{ vars.LEGAL_EN }}
+        run: |
+          printf '%s\n' "$LEGAL_DE" > website/legal.de.html
+          printf '%s\n' "$LEGAL_EN" > website/legal.en.html
+
+      - name: Test the wizard
+        run: npm run website:test
+
+      - name: Build
+        run: npm run website
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: dist/website
+
+      - id: deployment
+        uses: actions/deploy-pages@v4

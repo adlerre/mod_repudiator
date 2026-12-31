@@ -2699,6 +2699,7 @@ Adjust `logpath` for systems where Apache uses a different error-log location.
 ├── dashboard/                  # dashboard of repudiator-statd (TypeScript, SCSS; npm run dashboard)
 ├── tokend/                     # token self-service repudiator-tokend (make -C tokend)
 │   └── web/                    # its pages (TypeScript, SCSS; npm run tokend)
+├── website/                    # https://mod-repudiator.de with the configuration wizard (npm run website)
 ├── templates/                  # POW and state pages (TypeScript, SCSS), hexembed.js
 ├── conf/
 │   ├── mod_repudiator.conf     # example configuration
@@ -2814,6 +2815,15 @@ When changing the module, also test the statistics handler and verify that
 `requests`, `warned`, `blocked`, `powRequests`, `powCIFailed` and `powCompleted` are updated as
 expected. The persistent statistics update is throttled to approximately once per
 second.
+
+The website in `website/` (German and English) is built into `dist/website` with
+`npm run website`. When directives or defaults change, adapt the wizard
+(`website/src/wizard/generate.ts`) as well and check its output with
+`npm run website:test` and, against the released packages in a container,
+`website/tests/check-config.sh`. `website/tools/screenshots.mjs` renews the
+screenshots. The legal notice is read from `website/legal.de.html` and
+`website/legal.en.html`, which are not in the repository; without them the page
+is left out.
 
 When changing reputation rules, test at least:
 
