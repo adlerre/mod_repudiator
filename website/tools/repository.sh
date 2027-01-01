@@ -18,8 +18,13 @@ KEYS=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" {k = 
 sign() { gpg --batch --yes --local-user "$KEYS" --digest-algo SHA256 "$@"; }
 gpg --armor --export "$KEYS" > "$OUT/mod-repudiator.asc"
 
-# DNF: rpm/el8/x86_64, rpm/el9/x86_64
-for el in el8 el9; do
+# DNF: rpm/el8/x86_64, rpm/el9/x86_64, rpm/el10/x86_64
+for el in el8 el9 el10; do
+  # Releases up to 1.32.1 have no packages for Enterprise Linux 10
+  if [ "$el" = el10 ] && [ -z "$(find "$IN" -name "*.el10.*.rpm" -print -quit)" ]; then
+    echo "no packages for el10 yet, repository skipped"
+    continue
+  fi
   dir=$OUT/rpm/$el/x86_64
   mkdir -p "$dir"
   find "$IN" -name "*.$el.x86_64.rpm" ! -name "*-debug*" -exec cp {} "$dir/" \;

@@ -31,7 +31,7 @@ jobs:
     needs: semantic-release
     strategy:
       matrix:
-        version: [ 8, 9 ]
+        version: [ 8, 9, 10 ]
         build: [ regex, pcre2 ]
     container:
       image: rockylinux/rockylinux:${{ matrix.version }}
@@ -53,7 +53,9 @@ jobs:
       - name: Install dependencies
         run: dnf -y install gcc httpd-devel libmaxminddb-devel pcre2-devel redhat-rpm-config bash
 
-      - name: Enable nodejs module
+      # Enterprise Linux 10 has no modules, its nodejs package is recent enough
+      - if: ${{ matrix.version < 10 }}
+        name: Enable nodejs module
         run: dnf -y module enable nodejs:24
 
       - name: Install nodejs
@@ -92,7 +94,7 @@ jobs:
     needs: semantic-release
     strategy:
       matrix:
-        version: [ 8, 9 ]
+        version: [ 8, 9, 10 ]
     outputs:
       new_release_git_tag: ${{ needs.semantic-release.outputs.new_release_git_tag }}
       new_release_version: ${{ needs.semantic-release.outputs.new_release_version }}
@@ -300,7 +302,7 @@ jobs:
     needs: build-rocky
     strategy:
       matrix:
-        version: [ 8, 9 ]
+        version: [ 8, 9, 10 ]
         build: [ regex, pcre2 ]
     outputs:
       new_release_git_tag: ${{ needs.build-rocky.outputs.new_release_git_tag }}
@@ -355,7 +357,7 @@ jobs:
     needs: package-rocky
     strategy:
       matrix:
-        version: [ 8, 9 ]
+        version: [ 8, 9, 10 ]
         build: [ regex, pcre2 ]
 
     permissions:
@@ -399,7 +401,7 @@ jobs:
     needs: rpm-rocky
     strategy:
       matrix:
-        version: [ 8, 9 ]
+        version: [ 8, 9, 10 ]
 
     permissions:
       contents: write

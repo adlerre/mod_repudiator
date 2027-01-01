@@ -170,14 +170,14 @@ with PCRE2:
 
 | Distribution     | Release asset                          | Packages                                                                                      |
 |------------------|----------------------------------------|-----------------------------------------------------------------------------------------------|
-| Rocky Linux 8, 9 | `*.el8.*.rpm`, `*.el9.*.rpm`           | `mod_repudiator`, `mod_repudiator-selinux`, `repudiator-statd`, `repudiator-tokend` (need EPEL) |
+| Rocky Linux 8, 9, 10 | `*.el8.*.rpm`, `*.el9.*.rpm`, `*.el10.*.rpm` | `mod_repudiator`, `mod_repudiator-selinux`, `repudiator-statd`, `repudiator-tokend` (need EPEL) |
 | Debian 13        | `*.debian13_amd64.deb`                 | `libapache2-mod-repudiator`, `repudiator-statd`, `repudiator-tokend`                          |
 | Ubuntu 24.04     | `*.ubuntu24.04_amd64.deb`              | `libapache2-mod-repudiator`, `repudiator-statd`, `repudiator-tokend`                          |
 
 The packages of the last five releases are also in signed repositories for DNF
 and APT (x86_64), so the normal system update installs new versions.
 
-Rocky Linux 8 and 9, the configuration is
+Rocky Linux 8, 9 and 10, the configuration is
 `/etc/httpd/conf.d/mod_repudiator.conf`:
 
 ```bash
@@ -2020,7 +2020,7 @@ It is a standalone service and can run on any host the nodes can reach.
 
 ### Installation
 
-The package `repudiator-statd` (RPM for Rocky Linux 8 and 9, needs EPEL and,
+The package `repudiator-statd` (RPM for Rocky Linux 8, 9 and 10, needs EPEL and,
 for libmicrohttpd, CRB or PowerTools; DEB for Debian 13 and Ubuntu 24.04, see
 [Packages](#packages)) installs the server, a systemd unit and the dashboard.
 It neither enables nor starts the server, the nodes have to be configured
@@ -2396,7 +2396,7 @@ the admins.
 
 ### Installation
 
-The package `repudiator-tokend` (RPM for Rocky Linux 8 and 9, needs EPEL and,
+The package `repudiator-tokend` (RPM for Rocky Linux 8, 9 and 10, needs EPEL and,
 for libmicrohttpd, CRB or PowerTools; DEB for Debian 13 and Ubuntu 24.04, see
 [Packages](#packages)) installs the service, a systemd unit, the mail templates
 and the pages. It needs a local MTA (`sendmail`). It neither enables nor starts
