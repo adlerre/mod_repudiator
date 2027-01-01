@@ -1,3 +1,10 @@
+## [1.33.1](https://github.com/adlerre/mod_repudiator/compare/v1.33.0...v1.33.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* stop statd and tokend before the SELinux module is removed ([791b041](https://github.com/adlerre/mod_repudiator/commit/791b041078e889b36fbf9534dffc1528e808ba02))
+
 # [1.33.0](https://github.com/adlerre/mod_repudiator/compare/v1.32.1...v1.33.0) (2027-01-01)
 
 
