@@ -19,7 +19,7 @@ module.exports = function wizard(t, {imprint}) {
 
     const steps = [
         step(0, w.env.title,
-            select("os", w.env.os, [["el9", "Rocky Linux 9 / RHEL 9"], ["el8", "Rocky Linux 8 / RHEL 8"], ["debian13", "Debian 13"], ["ubuntu24.04", "Ubuntu 24.04"]]),
+            select("os", w.env.os, [["el10", "Rocky Linux 10 / RHEL 10"], ["el9", "Rocky Linux 9 / RHEL 9"], ["el8", "Rocky Linux 8 / RHEL 8"], ["debian13", "Debian 13"], ["ubuntu24.04", "Ubuntu 24.04"]]),
             cards("cluster", w.env.mode, [["false", w.env.single], ["true", w.env.cluster]], true),
             `<fieldset><legend><span data-show="single">${w.env.node}</span><span data-show="cluster">${w.env.nodes}</span></legend>
 <p class="help" data-show="single">${w.env.nodeHint}</p><p class="help" data-show="cluster">${w.env.nodesHint}</p>

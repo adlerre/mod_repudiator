@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        version: [ 8, 9 ]
+        version: [ 8, 9, 10 ]
         build: [ regex, pcre2 ]
     container:
       image: rockylinux/rockylinux:${{ matrix.version }}
@@ -29,7 +29,9 @@ jobs:
       - name: Install dependencies
         run: dnf -y install gcc httpd-devel libmaxminddb-devel pcre2-devel redhat-rpm-config
 
-      - name: Enable nodejs module
+      # Enterprise Linux 10 has no modules, its nodejs package is recent enough
+      - if: ${{ matrix.version < 10 }}
+        name: Enable nodejs module
         run: dnf -y module enable nodejs:24
 
       - name: Install nodejs
@@ -67,7 +69,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        version: [ 8, 9 ]
+        version: [ 8, 9, 10 ]
     steps:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -241,7 +243,7 @@ jobs:
     needs: build-rocky
     strategy:
       matrix:
-        version: [ 8, 9 ]
+        version: [ 8, 9, 10 ]
         build: [ regex, pcre2 ]
     steps:
       - uses: actions/checkout@v6

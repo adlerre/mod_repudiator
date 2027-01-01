@@ -82,7 +82,7 @@ module.exports = {
     install: {
         title: "Installation",
         text: "The module, the statistics server and the token server come as signed packages from a repository for DNF and APT, for x86_64. The normal system update then installs new versions. The current version is {version}.",
-        tabs: {el9: "Rocky Linux 9", el8: "Rocky Linux 8", debian13: "Debian 13", ubuntu: "Ubuntu 24.04"},
+        tabs: {el10: "Rocky Linux 10", el9: "Rocky Linux 9", el8: "Rocky Linux 8", debian13: "Debian 13", ubuntu: "Ubuntu 24.04"},
         after: "The example configuration in the package is active right away. For one that fits your setup, including cluster, SELinux and firewall, use the configurator.",
         copy: "Copy", copied: "Copied",
         limitsTitle: "Good to know",

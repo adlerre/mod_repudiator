@@ -1,6 +1,6 @@
 // State of the configuration wizard. The keys are the data-key attributes of the form fields (pages/wizard.js).
 
-export type Os = "el9" | "el8" | "debian13" | "ubuntu24.04";
+export type Os = "el10" | "el9" | "el8" | "debian13" | "ubuntu24.04";
 export type Place = "own" | "node" | "statd"; // own host, first proxy, host of the statistics server
 
 export interface ProxyNode {

@@ -35,7 +35,7 @@ const setups = {
 };
 
 let count = 0;
-for (const os of ["el9", "el8", "debian13", "ubuntu24.04"]) {
+for (const os of ["el10", "el9", "el8", "debian13", "ubuntu24.04"]) {
     for (const [name, values] of Object.entries(setups)) {
         const state = {...defaults(), os, ...values};
         assert.deepEqual(validate(state), {}, `${os}/${name}`);
