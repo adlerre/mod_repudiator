@@ -1,3 +1,11 @@
+# [1.33.0](https://github.com/adlerre/mod_repudiator/compare/v1.32.1...v1.33.0) (2027-01-01)
+
+
+### Features
+
+* add packages for Rocky Linux 10 ([dc1774c](https://github.com/adlerre/mod_repudiator/commit/dc1774cb8eb5de6f386a06e332f09f3adba49d30))
+* log when the clock of a peer differs too much ([06dcf15](https://github.com/adlerre/mod_repudiator/commit/06dcf1526845efdcf618ea1da20be77979290a54))
+
 ## [1.32.1](https://github.com/adlerre/mod_repudiator/compare/v1.32.0...v1.32.1) (2026-12-28)
 
 
