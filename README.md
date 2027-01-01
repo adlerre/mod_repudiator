@@ -1118,7 +1118,9 @@ accepted by the others; a warning is logged).
 
 - UDP between the nodes on the port of `RepudiatorPeerListen`. Allow it only
   from the other nodes in the firewall.
-- Clocks synchronized within 30 seconds (NTP).
+- Clocks synchronized within 30 seconds (NTP). Packets of a peer whose clock
+  differs more are ignored and counted as `packetsRejected`; the daemon logs a
+  warning with the difference, at most once per hour and peer.
 - The same `RepudiatorPeerSecret` on all nodes.
 - On SELinux systems, a port type that httpd may bind (see below).
 
@@ -1823,7 +1825,8 @@ exchange it also checks the daemon:
 - `CRITICAL` if the daemon is not running.
 - `WARNING` if no packet was received from the peers after `-n` sent packets
   (firewall, SELinux, peers down), or if more than `-r` percent of the received
-  packets were rejected (different `RepudiatorPeerSecret`, clocks out of sync).
+  packets were rejected (different `RepudiatorPeerSecret`, clocks out of sync;
+  the latter is also logged in the error log).
 
 The peer counters are added to the performance data as counters (`c`), so the
 monitoring can graph their rates.

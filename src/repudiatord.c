@@ -69,6 +69,7 @@
 #define PEER_FLAG_POW_PASSED        0x04   // bits 0-1: verdict (REP_OK, REP_WARN, REP_BLOCK)
 #define PEER_FLAG_EMERGENCY         0x08   // status entry: the sender is in the emergency mode
 #define PEER_MAX_CLOCK_SKEW         30     // seconds a packet may be older or newer than the local clock
+#define PEER_CLOCK_LOG_INTERVAL     3600   // seconds between two log messages about the clock of the same peer
 #define PEER_SCALE                  1000.0 // reputation values are sent as integers of a thousandth
 #define PEER_MIN_SECRET             32
 #define PEER_RECV_PER_LOOP          256    // packets received per loop iteration before the next flush check
@@ -731,6 +732,8 @@ typedef struct {
     uint64_t lastSeq[PEER_MAX];
     // The mismatch of RepudiatorPeerMode was logged for the peer
     int wrongModeLogged[PEER_MAX];
+    // Last log message about a differing clock of the peer, 0 = none
+    time_t clockLoggedAt[PEER_MAX];
     // Outbox slot claimed but not published
     uint64_t stuckPos;
     time_t stuckSince;
@@ -1115,6 +1118,24 @@ static void sendTokenCounts(daemon_ctx_t *ctx, const time_t now) {
     }
 }
 
+// Logs that the clock of a peer differs too much. At most once per PEER_CLOCK_LOG_INTERVAL and peer: the difference
+// concerns every packet, and old packets of the peer can be replayed by others.
+static void logClockSkew(daemon_ctx_t *ctx, const int peer, const apr_sockaddr_t *from, const int64_t skew,
+                         const time_t now) {
+    const time_t last = ctx->clockLoggedAt[peer];
+    // now < last: the own clock was set back
+    if (last != 0 && now >= last && now - last < PEER_CLOCK_LOG_INTERVAL) {
+        return;
+    }
+    ctx->clockLoggedAt[peer] = now;
+    char *addr;
+    apr_sockaddr_ip_get(&addr, (apr_sockaddr_t *) from);
+    ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ctx->server,
+                 "repudiatord: the clock of peer %s is %ld seconds %s the clock of this node (at most %d allowed): "
+                 "its packets are ignored, check the time synchronization (NTP) of both nodes",
+                 addr, (long) (skew < 0 ? -skew : skew), skew < 0 ? "behind" : "ahead of", PEER_MAX_CLOCK_SKEW);
+}
+
 // Validates a packet and stores its entries in the peer table. Returns 0 if it was accepted, -2 if it is a valid packet
 // of the other mode, otherwise -1.
 static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const unsigned char *buf, const size_t len,
@@ -1147,7 +1168,9 @@ static int receivePacket(daemon_ctx_t *ctx, const apr_sockaddr_t *from, const un
     const uint64_t nodeId = getU64(buf + 8);
     const uint64_t seq = getU64(buf + 16);
     const int64_t sentAt = (int64_t) getU64(buf + 24);
-    if (sentAt - (int64_t) now > PEER_MAX_CLOCK_SKEW || (int64_t) now - sentAt > PEER_MAX_CLOCK_SKEW) {
+    const int64_t skew = sentAt - (int64_t) now;
+    if (skew > PEER_MAX_CLOCK_SKEW || skew < -PEER_MAX_CLOCK_SKEW) {
+        logClockSkew(ctx, peer, from, skew, now);
         return -1;
     }
 
