@@ -509,6 +509,15 @@ attacker-controlled input. If the limit is exceeded or another matching error
 occurs, a warning is logged and the rule is treated as a match, i.e. its
 reputation value is applied. The POSIX engine has no such limit.
 
+With PCRE2 the patterns are compiled to machine code (JIT) if the system allows
+it. With SELinux enforcing, httpd may not allocate the executable memory for it
+unless the boolean `httpd_execmem` is on (default: off). The audit log then
+shows one denial `{ execmem }` for `httpd_t` per start of httpd. It is harmless:
+the patterns are matched by the interpreter of PCRE2, which took about 12
+instead of 1 microsecond per request with the patterns of the example
+configuration. Leave the boolean off; it would allow executable memory for
+everything that runs in httpd.
+
 ### URI reputation
 
 #### `RepudiatorURIReputation`
@@ -1157,6 +1166,9 @@ semodule -i repudiator.pp
 
 To remove it, delete the port label first (`semanage port -d -p udp 7946`),
 then run `semodule -r repudiator`.
+
+One denial `{ execmem }` for `httpd_t` per start of httpd comes from the regular
+expressions of the module and is harmless (see [`RepudiatorUAReputation`](#repudiatoruareputation)).
 
 A revoke file (`RepudiatorTokenRevokeFile`) outside `/etc/httpd` needs a label
 httpd may read, e.g. `httpd_sys_content_t` (`semanage fcontext` and
