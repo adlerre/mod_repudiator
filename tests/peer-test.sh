@@ -26,6 +26,7 @@ REPO=${REPO:-/root/mod_repudiator}
 SECRET=0123456789abcdef0123456789abcdef-peer-test
 LOAD=/tmp/repudiator-peer-load.py
 RATE_LOAD=/tmp/repudiator-peer-rate.py
+SEND_PACKET=/tmp/repudiator-peer-packet.py
 ASN_DB=/etc/httpd-peer-test-asn.mmdb
 TOKEN_SECRET=peer-test-token-secret-0123456789abcdef
 SLOW_CGI=/var/www/cgi-bin/slow
@@ -328,6 +329,24 @@ cluster_load() {
   rate_load b 40 "$1" 127.31 > /tmp/peer-test-rate-b &
 }
 
+# send_packets count offset: count signed packets without entries from A's peer port to B (A must be stopped), with a
+# timestamp offset seconds from now
+send_packets() {
+  cat > "$SEND_PACKET" <<'EOF'
+#!/usr/bin/env python3
+import hashlib, hmac, os, socket, struct, sys, time
+src, dst, secret, n, offset = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('127.0.0.1', src))
+node = int.from_bytes(os.urandom(8), 'big')
+for seq in range(1, n + 1):
+    # Magic, version 1, type 2 (counters), number of entries, node id, sequence, time
+    p = b'REPU' + struct.pack('>BBHQQQ', 1, 2, 0, node, seq, int(time.time()) + offset)
+    s.sendto(p + hmac.new(secret.encode(), p, hashlib.sha256).digest(), ('127.0.0.1', dst))
+EOF
+  python3 "$SEND_PACKET" "${PEER_PORT[a]}" "${PEER_PORT[b]}" "$SECRET" "$1" "$2"
+}
+
 # Lets the daemons flush (interval 500 ms) and the peer take the packets over
 settle() { sleep 1.5; }
 
@@ -350,6 +369,7 @@ declare -A TESTS=(
   [PC-13]="counters mode: the rate limit of a token applies to the cluster"
   [PC-14]="verdict mode: the rate limit of a token applies per node"
   [PC-15]="counters mode: the concurrency limit of a token applies to the cluster"
+  [PC-16]="different clocks: packets ignored and the difference logged once"
   [EM-1]="emergency mode: starts from the total rate of both nodes (also with different peer modes)"
   [EM-2]="emergency mode: ends when the rate stayed low for 60 s"
   [EM-3]="emergency mode: RepudiatorEmergencyPOWAbove sends clients to the POW challenge earlier"
@@ -519,6 +539,28 @@ test_PC-15() {
   check_true "A admits its 3" test "$(grep -c '^200$' /tmp/peer-test-parallel-a)" = 3
   check_true "B admits 1, rejects 1 with 429" \
     test "$(grep -c '^200$' /tmp/peer-test-parallel-b),$(grep -c '^429$' /tmp/peer-test-parallel-b)" = "1,1"
+}
+
+test_PC-16() {
+  local offset word rejected received log=/var/log/httpd/peer-b_error_log
+  for offset in 120 -120; do
+    if ((offset > 0)); then word="ahead of"; else word=behind; fi
+    MODE_A=counters MODE_B=counters reset_nodes
+    stop_node a
+    rejected=$(peers b | jq '.packetsRejected')
+    received=$(peers b | jq '.packetsReceived')
+    send_packets 3 $((offset / 6))
+    settle
+    check_true "20 s $word: 3 packets accepted" test "$(($(peers b | jq '.packetsReceived') - received))" = 3
+    check_true "20 s $word: nothing logged" test "$(grep -c 'the clock of peer' "$log")" = 0
+    send_packets 3 "$offset"
+    settle
+    check_true "120 s $word: 3 packets rejected" test "$(($(peers b | jq '.packetsRejected') - rejected))" = 3
+    info "$(grep 'the clock of peer' "$log")"
+    check_true "120 s $word: logged once" test "$(grep -c 'the clock of peer' "$log")" = 1
+    check_true "the message names peer, difference and direction" \
+      grep -qE "the clock of peer 127\.0\.0\.1 is 1(19|20|21) seconds $word the clock of this node" "$log"
+  done
 }
 
 test_EM-1() {
