@@ -56,6 +56,13 @@ install -D -pm 644 packaging/selinux/%{modulename}.pp.bz2 \
 %post
 %selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
 
+%preun
+# Without the module, the running services become unlabeled_t and not even systemd may stop them. dnf can remove this
+# package before those of the services.
+if [ $1 -eq 0 ] && [ -d /run/systemd/system ]; then
+    systemctl stop repudiator-statd.service repudiator-tokend.service >/dev/null 2>&1 || :
+fi
+
 %postun
 if [ $1 -eq 0 ]; then
     # The module can't be removed while a port is labeled with its type

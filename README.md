@@ -1151,7 +1151,9 @@ Use the port of `RepudiatorPeerListen`; a port listed by `semanage port -l`
 must be changed with `-m` instead of `-a`. Avoid ports below 1024. Removing the
 package also removes the port labels of its port types (`repudiator_port_t`,
 `repudiator_stats_port_t`, `repudiator_statd_api_port_t`,
-`repudiator_tokend_port_t`). The same module confines `repudiator-statd` (see
+`repudiator_tokend_port_t`) and stops `repudiator-statd` and
+`repudiator-tokend`, which can't keep running without it. The same module
+confines `repudiator-statd` (see
 [SELinux of repudiator-statd](#selinux-of-repudiator-statd)) and
 `repudiator-tokend` (see
 [SELinux of repudiator-tokend](#selinux-of-repudiator-tokend)).
