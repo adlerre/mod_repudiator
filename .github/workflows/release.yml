@@ -388,7 +388,7 @@ jobs:
           zip -r ../release/mod_repudiator-rl${{ matrix.version }}-${{ matrix.build }}-${{ needs.package-rocky.outputs.new_release_git_tag }}.zip .
 
       - name: Release artifacts
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.package-rocky.outputs.new_release_git_tag }}
           name: ${{ needs.package-rocky.outputs.new_release_version }}
@@ -423,7 +423,7 @@ jobs:
           restore-keys: package
 
       - name: Release artifacts
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.rpm-rocky.outputs.new_release_git_tag }}
           name: ${{ needs.rpm-rocky.outputs.new_release_version }}
@@ -452,7 +452,7 @@ jobs:
           restore-keys: package
 
       - name: Release artifacts
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.deb.outputs.new_release_git_tag }}
           name: ${{ needs.deb.outputs.new_release_version }}
