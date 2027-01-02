@@ -64,7 +64,7 @@ curl -fsSL -o /etc/apt/sources.list.d/mod-repudiator.sources \\
 apt update && apt install libapache2-mod-repudiator
 vi /etc/apache2/mods-available/repudiator.conf
 apache2ctl configtest && systemctl restart apache2`;
-    const systems = [["el10", rocky], ["el9", rocky], ["el8", rocky], ["debian13", deb("debian13")], ["ubuntu", deb("ubuntu24.04")]];
+    const systems = [["rocky", rocky], ["debian13", deb("debian13")], ["ubuntu", deb("ubuntu24.04")]];
 
     const body = `<div class="band hero"><div class="inner">
 <div class="claim">
